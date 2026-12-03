@@ -1,6 +1,6 @@
 import { api } from "./client";
 import type { SeatUpgradeRequest, SeatLaunchOptions, SeatDingtalkTarget, SeatNotificationGroup, SeatQingzhouAccount, SeatQingzhouSave } from "@paperclipai/shared";
-export interface JiraDispatchRule {jiraBaseUrl:string;jiraPatConfigured?:boolean;credentials?:{token:string};enabled:boolean;intakePaused?:boolean;jiraAssignee:string;jiraProjectKey:string;projectId:string;workspaceId?:string;readyStatuses:string[];issueTypes:string[];revision?:number;ownerUserId?:string}
+export interface JiraDispatchRule {jiraBaseUrl:string;jiraPatConfigured?:boolean;credentials?:{token:string};enabled:boolean;autoIntake?:boolean;intakePaused?:boolean;jiraAssignee:string;jiraProjectKey:string;projectId:string;workspaceId?:string;readyStatuses:string[];issueTypes:string[];revision?:number;ownerUserId?:string}
 export interface JiraIntakeSnapshot {jiraKey:string;summary:string;status:string;issueType:string;assignee:string|null;assigneeName:string|null;jiraUpdatedAt:string|null;checkedAt:string;eligible:boolean;reasons:string[];ruleRevision:number}
 export interface SeatRuntime { environmentId:string;claudeCommand:string;claudeVersion:string;claudeSettingsFile:string|null;configurationSource:"local-default"|"local-settings-file";harnessRoot:string;settingsDigest:string|null;revision:number;checkedAt:string }
 export interface SeatCheck { id:string;label:string;status:"pass"|"fail"|"warn";message:string }

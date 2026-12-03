@@ -5,10 +5,18 @@ import { z } from "zod";
 import { badRequest, conflict, forbidden } from "../errors.js";
 import { secretService } from "../services/secrets.js";
 import { canCreateSeatIntake } from "./dsp7-seat-owners.js";
+import { findTaskJiraReservation, jiraBaseUrl } from "../services/seat-jira-identity.js";
 
 type Agent = typeof agents.$inferSelect;
 type Intake = { version: number; seat_id: string; jira_key: string; project_id: string; workspace_id?: string };
 export type JiraIntakeSnapshot = { jiraKey: string; summary: string; status: string; issueType: string; assignee: string | null; assigneeName: string | null; jiraUpdatedAt: string | null; checkedAt: string; eligible: boolean; reasons: string[]; ruleRevision: number };
+
+function assertReservationSource(agent: Agent, details: Record<string, unknown>) {
+  const rule = agent.adapterConfig.dsp7JiraDispatch as { jiraBaseUrl?: string } | undefined;
+  if (details.jiraBaseUrl && (!rule?.jiraBaseUrl || details.jiraBaseUrl !== jiraBaseUrl(rule.jiraBaseUrl))) {
+    throw conflict("Jira 来源与已有独占登记不一致");
+  }
+}
 
 export function readSeatIntake(agent: Agent, task: typeof issues.$inferSelect) {
   const raw = task.description?.match(/<!-- DSP7-JIRA-INTAKE (.*?) -->/)?.[1];
@@ -93,8 +101,10 @@ export function jiraIntakeSyncRoutes(db: Db, own: (req: Request) => Promise<Agen
       const {raw,intake} = readSeatIntake(fresh,task);
       if (raw!==data.request) throw conflict("接入申请已变化");
       await authorizeApplicantOrDispatch(tx as unknown as Db, fresh, task);
-      const [claim] = await tx.select().from(activityLog).where(and(eq(activityLog.companyId,agent.companyId),eq(activityLog.action,"dsp7.jira.reserved"),eq(activityLog.entityType,"dsp7_jira_claim"),eq(activityLog.entityId,intake.jira_key))).limit(1);
+      if ((fresh.adapterConfig.dsp7JiraDispatch as { intakePaused?: boolean } | undefined)?.intakePaused) throw conflict("席位已暂停接单");
+      const claim = await findTaskJiraReservation(tx as unknown as Db,agent.companyId,intake.jira_key,task.id);
       if (!claim || claim.details?.taskId!==task.id || claim.details?.seatId!==agent.id || claim.details?.machineId!==req.body.machine_id || claim.details?.machineFingerprint!==req.body.machine_fingerprint || claim.details?.request!==raw) throw forbidden("缺少本机独占接入登记");
+      assertReservationSource(fresh,claim.details);
       let receipt; try { receipt=JSON.parse(task.description?.match(/<!-- DSP7-INTAKE-RESULT (.*?) -->/)?.[1]??"{}"); } catch { throw conflict("接入结果无效"); }
       if (receipt.status!=="ready" || receipt.seat_id!==agent.id || receipt.jira_key!==intake.jira_key) throw conflict("请先完成本机接入准备");
       const [active] = await tx.select({id:heartbeatRuns.id}).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId,agent.id),inArray(heartbeatRuns.status,["queued","running","scheduled_retry"])));
@@ -146,13 +156,17 @@ export function jiraIntakeSyncRoutes(db: Db, own: (req: Request) => Promise<Agen
       const { raw, intake } = readSeatIntake(agent, task);
       if (raw !== data.request) throw conflict("接入申请已变化");
       await authorizeApplicantOrDispatch(tx as unknown as Db, fresh, task);
+      if (data.status === "blocked" && (fresh.adapterConfig.dsp7JiraDispatch as { intakePaused?: boolean } | undefined)?.intakePaused) {
+        return { taskId: task.id, status: task.status };
+      }
       const [active] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agent.id), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
       if (active) throw conflict("席位存在活动运行，不能由接入回执覆盖任务");
       let description = String(task.description ?? "").replace(/\n?<!-- DSP7-INTAKE-RESULT .*? -->/g, "");
       const update: Partial<typeof issues.$inferInsert> = { updatedAt: new Date() };
       if (data.status === "ready") {
-        const [claim] = await tx.select().from(activityLog).where(and(eq(activityLog.companyId, agent.companyId), eq(activityLog.action, "dsp7.jira.reserved"), eq(activityLog.entityType, "dsp7_jira_claim"), eq(activityLog.entityId, intake.jira_key))).limit(1);
+        const claim = await findTaskJiraReservation(tx as unknown as Db,agent.companyId,intake.jira_key,task.id);
         if (!claim || claim.details?.taskId !== task.id || claim.details?.seatId !== agent.id || claim.details?.machineId !== req.body.machine_id || claim.details?.machineFingerprint !== req.body.machine_fingerprint || claim.details?.request !== raw) throw forbidden("缺少本机对该申请的独占登记");
+        assertReservationSource(fresh,claim.details);
         if (!data.receipt || !data.receipt.description.includes(`DSP7-PILOT:${intake.jira_key}`) || !data.receipt.description.includes(`<!-- DSP7-JIRA-INTAKE ${raw} -->`)) throw badRequest("接入成功回执缺少登记身份");
         // The authenticated seat owns only this receipt and cannot alter source metadata.
         const marker = `\n\nDSP7-PILOT:${intake.jira_key}`;

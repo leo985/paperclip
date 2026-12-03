@@ -41,12 +41,12 @@ def git(repo, *args):
 
 def manual_rule(b,request,issue=None,allow_paused=False):
     """Use current saved seat scope without granting automatic execution."""
-    from pilot import BridgeError
+    from pilot import BridgeError, JiraIntakeDeferred
     from jira_dispatch import rule_for
     rule=rule_for(b)
     if not rule or not rule.get('jiraPatConfigured') or not rule.get('readyStatuses'):
         raise BridgeError('请先在席位接单设置中配置 Jira PAT 和允许开工状态')
-    if rule.get('intakePaused') and not allow_paused:raise BridgeError('席位已暂停接单，请先恢复接单')
+    if rule.get('intakePaused') and not allow_paused:raise JiraIntakeDeferred('席位已暂停接单，请先恢复接单')
     if not request['jira_key'].startswith(rule['jiraProjectKey']+'-'):
         raise BridgeError('工单所属 Jira 项目与席位规则不匹配；当前席位只接入 '+rule['jiraProjectKey']+' 项目')
     if request['project_id']!=rule['projectId']:
@@ -63,7 +63,7 @@ def manual_rule(b,request,issue=None,allow_paused=False):
 def process_requests(b):
     from seat_lifecycle import offline_requested
     if offline_requested(b):return
-    from pilot import BridgeError, TYPE_WORKFLOW, rows, now, read_json
+    from pilot import BridgeError, JiraIntakeDeferred, TransientApiError, TYPE_WORKFLOW, rows, now, read_json
     from seats import identity, reserve, verify_runtime
     if not b.cfg.get('web_jira_intake_enabled'): return
     local=identity(b)
@@ -158,6 +158,10 @@ def process_requests(b):
                     if uses_seat_rule:details['seat_rule_intake']=True
                     with b.db:b.db.execute('UPDATE pilots SET config=? WHERE jira_key=?',(json.dumps(details,ensure_ascii=False),key))
                 finish(b,task,request,b.pilot(key)['details'])
+            except JiraIntakeDeferred:
+                continue
+            except TransientApiError:
+                return
             except (BridgeError,ValueError,OSError,sqlite3.Error,subprocess.TimeoutExpired) as error:
                 message=str(error)[:1000]
                 latest=b.pc.request('GET','/issues/'+task['id'])

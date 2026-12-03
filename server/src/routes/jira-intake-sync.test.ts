@@ -52,6 +52,17 @@ describe("Jira intake synchronization and bounded machine receipts", () => {
     expect(response.status).toBe(200); expect(f.updates[0].status).toBe("blocked"); expect(f.updates[0].description).toContain("人工补充说明");
     expect(f.events[0]).toMatchObject({ actorType: "agent", agentId: seatId, entityId: taskId, action: "dsp7.jira.intake.result" });
   });
+
+  it("keeps a pending task queued when a paused seat submits an older bridge's blocked receipt", async () => {
+    const paused = {...agent,adapterConfig:{...agent.adapterConfig,dsp7JiraDispatch:{...rule,intakePaused:true}}};
+    const f = fixture([[paused],[task]]);
+    const response = await post(f.db,`/agents/${seatId}/dsp7-jira-intake/result`,{
+      taskId,request:raw,machine_id:"machine",machine_fingerprint:"fingerprint",status:"blocked",message:"席位已暂停接单",
+    });
+    expect(response).toEqual({status:200,body:{taskId,status:"backlog"}});
+    expect(f.updates).toHaveLength(0);
+    expect(f.events).toHaveLength(0);
+  });
   it("rejects receipts for another seat and never writes", async () => {
     const f = fixture([[agent], [{ ...task, description: task.description.replace(seatId, "other-seat") }]]);
     const response = await post(f.db, `/agents/${seatId}/dsp7-jira-intake/result`, { taskId, request: raw, status: "blocked", message: "x", machine_id: "machine", machine_fingerprint: "fingerprint" });

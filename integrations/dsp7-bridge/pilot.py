@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import datetime as dt
 from platform_support import fcntl
+import http.client
 import hashlib
 import importlib.util
 import json
@@ -41,6 +42,12 @@ INTEGRATION_INSTRUCTIONS = """接口联调必须加载 Harness 的 dsp-integrati
 class BridgeError(RuntimeError): pass
 
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
+class TransientApiError(BridgeError):
+    """A transport interruption for callers that can safely replay a request."""
+
+class JiraIntakeDeferred(BridgeError):
+    """Keep a pending Jira intake queued until its current gates allow work."""
+
 def digest(value): return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 def read_json(path):
     try:
@@ -131,10 +138,18 @@ class Api:
                 if len(raw)>5*1024*1024:raise BridgeError('API 响应过大')
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as e:
-            try:message=str(json.loads(e.read(8192)).get('error') or '')[:500]
-            except (ValueError,UnicodeDecodeError):message=''
-            raise BridgeError(f'API {method} {path.split("?")[0]} HTTP {e.code}: {message}') from e
-        except (urllib.error.URLError,TimeoutError,OSError):raise BridgeError('API 网络异常') from None
+            if e.code in (408, 502, 503, 504):
+                e.close()
+                raise TransientApiError(f'API HTTP {e.code}') from None
+            try:payload=json.loads(e.read(8192))
+            except (ValueError,UnicodeDecodeError):payload={}
+            if not isinstance(payload,dict):payload={}
+            message=str(payload.get('error') or '')[:500]
+            error_type=JiraIntakeDeferred if e.code==409 and payload.get('code')=='jira_intake_deferred' else BridgeError
+            raise error_type(f'API {method} {path.split("?")[0]} HTTP {e.code}: {message}') from e
+        except (OSError, http.client.IncompleteRead) as error:
+            cause = getattr(error, 'reason', error)
+            raise TransientApiError(f'API 网络异常（{type(cause).__name__}）') from None
 
 def load_module(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec)

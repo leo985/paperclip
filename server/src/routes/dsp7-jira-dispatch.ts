@@ -1,3 +1,5 @@
+import { assertUniqueAutoIntake, jiraIntakeDeferred, verifyAutoIntakeStart } from "../services/seat-jira-auto-intake.js";
+import { jiraBaseUrl } from "../services/seat-jira-identity.js";
 import { startupRetryBlockedReason } from "../services/seat-startup-retry.js";
 import { seatCanAcceptWork } from "@paperclipai/shared";
 import { assertDeliveryCodingAdmission } from "../services/delivery-admission.js";
@@ -14,7 +16,7 @@ import { acknowledgeStoppedSeatConversation, hasSeatStopIntent } from "../servic
 import { jiraIntakeSyncRoutes, syncJiraIntake } from "./jira-intake-sync.js";
 
 const word=z.string().trim().min(1).max(100).refine(v=>!/[\r\n\0]/.test(v));
-export const jiraDispatchSchema=z.object({enabled:z.boolean(),intakePaused:z.boolean().optional().default(false),jiraAssignee:word,jiraProjectKey:z.string().regex(/^[A-Z][A-Z0-9_]*$/),projectId:z.string().uuid(),workspaceId:z.string().uuid().optional(),readyStatuses:z.array(word).min(1).max(1000),jiraBaseUrl:z.string().url().max(2048).refine(v=>{try{const u=new URL(v);return ["http:","https:"].includes(u.protocol)&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{return false;}}),issueTypes:z.array(z.enum(["编码","前端编码","功能","内部缺陷","线上问题","系统设计","系统设计补充","接口联调"])).min(1).max(8)}).strict();
+export const jiraDispatchSchema=z.object({enabled:z.boolean(),autoIntake:z.boolean().optional().default(false),intakePaused:z.boolean().optional().default(false),jiraAssignee:word,jiraProjectKey:z.string().regex(/^[A-Z][A-Z0-9_]*$/),projectId:z.string().uuid(),workspaceId:z.string().uuid().optional(),readyStatuses:z.array(word).min(1).max(1000),jiraBaseUrl:z.string().url().max(2048).refine(v=>{try{const u=new URL(v);return ["http:","https:"].includes(u.protocol)&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{return false;}}),issueTypes:z.array(z.enum(["编码","前端编码","功能","内部缺陷","线上问题","系统设计","系统设计补充","接口联调"])).min(1).max(8)}).strict();
 type Agent=typeof agents.$inferSelect;
 type Rule=z.infer<typeof jiraDispatchSchema>&{revision:number;ownerUserId:string;jiraSecretId?:string;jiraAccountOwnerUserId?:string};
 export function dispatchRule(agent:Agent):Rule|null {return agent.adapterConfig.dsp7JiraDispatch as Rule??null;}
@@ -36,7 +38,10 @@ export async function platformDispatchRecord(db:Db,agent:Agent,taskId:string) {
  const [record]=await db.select().from(activityLog).where(and(eq(activityLog.companyId,agent.companyId),eq(activityLog.agentId,agent.id),eq(activityLog.action,"dsp7.platform.dispatch.changed"),eq(activityLog.entityId,taskId))).orderBy(desc(activityLog.createdAt)).limit(1);
  return record;
 }
-export async function platformAuthorization(db:Db,agent:Agent,task:typeof issues.$inferSelect,options:{allowStoppedRetry?:boolean}={}) {
+function assertAutoIntakeScope(rule: Rule, details: Record<string, unknown>) {
+ if(!rule.autoIntake || details.jiraBaseUrl!==jiraBaseUrl(rule.jiraBaseUrl) || details.jiraAssignee!==rule.jiraAssignee)throw forbidden("自动接单规则或经办人已变化");
+}
+export async function platformAuthorization(db:Db,agent:Agent,task:typeof issues.$inferSelect,options:{allowStoppedRetry?:boolean;start?:boolean}={}) {
  const raw=task.description?.match(/<!-- DSP7-JIRA-INTAKE (.*?) -->/)?.[1];
  let intake;try{intake=JSON.parse(raw??"");}catch{throw forbidden("平台派单申请无效");}
  if(![3,4].includes(intake.version)||intake.status_source!=="seat_rule"||intake.seat_id!==agent.id||task.projectId!==intake.project_id||!task.createdByUserId||task.createdByAgentId)throw forbidden("需要网页创建的席位规则接入申请");
@@ -55,6 +60,7 @@ export async function platformAuthorization(db:Db,agent:Agent,task:typeof issues
  const rule=manualIntakeRule(agent,intake,{allowPaused:true});
  if(!rule.enabled)throw forbidden("席位尚未开启平台派单执行，请在接单设置中启用");
  const record=await platformDispatchRecord(db,agent,task.id);
+ if(record?.details?.autoIntake===true)assertAutoIntakeScope(rule,record.details);
  const creatorAllowed=await canCreateSeatIntake(db,agent,task.createdByUserId);
  const managerAllowed=await isSeatManagerUser(db,agent.companyId,typeof record?.details?.managerAuthorizedBy==="string"?record.details.managerAuthorizedBy:null);
  if((!creatorAllowed&&!managerAllowed)||record?.details?.state!=="authorized"||record.details.request!==raw||record.details.ownerUserId!==rule.ownerUserId)throw forbidden("任务没有有效的平台派单授权，或负责人已变化");
@@ -64,10 +70,12 @@ export async function platformAuthorization(db:Db,agent:Agent,task:typeof issues
   if(!source||source.resultJson?.dsp7StopIntent||source.resultJson?.cancelledByActorType==="user"||await hasSeatStopIntent(db,agent.companyId,agent.id,source.id))throw forbidden("用户已明确停止，不能继续此前准备的自动重试；请明确恢复执行");
  }
  if(["done","cancelled"].includes(task.status))throw forbidden("任务已结束或阻塞，不能自动启动");
+ if(options.start && rule.intakePaused)throw jiraIntakeDeferred("席位已暂停接单，当前运行可继续");
+ if(options.start && record.details.autoIntake===true)await verifyAutoIntakeStart(db,agent,intake.jira_key);
  return rule;
 }
-export async function dispatchAuthorization(db:Db,agent:Agent,task:typeof issues.$inferSelect) {
- if(task.createdByUserId)return platformAuthorization(db,agent,task);
+export async function dispatchAuthorization(db:Db,agent:Agent,task:typeof issues.$inferSelect,options:{start?:boolean}={}) {
+ if(task.createdByUserId)return platformAuthorization(db,agent,task,options);
  const rule=dispatchRule(agent);
  // Legacy active runs retain monitoring; Jira-discovered queued work cannot start.
  if(task.status!=="in_progress")throw forbidden("Jira 指派不再触发执行，请在智研平台派单");
@@ -123,9 +131,10 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
    const action=parsed.data.action;
    let retryingIntake=false;
    let retryingStartup=false;
+   let requiresApplicantGrant=false;
    if(action!=="cancel") await assertDeliveryCodingAdmission(tx as unknown as Db,agent.companyId,intake.project_id,intake.jira_key);
    if(action==="resume"){
-    await platformAuthorization(tx as unknown as Db,fresh,task,{allowStoppedRetry:true});
+    await platformAuthorization(tx as unknown as Db,fresh,task,{allowStoppedRetry:true,start:true});
     if(!presence?.capabilities?.includes("execution-recovery-v1"))throw conflict("请先更新席位客户端以支持中断恢复");
     if(!presence.lastSeenAt||Date.now()-Date.parse(presence.lastSeenAt)>90000)throw conflict("请等待席位上线并核验旧进程已停止");
     const [active]=await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId,agent.id),inArray(heartbeatRuns.status,["queued","running","scheduled_retry"]),sql`(${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id} or ${heartbeatRuns.contextSnapshot}->>'taskId' = ${task.id})`));
@@ -156,9 +165,17 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
     }
     if(!presence?.capabilities?.includes("platform-dispatch-v1"))throw conflict("请先更新席位客户端，等待新版能力上报后再派单");
     const comments=await tx.select().from(issueComments).where(and(eq(issueComments.issueId,task.id),eq(issueComments.companyId,agent.companyId),eq(issueComments.authorUserId,task.createdByUserId)));
-    if(!managerDispatch&&!comments.some(c=>!c.authorAgentId&&!c.deletedAt&&c.body.includes(`<!-- DSP7-JIRA-INTAKE-AUTH ${raw} -->`)))throw forbidden("缺少原申请人的接入授权评论");
+    requiresApplicantGrant=!managerDispatch&&!comments.some(c=>!c.authorAgentId&&!c.deletedAt&&c.body.includes(`<!-- DSP7-JIRA-INTAKE-AUTH ${raw} -->`));
    }
    const previous=await platformDispatchRecord(tx as unknown as Db,fresh,task.id);
+   const previousAutoIntake=previous?.details?.autoIntake===true?previous.details:null;
+   if(requiresApplicantGrant&&(previousAutoIntake?.request!==raw||previousAutoIntake?.ownerUserId!==rule.ownerUserId)){
+    throw forbidden("缺少原申请人的接入授权评论");
+   }
+   if(action==="authorize"&&previousAutoIntake){
+    assertAutoIntakeScope(rule,previousAutoIntake);
+    await verifyAutoIntakeStart(tx as unknown as Db,fresh,intake.jira_key);
+   }
    if(action==="authorize"&&retryingStartup&&!recoveringStartup&&previous?.details?.state==="authorized"){
     const reason=await startupRetryBlockedReason(tx as unknown as Db,fresh,task);
     if(reason)throw conflict(reason);
@@ -174,7 +191,10 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
     task.status="backlog";task.unblockDescriptor=null;
    }
    if(!retryingIntake&&!retryingStartup&&action!=="resume"&&previous?.details?.state===state&&previous.details.request===raw&&previous.details.ownerUserId===rule.ownerUserId&&(!managerDispatch||previous.details.managerAuthorizedBy===req.actor.userId))return {taskId:task.id,state,authorizationId:previous.id};
-   const [record]=await tx.insert(activityLog).values({companyId:agent.companyId,agentId:agent.id,actorType:"user",actorId:req.actor.userId!,action:"dsp7.platform.dispatch.changed",entityType:"issue",entityId:task.id,responsibleUserId:rule.ownerUserId,details:{state,request:raw,ownerUserId:rule.ownerUserId,...(managerDispatch?{managerAuthorizedBy:req.actor.userId}:{}),...(action==="resume"?{recovery:true}: {}),...(recoveringStartup?{startupRecovery:true}: {})}}).returning();
+   const priorSource=previousAutoIntake?{
+    autoIntake:true,jiraBaseUrl:previousAutoIntake.jiraBaseUrl,jiraAssignee:previousAutoIntake.jiraAssignee,ruleRevision:previousAutoIntake.ruleRevision,
+   }:{};
+   const [record]=await tx.insert(activityLog).values({companyId:agent.companyId,agentId:agent.id,actorType:"user",actorId:req.actor.userId!,action:"dsp7.platform.dispatch.changed",entityType:"issue",entityId:task.id,responsibleUserId:rule.ownerUserId,details:{state,request:raw,ownerUserId:rule.ownerUserId,...priorSource,...(managerDispatch?{managerAuthorizedBy:req.actor.userId}:{}),...(action==="resume"?{recovery:true}: {}),...(recoveringStartup?{startupRecovery:true}: {})}}).returning();
    const command=state==="authorized"?await enqueue?.(tx as unknown as Db,fresh,action==="resume"?{...task,status:"backlog",unblockDescriptor:null}:task,req.actor.userId!,record.id):null;
    return {taskId:task.id,state,authorizationId:record.id,command};
   });res.json(result);
@@ -304,6 +324,14 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${agent.companyId+":jira-dispatch-rules"},0))`);
    const [current]=await tx.select().from(agents).where(eq(agents.id,agent.id)).for("update");
    if(!canConfigureSeat(req,current.companyId,current.adapterConfig.dsp7Seat as Record<string,unknown>))throw forbidden("席位负责人已变化，请刷新页面");
+   if(data.autoIntake){
+    if(!data.enabled)throw badRequest("自动接单需要启用席位执行");
+    const capabilities=(current.adapterConfig.dsp7SeatPresence as {capabilities?:string[]}|undefined)?.capabilities;
+    if(!capabilities?.includes("platform-dispatch-v1")||!capabilities.includes(HARNESS_REPOSITORY_MANAGEMENT_CAPABILITY))throw conflict("请先让支持平台派单与 Harness 仓库管理的席位客户端上线一次");
+    const allowed=(process.env.PAPERCLIP_JIRA_ALLOWED_ORIGINS??"http://jira.fingard.com:6001").split(",").map(v=>v.trim());
+    if(!allowed.includes(new URL(data.jiraBaseUrl).origin))throw badRequest("此 Jira 地址尚未允许服务器自动接单");
+    await assertUniqueAutoIntake(tx as unknown as Db,current,data);
+   }
    let jiraSecretId=dispatchRule(current)?.jiraSecretId;
    if(!credentials&&jiraSecretId&&dispatchRule(current)?.jiraBaseUrl!==data.jiraBaseUrl)throw badRequest("更换 Jira 地址时请重新填写 PAT");
    if(credentials){
@@ -334,7 +362,12 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
  });
  router.post("/agents/:id/dsp7-jira-dispatch/verify",async(req,res)=>{
   const agent=await own(req);const [task]=await db.select().from(issues).where(and(eq(issues.id,String(req.body.taskId)),eq(issues.companyId,agent.companyId)));
-  if(!task)throw badRequest("任务不存在");const rule=await dispatchAuthorization(db,agent,task);if(req.body.start===true&&(rule.intakePaused||task.status==="blocked"))throw conflict("席位已暂停接单，当前运行可继续");res.json({rule:publicRule(agent)});
+  if(!task)throw badRequest("任务不存在");
+  const start=req.body.start===true;
+  const rule=await dispatchAuthorization(db,agent,task,{start});
+  if(start&&rule.intakePaused)throw jiraIntakeDeferred("席位已暂停接单，当前运行可继续");
+  if(start&&task.status==="blocked")throw conflict("工单已阻塞，请处理后再启动");
+  res.json({rule:publicRule(agent)});
  });
  router.post("/agents/:id/dsp7-jira-dispatch/discover",async(req,_res)=>{
   await own(req);throw forbidden("Jira 指派不再自动创建执行任务，请在智研平台派单");

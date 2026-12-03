@@ -6,7 +6,7 @@ const rows=deliveryContractInventory(root);
 function combine(codes){return codes.length===1?codes[0]:codes.reduce((a,b)=>a?'z.intersection('+a+','+b+')':b,'');}
 const manual={
  'POST /api/companies/{companyId}/dsp7-seats/{id}/verify':'z.object({revision:z.number().int().positive()})',
- 'POST /api/agents/{id}/dsp7-jira-dispatch/verify':'z.object({taskId:z.string().uuid()})',
+ 'POST /api/agents/{id}/dsp7-jira-dispatch/verify':'z.object({taskId:z.string().uuid(),start:z.boolean().optional()})',
  'POST /api/agents/{id}/dsp7-jira-intake/authorize':'z.object({taskId:z.string().uuid()})',
 };
 const preview=rows.find(r=>r.path==='/api/companies/{companyId}/delivery-intake/preview');

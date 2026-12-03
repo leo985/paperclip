@@ -1,4 +1,5 @@
 """Platform intake must not resolve repositories or mutate business Git trees."""
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -7,9 +8,10 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pilot import Bridge, TYPE_WORKFLOW
+from pilot import Api, Bridge, JiraIntakeDeferred, TransientApiError, TYPE_WORKFLOW
 import jira_intake
 
 
@@ -75,6 +77,31 @@ class HarnessManagedIntakeTests(unittest.TestCase):
         self.assertIsNone(details['worktree'])
         self.assertNotIn('source_repo', details)
         self.assertNotIn('source_workspace_id', details)
+
+    def test_deferred_and_transient_checks_leave_intake_in_the_queue(self):
+        request = {'version': 4, 'status_source': 'seat_rule', 'seat_id': 'seat',
+                   'jira_key': 'TEST-1', 'project_id': self.project}
+        task = {'id': 'task', 'status': 'backlog',
+                'description': '<!-- DSP7-JIRA-INTAKE ' + json.dumps(request) + ' -->'}
+        b = SimpleNamespace(cfg={'database': str(self.root / 'bridge.sqlite3'), 'web_jira_intake_enabled': True,
+                                 'company_id': 'company', 'agent_id': 'seat', '_platform_dispatches': {'task': 'grant'}},
+                            db=self.db, pc=SimpleNamespace(request=Mock(return_value=[task])))
+        for error in (JiraIntakeDeferred('席位已暂停接单'), TransientApiError('API HTTP 503')):
+            with self.subTest(error=type(error).__name__), \
+                 patch('seats.identity', return_value={'seat_id': 'seat'}), patch('seats.verify_runtime'), \
+                 patch('seats.seat_api') as seat_api, patch('seats.reserve') as reserve, \
+                 patch('jira_dispatch.verify', side_effect=error):
+                jira_intake.process_requests(b)
+                reserve.assert_not_called()
+                seat_api.assert_not_called()
+        self.assertEqual(self.db.execute('SELECT count(*) FROM intake_jobs').fetchone()[0], 0)
+
+    def test_client_recognizes_the_server_deferral_code(self):
+        url = 'https://paperclip.example/api/agents/seat/dsp7-jira-dispatch/verify'
+        payload = io.BytesIO(json.dumps({'code': 'jira_intake_deferred', 'error': 'paused'}).encode())
+        with patch('pilot.urllib.request.urlopen', side_effect=HTTPError(url, 409, 'Conflict', {}, payload)):
+            with self.assertRaises(JiraIntakeDeferred):
+                Api('https://paperclip.example/api', 'fixture').request('POST', '/agents/seat/dsp7-jira-dispatch/verify', {})
 
     def test_completion_requires_domain_evidence_without_imposing_one_source_tree(self):
         folder = self.root / 'tickets/feature-TEST-1'

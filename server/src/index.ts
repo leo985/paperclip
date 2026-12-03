@@ -1,3 +1,4 @@
+import { createSeatJiraIntakeScheduler } from "./services/seat-jira-auto-intake.js";
 import { sweepDeliveryWorkflows } from "./services/delivery-workflows.js";
 import { createDeliverySourceOperations } from "./services/delivery-source-operations.js";
 import { createDeliveryMonthlyScheduler } from "./services/delivery-monthly-schedule.js";
@@ -1159,6 +1160,7 @@ async function startServerWithDatabaseTeardown(
   };
   const executionControlSweepsInFlight = new Set<string>();
   const syncDeliveryMonth = createDeliveryMonthlyScheduler(db, createDeliverySourceOperations(db));
+  const scanSeatJira = createSeatJiraIntakeScheduler(db);
   let nextDeliveryScheduleCheck = 0;
   const executionControlSweeps = [
     ["finalization", () => reconcileAbandonedExecutionControl(db)],
@@ -1167,6 +1169,7 @@ async function startServerWithDatabaseTeardown(
     ["status_delivery", () => deliverExecutionStatuses(db)],
     ["automatic_disposition", () => settleUnrecoverableExecutions(db)],
     ["delivery_workflows", () => sweepDeliveryWorkflows(db)],
+    ["seat_jira_auto_intake", () => scanSeatJira(() => heartbeatSchedulerStopped)],
     ["delivery_monthly_schedule", () => {
       const now = Date.now();
       if (now < nextDeliveryScheduleCheck) return;

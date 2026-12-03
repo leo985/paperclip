@@ -16,6 +16,7 @@ import { deliveryIntakeRoutes } from "./delivery-intake.js";
 import { deliveryInsightsRoutes } from "./delivery-insights.js";
 import { dsp7SeatOwnerRoutes, canConfigureSeat, requireSeatOwner, isSeatManager, seatOwnerId } from "./dsp7-seat-owners.js";
 import { logger } from "../middleware/logger.js";
+import { findTaskJiraReservation } from "../services/seat-jira-identity.js";
 import { seatBotRoutes, notifySeatBot, validateSeatBotTarget, validateSeatGroupTarget } from "./dsp7-seat-bots.js";
 import { dsp7JiraDispatchRoutes, dispatchRule, dispatchAuthorization, platformAuthorization, publicRule } from "./dsp7-jira-dispatch.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -161,7 +162,7 @@ export function dsp7SeatControlRoutes(db: Db) {
     if (raw) {
       let intake;try { intake=JSON.parse(raw); } catch { throw badRequest("工单登记无效"); }
       if (intake.seat_id !== agent.id) throw forbidden("工单属于其他席位");
-      const [claim]=await tx.select().from(activityLog).where(and(eq(activityLog.companyId,agent.companyId),eq(activityLog.action,"dsp7.jira.reserved"),eq(activityLog.entityId,intake.jira_key))).limit(1);
+      const claim=await findTaskJiraReservation(tx,agent.companyId,intake.jira_key,task.id);
       if (claim?.details?.taskId !== task.id || claim.details.seatId !== agent.id) throw conflict("工单缺少独占登记");
     } else if (task.assigneeAgentId !== agent.id) {
       const presence=agent.adapterConfig.dsp7SeatPresence as {tasks?:Array<{taskId:string;mode:string}>}|undefined;

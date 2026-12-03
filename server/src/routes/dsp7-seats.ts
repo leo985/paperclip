@@ -3,7 +3,7 @@ import { seatConcurrencyLimit } from "@paperclipai/shared";
 import { publicSeatLaunchOptions } from "@paperclipai/shared";
 import { assertSeatBudgetAdmission } from "../services/seat-budget-admission.js";
 import { canConfigureSeat, seatOwnerId, canCreateSeatIntake } from "./dsp7-seat-owners.js";
-import { dispatchAuthorization, publicRule, manualIntakeRule, platformDispatchRecord, platformAuthorization } from "./dsp7-jira-dispatch.js";
+import { dispatchAuthorization, dispatchRule, publicRule, manualIntakeRule, platformDispatchRecord, platformAuthorization } from "./dsp7-jira-dispatch.js";
 import { dsp7SeatControlRoutes, defaultSeatPolicy, isSeatOnline } from "./dsp7-seat-control.js";
 import { createHash } from "node:crypto";
 import { Router } from "express";
@@ -14,6 +14,8 @@ import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { withAgentStartLock } from "../services/agent-start-lock.js";
 
+import { findJiraReservation, findTaskJiraReservation, jiraBaseUrl, jiraIssueSourceMatches } from "../services/seat-jira-identity.js";
+import { jiraIntakeDeferred } from "../services/seat-jira-auto-intake.js";
 
 const identity = z.object({ seat_id: z.string().uuid(), machine_id: z.string().uuid(), machine_fingerprint: z.string().regex(/^[a-f0-9]{64}$/) });
 function executorDigest(config: Record<string, unknown>, environment: { driver: string; config: Record<string, unknown>; envVars: Record<string, unknown> }) {
@@ -230,33 +232,45 @@ export function dsp7SeatRoutes(db: Db) {
     let intake: z.infer<typeof requestSchema>;
     try { intake = requestSchema.parse(JSON.parse(raw ?? "")); } catch { throw badRequest("需要有效的网页接入申请"); }
     if (intake.seat_id !== local.seat_id || task.projectId !== intake.project_id || (!task.createdByUserId && task.createdByAgentId !== agent.id) || (task.createdByAgentId && task.createdByAgentId !== agent.id)) throw forbidden("申请的席位或创建人不匹配");
-    const platformRecord=task.createdByUserId?await platformDispatchRecord(db,agent,task.id):null;
-    const autoRule=task.createdByAgentId===agent.id?await dispatchAuthorization(db,agent,task):platformRecord?await platformAuthorization(db,agent,task):null;
-    if(intake.version!==2)manualIntakeRule(agent,intake);
-    const ownerUserId=autoRule?.ownerUserId??task.createdByUserId;
-    if (!autoRule&&!await canCreateSeatIntake(db,agent,task.createdByUserId)) throw forbidden("申请人未获该席位授权");
     const result = await db.transaction(async (tx) => {
-      // Serialize all registrations of the same company/Jira, across projects and machines.
+      // Share the key lock with legacy registration, intake scanning and delivery admission.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${task.companyId + ":dsp7:" + intake.jira_key}, 0))`);
-      const [previous] = await tx.select().from(activityLog).where(and(eq(activityLog.companyId, task.companyId), eq(activityLog.action, "dsp7.jira.reserved"), eq(activityLog.entityType, "dsp7_jira_claim"), eq(activityLog.entityId, intake.jira_key))).limit(1);
+      const dbTx = tx as unknown as Db;
+      const [freshAgent]=await tx.select().from(agents).where(and(eq(agents.id,agent.id),eq(agents.companyId,task.companyId))).for("update");
+      const freshSeat = freshAgent?.adapterConfig.dsp7Seat as Record<string, unknown> | undefined;
+      if (!freshSeat || freshSeat.machineId !== local.machine_id || freshSeat.machineFingerprint !== local.machine_fingerprint
+        || freshAgent.adapterConfig.dsp7WebJiraIntake !== true || ["paused","terminated","pending_approval"].includes(freshAgent.status)) throw forbidden("席位登记已变化");
+      const rule = dispatchRule(freshAgent);
+      const source = rule?.jiraBaseUrl ? jiraBaseUrl(rule.jiraBaseUrl) : null;
+      if(rule?.intakePaused)throw jiraIntakeDeferred("席位已暂停接单");
+      if(intake.version!==2)manualIntakeRule(freshAgent,intake);
+      const [current] = await tx.select().from(issues).where(and(eq(issues.id, id),eq(issues.companyId,task.companyId))).for("update");
+      if (!current || current.projectId !== intake.project_id || current.description?.match(/<!-- DSP7-JIRA-INTAKE (.*?) -->/)?.[1] !== raw) throw conflict("申请已变化，停止登记");
+      const platformRecord=current.createdByUserId?await platformDispatchRecord(dbTx,freshAgent,current.id):null;
+      const previous = await findJiraReservation(dbTx, task.companyId, intake.jira_key, source);
       if (previous) {
         const details = previous.details ?? {};
         if (details.taskId !== id || details.seatId !== local.seat_id || details.machineId !== local.machine_id || details.machineFingerprint !== local.machine_fingerprint || details.request !== raw) throw conflict("该 Jira 已由另一任务或席位独占登记；请联系管理员核对，不能自动接管");
+        if (platformRecord) await platformAuthorization(dbTx,freshAgent,current);
+        else if (current.createdByAgentId===agent.id) await dispatchAuthorization(dbTx,freshAgent,current);
+        else if (!await canCreateSeatIntake(dbTx,freshAgent,current.createdByUserId)) throw forbidden("申请人未获该席位授权");
         return details;
       }
-      const [freshAgent]=await tx.select().from(agents).where(eq(agents.id,agent.id)).for("update");
-      if(intake.version!==2)manualIntakeRule(freshAgent,intake);
-      if((freshAgent.adapterConfig.dsp7JiraDispatch as {intakePaused?:boolean})?.intakePaused)throw conflict("席位已暂停接单");
-      const [current] = await tx.select().from(issues).where(eq(issues.id, id)).for("update");
-      if (!current || current.status !== "backlog" || current.assigneeAgentId || current.assigneeUserId || current.projectId !== intake.project_id || current.description?.match(/<!-- DSP7-JIRA-INTAKE (.*?) -->/)?.[1] !== raw) throw conflict("申请已变化，停止登记");
+      if (current.status !== "backlog" || current.assigneeAgentId || current.assigneeUserId) throw conflict("申请已变化，停止登记");
+      if (await findTaskJiraReservation(dbTx,task.companyId,intake.jira_key,id)) throw conflict("申请的 Jira 来源与已有独占登记不一致");
+      const autoRule=current.createdByAgentId===agent.id?await dispatchAuthorization(dbTx,freshAgent,current)
+        :platformRecord?await platformAuthorization(dbTx,freshAgent,current,{start:true}):null;
+      const ownerUserId=autoRule?.ownerUserId??current.createdByUserId;
+      if (!autoRule&&!await canCreateSeatIntake(dbTx,freshAgent,current.createdByUserId)) throw forbidden("申请人未获该席位授权");
       const comments = await tx.select().from(issueComments).where(and(eq(issueComments.issueId, id), eq(issueComments.companyId, task.companyId), eq(issueComments.authorUserId, task.createdByUserId!), isNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)));
       if (!autoRule && !comments.some(c => c.body.includes(`<!-- DSP7-JIRA-INTAKE-AUTH ${raw} -->`))) throw forbidden("缺少真实申请人的接入授权评论");
-      const [workflowTask]=await tx.select({id:issues.id}).from(issues).where(and(eq(issues.companyId,task.companyId),sql`${issues.description} like ${'%<!-- DELIVERY-WORKFLOW {"jira_key":"'+intake.jira_key+'"%'}`)).limit(1);
+      const sourceMatches = jiraIssueSourceMatches(intake.jira_key, source);
+      const [workflowTask]=await tx.select({id:issues.id}).from(issues).where(and(eq(issues.companyId,task.companyId),sourceMatches,sql`${issues.description} like ${'%<!-- DELIVERY-WORKFLOW {"jira_key":"'+intake.jira_key+'"%'}`)).limit(1);
       if(workflowTask&&workflowTask.id!==id)throw conflict("该 Jira 已纳入条目自动交付流程，请从条目页面管理，不能另行接管");
       // Also fence pre-existing/legacy formal registrations, which have no new reservation record.
-      const legacy = await tx.select({ id: issues.id, description: issues.description }).from(issues).where(and(eq(issues.companyId, task.companyId), sql`${issues.description} like ${"%DSP7-PILOT:" + intake.jira_key + "%"}`));
+      const legacy = await tx.select({ id: issues.id, description: issues.description }).from(issues).where(and(eq(issues.companyId, task.companyId), sourceMatches, sql`${issues.description} like ${"%DSP7-PILOT:" + intake.jira_key + "%"}`));
       if (legacy.some(item => item.id !== id && item.description?.split(/\s/).includes("DSP7-PILOT:" + intake.jira_key))) throw conflict("该 Jira 已存在旧版登记，请先人工核对执行归属");
-      const details = { taskId: id, jiraKey: intake.jira_key, seatId: local.seat_id, machineId: local.machine_id, machineFingerprint: local.machine_fingerprint, ownerUserId, request: raw };
+      const details = { taskId: id, jiraKey: intake.jira_key, seatId: local.seat_id, machineId: local.machine_id, machineFingerprint: local.machine_fingerprint, ownerUserId, request: raw, ...(source ? { jiraBaseUrl: source } : {}) };
       await tx.insert(activityLog).values({ companyId: task.companyId, actorType: "agent", actorId: local.seat_id, agentId: local.seat_id, action: "dsp7.jira.reserved", entityType: "dsp7_jira_claim", entityId: intake.jira_key, responsibleUserId: ownerUserId, details });
       return details;
     });
@@ -272,12 +286,13 @@ export function dsp7SeatRoutes(db: Db) {
     try { intake = requestSchema.parse(JSON.parse(raw)); } catch { throw conflict("旧版或无效的网页申请不能领取执行权，请迁移到席位接入"); }
     assertCompanyAccess(req, task.companyId);
     if (req.actor.type !== "agent" || req.actor.agentId !== intake.seat_id || req.body.agentId !== intake.seat_id) throw forbidden("只有所选席位可领取执行权");
-    const [claim] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, task!.companyId), eq(activityLog.action, "dsp7.jira.reserved"), eq(activityLog.entityType, "dsp7_jira_claim"), eq(activityLog.entityId, intake.jira_key))).limit(1);
+    const claim = await findTaskJiraReservation(db, task.companyId, intake.jira_key, task.id);
     if (claim?.details?.taskId !== task!.id || claim.details.seatId !== intake.seat_id || claim.details.request !== raw) throw conflict("该任务未取得 Jira 独占登记");
     if(intake.version!==2){
       const [currentAgent]=await db.select().from(agents).where(and(eq(agents.id,intake.seat_id),eq(agents.companyId,task!.companyId)));
       if(!currentAgent)throw forbidden("席位不存在");
-      manualIntakeRule(currentAgent,intake);
+      const rule=manualIntakeRule(currentAgent,intake);
+      if (claim.details.jiraBaseUrl && claim.details.jiraBaseUrl !== jiraBaseUrl(rule.jiraBaseUrl)) throw conflict("Jira 来源与已有独占登记不一致");
     }
     await assertSeatBudgetAdmission(db,{companyId:task!.companyId,agentId:intake.seat_id,projectId:task!.projectId,taskId:task!.id});
     next();
