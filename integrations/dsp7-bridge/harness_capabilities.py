@@ -55,7 +55,21 @@ def project_bundle_pin(root):
         release = json.loads(path.read_bytes())
         if release.get('sharedSkillSource') != 'verified-bundle':
             return None
-        project, digest = release['project'], release['bundleDigest']
+        project = release['project']
+        if 'bundleDigest' in release:
+            digest = release['bundleDigest']
+        else:
+            npm = release['npm']
+            receipt_path = root / '.claude/harness-v2-local/last-good-release.json'
+            if receipt_path.resolve() != receipt_path:
+                raise ValueError()
+            receipt = json.loads(receipt_path.read_bytes())
+            if (receipt['project'] != project or
+                    not all(isinstance(npm[key], str) and npm[key] and npm[key] == receipt['npm'][key]
+                            for key in ('name', 'channel', 'registry'))):
+                raise ValueError()
+            path = receipt_path
+            digest = receipt['bundleDigest']
         if not re.fullmatch(r'[a-z][a-z0-9-]*', project) or not re.fullmatch(r'[a-f0-9]{64}', digest):
             raise ValueError()
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -75,7 +89,13 @@ def installed_bundle_skills(bridge, root, project, digest):
         index = json.loads((Path(checked['resourceRoot']) / 'method-index.json').read_bytes())
         if index['schema'] != 'harness.method-index/1':
             raise ValueError()
-        return {item['nativeId'] for item in index['methods']}
+        methods = {item['nativeId'] for item in index['methods']}
+        shared_workflows = {
+            'write-design-doc': 'jira-design-doc', 'develop-feature': 'jira-feature-dev',
+            'fix-bug': 'jira-bug-fix', 'review-code': 'jira-code-review',
+            'review-design': 'jira-design-review',
+        }
+        return methods | {legacy for name, legacy in shared_workflows.items() if name in methods}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         raise BridgeError('已安装产品组合或技能索引校验失败') from None
 
@@ -98,6 +118,8 @@ def inspect(root, kind, profile='default', *, bridge=None):
     if pin:
         release_path, project, digest = pin
         files.append(release_path)
+        if release_path.name == 'last-good-release.json':
+            files.append(root / 'harness/v2-claude-release.json')
         bundle_skills = installed_bundle_skills(bridge, root, project, digest)
     roles = []
     for role, skill in ROLE_SKILLS[kind].items():
@@ -109,7 +131,10 @@ def inspect(root, kind, profile='default', *, bridge=None):
                 if not contract.is_file():continue
                 protocols=json.loads(contract.read_text(encoding='utf-8'))
                 if protocols.get(role)!={'workflow': 'design-review' if role=='design-review' else 'testcase-review', 'guardRole':role,'version':1}:continue
-                files += [contract,root/'harness/issue-policy.json',path.parent/'templates/state.json']
+                template = path.parent / 'templates/state.json'
+                if bundle_skills is not None and not template.exists():
+                    template = root / 'harness/templates/workflow-state' / (skill + '.json')
+                files += [contract,root/'harness/issue-policy.json',template]
                 layout=root/'harness/artifact-layout.json'
                 if layout.is_file():files.append(layout)
                 files += [root/'harness/scripts'/name for name in ('issue_guard.py','execution_time.py','zhiyan_bridge.py','zhiyan_auto.py')]
