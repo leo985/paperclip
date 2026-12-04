@@ -83,6 +83,23 @@ class CapabilityInspectionTest(unittest.TestCase):
                 with self.assertRaisesRegex(BridgeError, '校验失败'):
                     inspect(root, 'development', bridge=bridge)
 
+    def test_channel_release_requires_matching_local_installation_receipt(self):
+        from harness_capabilities import project_bundle_pin
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            config = root / 'harness/v2-claude-release.json'
+            config.parent.mkdir()
+            npm = dict(name='@org/base', channel='stable', registry='https://registry.example/')
+            config.write_text(json.dumps(dict(project='base', sharedSkillSource='verified-bundle', npm=npm)))
+            receipt = root / '.claude/harness-v2-local/last-good-release.json'
+            receipt.parent.mkdir(parents=True)
+            data = dict(project='base', bundleDigest='a' * 64, npm=npm)
+            receipt.write_text(json.dumps(data))
+            self.assertEqual(project_bundle_pin(root), (receipt, 'base', 'a' * 64))
+            receipt.write_text(json.dumps({**data, 'npm': {**npm, 'channel': 'other'}}))
+            with self.assertRaises(BridgeError):
+                project_bundle_pin(root)
+
     def test_analysis_requires_native_cli_and_profile(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);(root/'CLAUDE.md').write_text('guide')
