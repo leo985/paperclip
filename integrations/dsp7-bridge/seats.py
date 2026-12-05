@@ -193,11 +193,31 @@ def _command(b,argv):
         sub.add_parser('info')
         register=sub.add_parser('register');register.add_argument('--claude');register.add_argument('--settings');register.add_argument('--use-default-settings',action='store_true');register.add_argument('--environment')
         sub.add_parser('check')
+        mcp=sub.add_parser('project-mcp')
+        mcp.add_argument('--root')
+        mcp.add_argument('--approve-digest')
         init=sub.add_parser('init');init.add_argument('--name',required=True);init.add_argument('--credential-file')
     else:
         sub.add_parser('list')
         bind=sub.add_parser('bind');bind.add_argument('--project',required=True);bind.add_argument('--workspace',required=True);bind.add_argument('--path',required=True)
     args=p.parse_args(argv[1:])
+    if argv[0]=='seat' and args.action=='project-mcp':
+        from session_hook import project_mcp_review
+        root=Path(args.root or b.cfg['harness_root']).expanduser().resolve(strict=True)
+        allowed={Path(b.cfg['harness_root']).resolve()}
+        allowed.update(Path(item['root']).resolve() for item in (b.cfg.get('harness_capabilities') or {}).get('items',[]))
+        if root not in allowed:raise BridgeError('MCP 审批目录必须属于本席位已登记的 Harness')
+        digest,names,pending=project_mcp_review(root)
+        if args.approve_digest:
+            if not sys.stdin.isatty() or os.environ.get('PAPERCLIP_RUN_ID'):
+                raise BridgeError('请由席位负责人在独立的本机终端确认项目 MCP')
+            if pending:raise BridgeError('请先在本机 Claude 中确认所需项目 MCP')
+            if not digest or args.approve_digest!=digest:raise BridgeError('项目 MCP 配置已经变化，请重新核对摘要')
+            b.cfg.setdefault('approved_project_mcp',{})[str(root)]=digest
+            atomic_json(b.config_path,b.cfg)
+        print(json.dumps({'root':str(root),'servers':names,'pendingNativeApproval':pending,'digest':digest,
+                          'approved':bool(digest) and (b.cfg.get('approved_project_mcp') or {}).get(str(root))==digest},ensure_ascii=False,indent=2))
+        return
     if argv[0]=='seat' and args.action in ('register','check'):
         api=seat_api(b)
         me=api.request('GET','/agents/me')

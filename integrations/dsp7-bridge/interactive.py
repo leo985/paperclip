@@ -326,12 +326,16 @@ def wrapper(args):
         threading.Thread(target=watch_supervisor,daemon=True).start()
     try:
         print('[DSP7] 真实运行已建立，等待本地终端连接。',file=sys.stderr,flush=True)
+        from session_hook import StartupWatch, assert_project_mcp_approved, pending_project_mcp
+        startup = StartupWatch(folder,time.monotonic())
         if managed:
             from analysis_execution import open_terminal
             open_terminal(b,run_id)
         server.settimeout(1)
         deadline=time.monotonic()+120
         while client is None and time.monotonic()<deadline:
+            with contextlib.suppress(OSError):
+                startup.tick(time.monotonic())
             try:
                 candidate=accept_client()
                 if candidate is None:continue
@@ -349,10 +353,11 @@ def wrapper(args):
             anchor=os.environ.get('DSP7_PROCESS_TREE_ANCHOR')
             if anchor:
                 atomic_json(Path(anchor),{'runId':run_id,'supervisorPid':int(os.environ['DSP7_OUTBOUND_WORKER_PID']),'sessionId':os.getpid()})
-        from seat_launch_options import resolve as resolve_launch_options
-        launch_args,skip_permissions,launch_options=resolve_launch_options(b,args)
-        info['claude_launch_options']=launch_options
+        from seat_launch_options import effective_receipt, resolve as resolve_launch_options
+        unattended = managed or bool(d.get('platform_dispatch'))
+        launch_args,skip_permissions,launch_options=resolve_launch_options(b,args,unattended=unattended)
         cli_args=native_args(interactive_args(launch_args,run_id,skip_permissions=skip_permissions),context)
+        info['claude_launch_options']=effective_receipt(launch_options,cli_args)
         info['claude_skip_permissions']=skip_permissions
         same_session=managed or bool(b.cfg.get('same_session_resume',False))
         cli_args=with_wait_hook(cli_args,folder,max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))),same_session)
@@ -370,6 +375,8 @@ def wrapper(args):
             from analysis_execution import prompt as analysis_prompt
             prompt=analysis_prompt(analysis_context)
         else:prompt=task_prompt(pilot['jira_key'],clean_prompt(prompt,platform_dispatch=bool(d.get('platform_dispatch'))),context)
+        if unattended:
+            prompt+='\n\n席位启动前已核验执行登记。任务运行中不要调用 harness seat register 或 harness seat check 刷新登记；需要重新登记时，由席位负责人在空闲后处理。'
         initial_prompt=prompt+('' if managed else '\n\n本次为研发人员可见的交互会话。在领域操作前 inspect、claim；正式需求确认仍在 Jira。'+instruction+' 不要绕过领域门禁。')
         try:
             from managed_sessions import Collector, sha
@@ -384,6 +391,11 @@ def wrapper(args):
         for name in ('TERM','TERM_PROGRAM','COLORTERM'):env.pop(name,None)
         env.update(terminal_env);env.setdefault('TERM','xterm-256color')
         env['DSP7_INTERACTIVE']='1';env['DSP7_SAME_SESSION_RESUME']='1' if same_session else '0';env['DSP7_MANAGED_FOLDER']=str(folder);env['DSP7_ANALYSIS_WAIT_SECONDS']=str(max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))))
+        if unattended:
+            assert_project_mcp_approved(cwd,b.cfg)
+        if not unattended and pending_project_mcp(cwd) and not startup.reason:
+            startup.set_reason('mcp_confirmation')
+        next_startup_check = 0
         if WINDOWS:
             from windows_terminal import ConPtyChild,ConPtyMaster
             child=ConPtyChild(command,cwd,env,dimensions=(initial_rows,initial_cols));master=ConPtyMaster(child)
@@ -442,6 +454,8 @@ def wrapper(args):
                     if data==b'':break
                     if data is not None:
                         log.write(data);log.flush();data=display.feed(data)
+                        with contextlib.suppress(OSError):
+                            startup.feed(data)
                     if client and data:
                         try:client.sendall(data)
                         except OSError:
@@ -465,6 +479,10 @@ def wrapper(args):
                                 while view:view=view[terminal_write(master,view):]
                             elif frame['op']=='resize':
                                 pending_resize=None;resize(master,int(frame['rows']),int(frame['cols']))
+                if time.monotonic() >= next_startup_check:
+                    next_startup_check = time.monotonic()+1
+                    with contextlib.suppress(OSError):
+                        startup.tick(time.monotonic())
                 if delivery and not automatic_exit_sent and (folder/'delivery-completion.json').is_file():
                     terminal_write(master,b'/exit\r');automatic_exit_sent=True
                 if analysis and not automatic_exit_sent and (folder/'analysis-completion.json').is_file():

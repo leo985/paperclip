@@ -13,14 +13,16 @@ export function SeatWaitingGuidance({ companyId, taskId, seatId, runId }: {
   });
   const seat = seats.data?.find(s => s.agentId === seatId);
   const presence = seat?.presence;
-  const native = !seats.isError && seat?.online && presence?.state === "waiting_decision"
-    && presence.activeTaskId === taskId && presence.runId
-    && (!runId || presence.runId === runId)
-    && presence.alerts.find(a => a.taskId === taskId && a.id.startsWith(`${presence.runId}:native:`));
+  const current = presence?.activeRuns?.find(run =>
+    run.taskId === taskId && run.state === "waiting_decision" && (!runId || run.runId === runId),
+  )?.runId ?? (presence?.state === "waiting_decision" && presence.activeTaskId === taskId &&
+    (!runId || presence.runId === runId) ? presence.runId : null);
+  const native = !seats.isError && seat?.online && current &&
+    presence?.alerts.find(a => a.taskId === taskId && a.id.startsWith(`${current}:native:`));
   if (!native) return null;
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  const command = uuid.test(companyId) && uuid.test(presence.runId!)
-    ? `harness --company ${companyId} attach-run ${presence.runId}` : null;
+  const command = current && uuid.test(companyId) && uuid.test(current)
+    ? `harness --company ${companyId} attach-run ${current}` : null;
   return <div className="space-y-2 text-sm" aria-label="本机 Claude 待处理指引">
     <p className="font-medium">等待本机 Claude 处理 · {seat.name}</p>
     <p>{native.message}</p>

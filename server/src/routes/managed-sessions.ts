@@ -103,7 +103,7 @@ export function managedSessionRoutes(db:Db) {
     const result=await db.transaction(async tx=>{
       const session=await sourceSession(req,tx as unknown as Db,true);
       const streams=await tx.select({streamId:managedStreams.streamId,ackSequence:managedStreams.ackSequence}).from(managedStreams).where(eq(managedStreams.sessionId,session.id));
-      return {sessionId:session.id,deleted:!!session.deletedAt,streams,collectionPaused:session.collectionPaused,uploadPaused:session.uploadPaused,finalized:!!session.finalizedAt};
+      return {sessionId:session.id,deleted:!!session.deletedAt,streams,collectionPaused:session.collectionPaused,uploadPaused:session.uploadPaused,finalized:!!session.finalizedAt,startupMetadataV1:true};
     });noCache(res);res.json(result);
   });
   router.post("/agents/:id/managed-sessions/:sessionId/events",async(req,res)=>{

@@ -232,8 +232,8 @@ def collect(b,checks,folder):
             if stop_intent.get('run_id')==latest['id'] and stop_intent.get('task_id')==p['task_id']:stop_requested=latest['id']
             summary=read_json(session_folder/'summary.json') if (session_folder/'summary.json').is_file() else {}
             if any(r['id']==latest['id'] and r['status']=='running' for r in running):
-                from session_hook import native_wait
-                native=native_wait(session_folder,latest,p['task_id'])
+                from session_hook import native_wait, startup_wait
+                native=startup_wait(session_folder,latest,p['task_id']) or native_wait(session_folder,latest,p['task_id'])
             if latest['status'] in ('failed','cancelled','timed_out'):
                 stopped=verify_stopped_execution(b,p,latest,session_folder,info,summary,running)
                 stopped_run=latest['id'] if stopped else None
@@ -284,7 +284,9 @@ def collect(b,checks,folder):
         if native:
             state='waiting_decision';active=p['task_id'];run_id=latest['id']
             elapsed=native['elapsedMinutes'];level='urgent' if elapsed>=policy['escalationMinutes'] else 'warning'
-            message=p['jira_key']+('：Claude 正在等待回答问题' if native['kind']=='question' else '：Claude 正在等待人工处理（回答问题或确认权限）')+'；请到席位电脑的 Claude 终端处理，网页不能代答。'
+            from session_hook import STARTUP_REASONS
+            reason=STARTUP_REASONS.get(native['kind']) or ('Claude 正在等待回答问题' if native['kind']=='question' else 'Claude 正在等待人工处理（回答问题或确认权限）')
+            message=p['jira_key']+'：'+reason+'；请查看席位电脑上的 Claude 终端。'
             alert={'id':native['id'],'taskId':p['task_id'],'jiraKey':p['jira_key'],'level':level,'message':message,'elapsedMinutes':elapsed}
             alerts.append(alert)
             bucket=int(elapsed/max(1,policy['reminderMinutes']))
@@ -311,6 +313,14 @@ def collect(b,checks,folder):
             message='条目交付正在等待人工决定，请在条目自动交付流程答复当前问题。' if info.get('execution_kind')=='delivery' else '需求分析正在等待人工决定，请在独立需求分析页面查看当前版本问题与评审。'
             alerts.append({'id':alert_id,'taskId':active,'jiraKey':'','level':level,'message':message,'elapsedMinutes':min(elapsed,525600)})
             once_notice(b,alert_id+':'+str(int(elapsed/max(1,policy['reminderMinutes']))),'智研：分析待决定',message,task_id=active,run_id=run_id)
+        else:
+            from session_hook import STARTUP_REASONS, startup_wait
+            startup=startup_wait(file.parent,{'id':run_id,'status':'running'},active)
+            if startup:
+                state='waiting_decision'
+                message=STARTUP_REASONS[startup['kind']]+'；请查看席位电脑上的 Claude 终端。'
+                alerts.append({'id':startup['id'],'taskId':active,'jiraKey':'','level':'warning','message':message,'elapsedMinutes':startup['elapsedMinutes']})
+                once_notice(b,startup['id'],'智研：执行启动待处理',message,task_id=active,run_id=run_id)
         active_runs.append({'taskId':active,'runId':run_id,'state':state})
     if b.db.execute("SELECT 1 FROM seat_commands WHERE status='awaiting_local'").fetchone() and state=='idle':state='awaiting_local'
     if any(c['status']=='fail' for c in checks):state='config_error'
@@ -320,6 +330,15 @@ def collect(b,checks,folder):
     active_runs=list({item['runId']:item for item in active_runs}.values())
     for item in active_runs:
         if any(a['taskId']==item['taskId'] and (':native:' in a['id'] or ':blocked' not in a['id']) for a in alerts):item['state']='waiting_decision'
+        if saved.get('workProgressV1') is True:
+            try:
+                run_folder=Path(b.cfg['database']).parent/'interactive/runs'/str(uuid.UUID(item['runId']))
+                progress=read_json(run_folder/'work-progress.json')
+                if progress.get('kind') in ('assistant','tool_call','tool_result','phase'):
+                    at=dt.datetime.fromisoformat(progress['at'])
+                    if at.tzinfo and at.timestamp()<=time.time()+300:
+                        item['lastProgress']={'at':at.isoformat(),'kind':progress['kind']}
+            except (OSError,ValueError,KeyError,TypeError):pass
     if active_runs:
         representative=next((run for run in active_runs if run['state']=='waiting_decision'),active_runs[0])
         active=representative['taskId'];run_id=representative['runId']
@@ -383,7 +402,8 @@ def tick(b):
     heartbeat_started=now()
     api=seat_api(b);response=api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-heartbeat',{**identity(b),**presence})
     b.cfg['_dispatch_rule']=response.get('dispatch')
-    old.update(policy=response['policy'],dispatch=response.get('dispatch'),lastHeartbeat=now());atomic_json(path,old)
+    old.update(policy=response['policy'],dispatch=response.get('dispatch'),lastHeartbeat=now(),
+               workProgressV1=response.get('workProgressV1') is True);atomic_json(path,old)
     from heartbeat_health import success
     success(b)
     b._seat_heartbeat_stage='commands'

@@ -176,6 +176,13 @@ class Collector:
             return 'manual'
         return 'unknown'
 
+    def record_progress(self, kind, at):
+        observed=epoch(at)
+        previous = self.meta('work_progress')
+        if observed <= 0 or observed < epoch(self.info['createdAt']) or (previous and epoch(previous['at']) >= observed):
+            return
+        self.setmeta('work_progress', {'at': dt.datetime.fromtimestamp(observed,dt.timezone.utc).isoformat(), 'kind': kind})
+
     def parse_record(self,record,stream,generation,offset):
         typ=record.get('type');message=record.get('message') or {};parent='main' if stream.startswith('sub:') else None
         at=record.get('timestamp') or now()
@@ -192,9 +199,12 @@ class Collector:
                 if btype in ('thinking','redacted_thinking'):continue
                 if btype=='text':
                     text=block.get('text','')
+                    if typ=='assistant' and isinstance(text,str) and text.strip() and not record.get('isCompactSummary'):
+                        self.record_progress('assistant',at)
                     self.content(stream,cid,'compaction' if record.get('isCompactSummary') else typ,text,message_id=mid,parent=parent,generation=generation,offset=offset,at=at,input_source=self.input_source(record,text) if typ=='user' and not record.get('isCompactSummary') else None)
                 elif btype in ('tool_use','tool_result'):
                     name=block.get('name');is_call=btype=='tool_use';tool_id=block.get('id') if is_call else block.get('tool_use_id')
+                    self.record_progress('tool_call' if is_call else 'tool_result',at)
                     if is_call:
                         self.setmeta('tool:'+str(tool_id),name)
                     else:name=self.meta('tool:'+str(tool_id))
@@ -303,10 +313,13 @@ class Collector:
         if state in ('executing','waiting','unknown'):
             self.event(stream,'execution',{'state':state,'source':item.get('hook'),'monotonic':item.get('monotonic')},generation,offset,item.get('at'))
             self.setmeta('runtime_state',{'state':state,'at':item.get('at') or now()})
+            if item.get('hook') in ('PostToolUse','PostToolUseFailure'):
+                self.record_progress('tool_result',item.get('at') or now())
     def parse_effort(self,line,stream,generation,offset):
         item=json.loads(line);kind=item.get('type');phase=item.get('phase') or 'unknown';at=item.get('ts')
         if at and epoch(at)<epoch(self.info['createdAt']):return
         if kind in ('phase-enter','phase-exit'):
+            self.record_progress('phase',at or now())
             self.event(stream,'phase',{'phase':phase,'status':'started' if kind=='phase-enter' else 'observed','source':'Harness effort','evidence':'effort/events.jsonl:'+str(offset),'note':'阶段退出不等于门禁通过'},generation,offset,at)
         elif kind in ('engage-asked','engage-started','engage-answer','engage-void'):
             self.event(stream,'execution',{'state':'waiting' if kind in ('engage-asked','engage-started') else 'unknown','source':'Harness '+kind,'engagementId':item.get('engagement_id')},generation,offset,at)
@@ -317,6 +330,7 @@ class Collector:
             if item.get('status') in ('passed','skipped') and not (item.get('evidence') and item.get('gateVersion')):
                 self.coverage('门禁证据缺失，不能确认阶段完成',stream,offset);return
             self.event(stream,'phase',{k:item.get(k) for k in ('phase','status','gateVersion','evidence','flowVersion')},generation,offset,item.get('at'))
+            self.record_progress('phase',item.get('at') or now())
     def scan(self,final=False):
         row=self.row()
         if row['finalized']:return
@@ -338,6 +352,7 @@ class Collector:
                     state=json.loads(state_file.read_text());phase=state.get('当前Phase') or (state.get('phase') if state.get('schema_version')==1 else None)
                     if phase and self.meta('phase')!=phase:
                         self.event('harness','phase',{'phase':str(phase),'status':'observed','source':'Harness state','note':'尚未收到阶段门禁证据'});self.setmeta('phase',phase)
+                        self.record_progress('phase',dt.datetime.fromtimestamp(state_file.stat().st_mtime,dt.timezone.utc).isoformat())
                 except (OSError,ValueError):self.coverage('Harness state 无法读取')
             runtime=self.meta('runtime_state',{'state':'unknown','at':now()})
             self.setmeta('current_state',runtime['state']);self.setmeta('waiting_resume',False)
@@ -350,8 +365,26 @@ class Collector:
                         self.setmeta('current_state','waiting')
                         self.setmeta('waiting_resume',status=='resuming')
                 except (OSError,ValueError):pass
+            from pilot import atomic_json, read_json
+            progress=self.meta('work_progress')
+            if progress and progress!=self.meta('published_work_progress'):
+                atomic_json(self.folder/'work-progress.json',progress)
+                self.setmeta('published_work_progress',progress)
+            startup=None
+            try:startup=read_json(self.folder/'startup-observation.json').get('reason')
+            except (OSError,ValueError):pass
+            if startup:self.setmeta('current_state','waiting')
             if time.time()-self.meta('last_runtime_pulse',0)>=15:
-                self.event('collector','observation',{'queuedBytes':queued,'policy':'full-visible-redacted-v1','sourceFiles':len(self.sources()),'queueWarning':queued>=self.quota*.8,'waitingResume':self.meta('waiting_resume',False)})
+                observation={'queuedBytes':queued,'policy':'full-visible-redacted-v1','sourceFiles':len(self.sources()),'queueWarning':queued>=self.quota*.8,'waitingResume':self.meta('waiting_resume',False)}
+                if self.meta('startup_metadata_v1',False):
+                    if progress:observation['lastProgress']=progress
+                    if startup:observation['startupReason']=startup
+                    try:
+                        launch=read_json(self.folder/'session.json').get('claude_launch_options')
+                        if launch and launch.get('source') in ('local','seat','unattended_default') and 'extraArgs' in launch:
+                            observation['launchOptions']=launch
+                    except (OSError,ValueError):pass
+                self.event('collector','observation',observation)
                 self.event('clock','execution',{'state':self.meta('current_state','unknown'),'source':'last explicit runtime boundary'})
                 self.setmeta('last_runtime_pulse',time.time())
     def finish_scan(self):
@@ -393,6 +426,7 @@ class Collector:
                 self.db.execute('UPDATE sessions SET finalized=1,collection_paused=1,upload_paused=1 WHERE run_id=?',(self.run_id,))
             self.status('平台正文已删除；本机原生 Claude 历史由 Claude 自身管理');return
         with self.db:
+            self.setmeta('startup_metadata_v1',receipt.get('startupMetadataV1') is True)
             old=bool(row['collection_paused']);paused=bool(receipt['collectionPaused'])
             if old or paused:self.skip_current_sources()
             self.db.execute('UPDATE sessions SET collection_paused=?,upload_paused=?,last_policy=? WHERE run_id=?',(int(paused),int(receipt['uploadPaused']),time.time(),self.run_id))

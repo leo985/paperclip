@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { seatLaunchOptionsSchema } from "./seat-launch-options.js";
 
 /** Private task conversation data. Never pass these payloads to telemetry/run logs. */
 export const MANAGED_SESSION_PROTOCOL = 1;
@@ -75,10 +76,24 @@ export interface SeatWorktime {
 }
 
 /** Closed metadata contracts prevent arbitrary conversation copies in phase/status rows. */
+export const managedWorkProgressSchema = z.object({
+  at: z.string().datetime({ offset: true }),
+  kind: z.enum(["assistant", "tool_call", "tool_result", "phase"]),
+}).strict();
+export type ManagedWorkProgress = z.infer<typeof managedWorkProgressSchema>;
+
 export const managedMetadataSchemas = {
   lifecycle: z.object({state:z.enum(["started","exited"]),policy:z.string().max(80).optional(),boundary:z.string().max(100).optional()}).strict(),
   coverage: z.object({reason:z.string().max(500),source:z.string().max(160)}).strict(),
   phase: z.object({phase:z.string().min(1).max(100),status:z.enum(["started","passed","failed","reopened","skipped","observed"]),source:z.string().max(100).optional(),evidence:z.union([z.string().max(2000),z.array(z.object({script:z.string().max(500),scriptSha256:z.string().regex(/^[a-f0-9]{64}$/),exitCode:z.number().int()}).strict()).max(100)]).nullable().optional(),gateVersion:z.string().max(160).nullable().optional(),flowVersion:z.string().max(160).nullable().optional(),note:z.string().max(500).optional()}).strict(),
   execution: z.object({state:z.enum(["executing","waiting","unknown"]),source:z.string().max(120).nullable().optional(),monotonic:z.number().finite().nullable().optional(),engagementId:z.union([z.string().max(160),z.number()]).nullable().optional()}).strict(),
-  observation: z.object({queuedBytes:z.number().int().nonnegative(),policy:z.string().max(80),sourceFiles:z.number().int().nonnegative(),queueWarning:z.boolean(),waitingResume:z.boolean()}).strict(),
+  observation: z.object({
+    queuedBytes:z.number().int().nonnegative(),policy:z.string().max(80),sourceFiles:z.number().int().nonnegative(),
+    queueWarning:z.boolean(),waitingResume:z.boolean(),
+    lastProgress:managedWorkProgressSchema.optional(),
+    startupReason:z.enum(["directory_trust","mcp_confirmation","tool_permission","auto_mode_unavailable","startup_timeout"]).optional(),
+    launchOptions:seatLaunchOptionsSchema.extend({
+      source:z.enum(["local","seat","unattended_default"]),revision:z.number().int().nonnegative(),
+    }).optional(),
+  }).strict(),
 };

@@ -27,13 +27,36 @@ def validate(args):
     return args
 
 
-def resolve(b, args):
+def effective_receipt(options, args):
+    effective = {}
+    for index, arg in enumerate(args):
+        flag, sep, value = arg.partition('=')
+        if flag == SKIP:
+            effective[flag] = [flag]
+        elif flag in VALUE_FLAGS:
+            if not sep and index + 1 < len(args):
+                value = args[index + 1]
+            try:
+                effective[flag] = validate([flag, value])
+            except BridgeError:
+                continue
+    if SKIP in effective:
+        effective.pop('--permission-mode', None)
+    return {**options, 'extraArgs': [part for item in effective.values() for part in item]}
+
+
+def resolve(b, args, unattended=False):
     # Do not use heartbeat caches: an explicit empty web setting disables legacy skip.
     value = seat_api(b).request('POST', '/agents/' + b.cfg['agent_id'] + '/dsp7-seat-launch-options', identity(b))
     if not isinstance(value, dict) or type(value.get('configured')) is not bool:
         raise BridgeError('无法核验席位 Claude 启动参数，请检查服务端版本')
     if not value['configured']:
-        return list(args), b.cfg.get('claude_skip_permissions') is True, {'source': 'local', 'revision': 0}
+        result = list(args)
+        skip = b.cfg.get('claude_skip_permissions') is True
+        if unattended and not skip and not any(arg.split('=', 1)[0] == '--permission-mode' for arg in args):
+            result += ['--permission-mode', 'acceptEdits']
+            return result, skip, {'source': 'unattended_default', 'revision': 0}
+        return result, skip, {'source': 'local', 'revision': 0}
     extra = validate(value.get('extraArgs'))
     revision = value.get('revision')
     if type(revision) is not int or revision < 1: raise BridgeError('席位启动配置版本无效')
@@ -47,4 +70,6 @@ def resolve(b, args):
         if flag in (SKIP, '--allow-dangerously-skip-permissions'): continue
         merged.append(arg)
     merged.extend(extra)
+    if unattended and extra and SKIP not in extra and '--permission-mode' not in extra:
+        merged.extend(['--permission-mode', 'acceptEdits'])
     return merged, SKIP in extra, {'source': 'seat', 'revision': revision, 'extraArgs': extra}

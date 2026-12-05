@@ -2,6 +2,9 @@
 from __future__ import annotations
 import base64
 import contextlib
+import hashlib
+import shutil
+import tempfile
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -13,7 +16,7 @@ import time
 import uuid
 from pilot import Bridge, BridgeError, atomic_json, read_json, DEFAULT_CONFIG
 from seats import identity, seat_api, verify_runtime
-from platform_support import WINDOWS,PipeReader,terminate_tree,own_process_job
+from platform_support import WINDOWS,PipeReader,terminate_tree,own_process_job,fcntl,private_directory
 
 def execution_result(exit_code, summary, run_id):
     result = {'exitCode': exit_code, 'signal': None, 'timedOut': False,
@@ -53,6 +56,46 @@ def materialize(folder,files):
         if size>2*1024*1024:raise BridgeError('组织技能包超过传输上限')
         dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700);dest.write_bytes(data);dest.chmod(0o600)
     return folder
+
+@contextlib.contextmanager
+def platform_skills(b, files):
+    if not files:
+        yield None
+        return
+    company = str(uuid.UUID(b.cfg['company_id']))
+    seat = str(uuid.UUID(b.cfg['agent_id']))
+    root = private_directory(Path(b.cfg['database']).parent/'platform-skills'/company/seat)
+    digest = hashlib.sha256(json.dumps(sorted(files, key=lambda item: item['path']), sort_keys=True).encode()).hexdigest()
+    marker = root/'snapshot.json'
+    skills = private_directory(root/'.claude')/'skills'
+    with (root/'read.lock').open('a+b') as lease, (root/'publish.lock').open('a+b') as publish:
+        fcntl.flock(publish, fcntl.LOCK_EX)
+        try:
+            if not (marker.is_file() and skills.is_dir() and not skills.is_symlink() and read_json(marker).get('digest') == digest):
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise BridgeError('已有运行正在使用旧版平台技能，空闲后再启动新版本') from None
+                with tempfile.TemporaryDirectory(dir=root, prefix='.snapshot-') as temp:
+                    staging = Path(temp)
+                    materialize(staging, files)
+                    previous = staging/'previous'
+                    if skills.exists() or skills.is_symlink():
+                        os.replace(skills, previous)
+                    try:
+                        os.replace(staging/'.claude'/'skills', skills)
+                        atomic_json(marker, {'digest': digest})
+                    except BaseException:
+                        if skills.is_dir() and not skills.is_symlink():
+                            shutil.rmtree(skills)
+                        if previous.exists() or previous.is_symlink():
+                            os.replace(previous, skills)
+                        raise
+                fcntl.flock(lease, fcntl.LOCK_UN)
+            fcntl.flock(lease, fcntl.LOCK_SH)
+        finally:
+            fcntl.flock(publish, fcntl.LOCK_UN)
+        yield root
 
 def collect_usage_checkpoint(folder, run_id, lease, cwd, sequence, previous):
     from interactive import usage_ledger
@@ -127,11 +170,14 @@ def record_startup_failure(packet, folder, error):
         return
     # Exception text can include local input or API responses. Only these fixed
     # diagnostics are allowed into the server-bound receipt; traceback stays local.
+    from session_hook import MCP_REVIEW_REQUIRED
     known = {
         'Harness 仓库、profile、文件或版本已变化，请空闲时重新登记',
         'Harness 路由版本已变化，请重新核验授权',
         '分析 Harness 文件或版本已变化，请重新登记能力',
         '本机 Claude 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新',
+        MCP_REVIEW_REQUIRED,
+        '已有运行正在使用旧版平台技能，空闲后再启动新版本',
         '席位正在升级，未启动任务',
         '本机已暂停新运行，请执行 harness online 恢复',
     }
@@ -170,9 +216,16 @@ def _run(b,packet,config_path):
     if offline_requested(b):raise BridgeError('本机已暂停新运行，请执行 harness online 恢复')
     run_id=str(uuid.UUID(packet['runId']));task_id=str(uuid.UUID(packet['taskId']))
     if packet['agentId']!=b.cfg['agent_id'] or packet['companyId']!=b.cfg['company_id']:raise BridgeError('执行包身份不匹配')
+    with platform_skills(b, packet.get('skills') or []) as asset_root:
+        _run_with_skills(b, packet, config_path, asset_root)
+
+
+def _run_with_skills(b, packet, config_path, asset_root):
+    run_id=str(uuid.UUID(packet['runId']));task_id=str(uuid.UUID(packet['taskId']))
     from harness_routing import resolve_route,assert_legacy_development_root
     analysis=packet.get('executionKind')=='analysis'
     delivery=packet.get('executionKind')=='delivery'
+    unattended=analysis or delivery
     folder=Path(b.cfg['database']).parent/'outbound'/run_id
     if delivery:
         from delivery_execution import prepare
@@ -189,13 +242,18 @@ def _run(b,packet,config_path):
         row=b.db.execute('SELECT jira_key FROM pilots WHERE task_id=?',(task_id,)).fetchone()
         if not row:raise BridgeError('本机没有登记此任务')
         pilot=b.pilot(row['jira_key']);d=pilot['details']
+        unattended=bool(d.get('platform_dispatch'))
         from harness_launch import launch_context
         cwd=Path(launch_context(b,d)['cwd'])
-    asset_root=materialize(folder/'assets',packet.get('skills') or [])
+    if unattended:
+        from session_hook import assert_project_mcp_approved
+        assert_project_mcp_approved(cwd,b.cfg)
     env=dict(os.environ);env.update(PAPERCLIP_API_URL=b.cfg['paperclip_url'].rstrip('/'),PAPERCLIP_API_KEY=packet['authToken'],PAPERCLIP_RUN_ID=run_id,PAPERCLIP_TASK_ID=task_id,PAPERCLIP_AGENT_ID=b.cfg['agent_id'],PAPERCLIP_COMPANY_ID=b.cfg['company_id'],PAPERCLIP_WAKE_REASON=packet['reason'],DSP7_BRIDGE_CONFIG=str(config_path),DSP7_OUTBOUND_WORKER_PID=str(os.getpid()),DSP7_PROCESS_TREE_ANCHOR=str(folder/'process-tree-anchor.json'))
     if delivery:env.update(DSP7_EXECUTION_KIND='delivery',DSP7_DELIVERY_CONTEXT=str(folder/'delivery-context.json'),HARNESS_SESSION_ID=run_id,HARNESS_TASK_ID=delivery_context['stage']['jiraKey'])
     if analysis:env.update(DSP7_EXECUTION_KIND='analysis',DSP7_ANALYSIS_CONTEXT=str(folder/'analysis-context.json'))
-    cli=[sys.executable,str(Path(__file__).resolve().parent/'claude-interactive-wrapper'),'--print','--output-format','stream-json','--verbose','--add-dir',str(b.root),'--add-dir',str(asset_root),'--add-dir',str(Path(__file__).resolve().parent)]
+    cli=[sys.executable,str(Path(__file__).resolve().parent/'claude-interactive-wrapper'),'--print','--output-format','stream-json','--verbose','--add-dir',str(b.root),'--add-dir',str(Path(__file__).resolve().parent)]
+    if asset_root is not None:
+        cli+=['--add-dir',str(asset_root)]
     internal=str(Path(__file__).resolve().parent/'pilot.py')
     import shlex
     local_agent=shlex.join([sys.executable.replace('\\','/'),internal.replace('\\','/')])

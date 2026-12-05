@@ -33,11 +33,11 @@ afterEach(async () => {
   cleanup = undefined;
   vi.restoreAllMocks();
 });
-async function mount(split = true) {
-  vi.spyOn(managedSessionsApi, "list").mockResolvedValue(sessions);
+async function mount(split = true, availableSessions = sessions) {
+  vi.spyOn(managedSessionsApi, "list").mockResolvedValue(availableSessions);
   vi.spyOn(managedSessionsApi, "detail").mockImplementation(
     async (_c, id): Promise<ManagedSessionDetail> => ({
-      session: sessions.find((s) => s.id === id)!,
+      session: availableSessions.find((s) => s.id === id)!,
       health: "normal",
       streams: [],
       quality: null,
@@ -159,4 +159,22 @@ it("preserves the original combined panel and phase-first behavior outside unifi
     "执行流程",
   );
   expect(managedSessionsApi.messages).not.toHaveBeenCalled();
+});
+
+it("shows startup blocking evidence separately from the effective launch parameters", async () => {
+  const running: ManagedSession = {
+    ...sessions[0]!, endedAt: null,
+    lastObservation: {
+      queuedBytes: 0, policy: "full-visible-redacted-v1", sourceFiles: 1, queueWarning: false, waitingResume: false,
+      startupReason: "directory_trust",
+      lastProgress: { at: "2026-11-11T01:01:00Z", kind: "tool_result" },
+      launchOptions: { source: "seat", revision: 4, extraArgs: ["--permission-mode", "acceptEdits"] },
+    },
+  };
+  const { node } = await mount(false, [running]);
+  const evidence = node.querySelector('[aria-label="本次运行状态"]')!;
+  expect(evidence.textContent).toContain("等待目录信任确认");
+  expect(evidence.textContent).toContain("工具结果");
+  expect(evidence.textContent).toContain("版本 4");
+  expect(evidence.textContent).toContain("--permission-mode acceptEdits");
 });

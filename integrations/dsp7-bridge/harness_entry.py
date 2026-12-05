@@ -25,7 +25,7 @@ elif sys.argv[1:2]==['phase']:
     if sys.argv[1:2]==['check']:sys.argv.pop(1)
     from phase_gate import main
     raise SystemExit(main())
-elif sys.argv[1:2] and sys.argv[1] in {'start','attach','stop','status','knowledge','seat','repo'}:
+elif sys.argv[1:2] and sys.argv[1] in {'start','attach','attach-run','stop','status','knowledge','seat','repo'}:
     from interactive import main
     try:main()
     except (BridgeError,OSError,ValueError) as e:

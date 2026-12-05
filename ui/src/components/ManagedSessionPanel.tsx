@@ -1,6 +1,6 @@
 import { useContext, useEffect, useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { ManagedContent } from "@paperclipai/shared";
+import { managedMetadataSchemas, type ManagedContent, type ManagedSessionDetail } from "@paperclipai/shared";
 import { managedInputLabel, isManagedDialogue } from "@/lib/managed-input-source";
 import { managedSessionsApi } from "@/api/managed-sessions";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,41 @@ import { HarnessExecutionOverview, HarnessExecutionSummary } from "./HarnessExec
 const labels:Record<string,string>={user:"输入（来源未记录）",assistant:"Claude 回复",tool_call:"工具调用",tool_result:"工具结果",terminal:"终端补充",attachment:"会话附件",control:"会话提示",compaction:"上下文压缩",started:"已开始",passed:"门禁通过",failed:"门禁未通过",observed:"已观察阶段",reopened:"已重开",skipped:"有依据跳过",executing:"Agent 执行中",waiting:"等待人工",unknown:"状态待确认",ended:"会话已结束",from_start:"从启动采集",known_gap:"存在缺口",backfilling:"结束后补传中",collecting:"采集中",expired:"正文已到期",deleted:"正文已删除"};
 export function duration(ms:number){const seconds=Math.floor(Math.max(0,ms)/1000);const minutes=Math.floor(seconds/60);return seconds<60?`${seconds} 秒`:minutes<60?`${minutes} 分钟`:`${Math.floor(minutes/60)} 小时 ${minutes%60} 分钟`;}
 function stamp(value:string|null){return value?new Date(value).toLocaleString("zh-CN"):"尚未提供";}
+const runtimeEvidenceSchema = managedMetadataSchemas.observation.pick({
+  lastProgress: true,
+  startupReason: true,
+  launchOptions: true,
+}).strip();
+const startupReasons = {
+  directory_trust: "等待目录信任确认",
+  mcp_confirmation: "等待项目 MCP 确认",
+  tool_permission: "等待工具权限确认",
+  auto_mode_unavailable: "当前模型链路无法执行 auto 权限检查",
+  startup_timeout: "启动停滞 · 90 秒未收到有效工作事件",
+};
+const progressLabels = { assistant: "Claude 回复", tool_call: "工具调用", tool_result: "工具结果", phase: "阶段变更" };
+const launchSources = { seat: "席位保存配置", local: "本机启动配置", unattended_default: "无人值守默认" };
+
+function SessionRuntimeEvidence({ session }: { session: ManagedSessionDetail["session"] }) {
+  const evidence = runtimeEvidenceSchema.safeParse(session.lastObservation);
+  if (!evidence.success) return null;
+  const { launchOptions, lastProgress, startupReason } = evidence.data;
+  if (!launchOptions && !lastProgress && !startupReason) return null;
+  const stale = !session.endedAt && lastProgress && Date.now() - Date.parse(lastProgress.at) >= 120_000;
+  return (
+    <div className="space-y-1 text-sm" aria-label="本次运行状态">
+      {!session.endedAt && startupReason && <p className="font-medium">{startupReasons[startupReason]}</p>}
+      {!startupReason && stale && <p className="font-medium">进展待确认</p>}
+      <p className="text-muted-foreground">最近工作进展：{lastProgress
+        ? `${stamp(lastProgress.at)} · ${progressLabels[lastProgress.kind]}`
+        : "尚未收到有效工作事件"}</p>
+      {launchOptions && <p>启动参数 · {launchSources[launchOptions.source]}
+        {launchOptions.revision ? ` · 版本 ${launchOptions.revision}` : ""}
+        {" · "}<span className="font-mono">{launchOptions.extraArgs.join(" ") || "未传入席位启动参数"}</span></p>}
+    </div>
+  );
+}
+
 export function ManagedSessionPanel({companyId,taskId,view="all"}:{companyId:string;taskId:string;view?:"all"|"progress"|"records"}){
  const localSelection=useState("");
  const [selected,setSelected]=useContext(TaskSessionSelection)??localSelection;
@@ -37,6 +72,7 @@ function SessionView({companyId,id,view}:{companyId:string;id:string;view:"all"|
  <div className="space-y-2 rounded-md bg-muted p-3 text-sm"><p className="font-medium">{d.session.lastObservation.waitingResume===true?"决策已发送，等待本机实际恢复":labels[d.timing.state]??d.timing.state}{d.timing.since&&d.timing.state!=="ended"?` · 最近状态确认 ${stamp(d.timing.since)}`:""}</p><p className="text-xs text-muted-foreground">{d.timing.state==="waiting"?"Claude 原生提问或权限请求需在席位电脑的 Claude 终端处理；网页业务决策使用任务中的待决策卡片。对话记录、终端补充均为查看记录，网页评论不会回答本机 Claude。发出回复后，以本机确认恢复为准。":d.timing.state==="unknown"?"当前执行状态缺少有效证据，请查看同步状态或本机终端；不会将其计为空闲。":d.timing.state==="executing"?"Agent 正在执行，可查看下方对话与工具记录。":"查看本轮对话、阶段和交付记录。"}</p>{d.timing.state==="waiting"&&!d.session.endedAt&&<SeatWaitingGuidance companyId={companyId} taskId={d.session.taskId} seatId={d.session.seatId} runId={d.session.runId}/>}</div>
  <details className="text-xs text-muted-foreground"><summary className="cursor-pointer">采集与同步状态 · {({normal:"正常",disconnected:"连接中断",backlogged:"存在积压",collection_paused:"采集已暂停",upload_paused:"上传已暂停",ended:"收尾完成"} as Record<string,string>)[d.health]??d.health}</summary>
  <p className="text-xs text-muted-foreground">同步健康：{({normal:"正常",disconnected:"采集连接中断",backlogged:"存在积压",collection_paused:"采集已暂停",upload_paused:"上传已暂停",ended:"收尾完成"} as Record<string,string>)[d.health]??d.health} · 最近上传：{stamp(d.session.lastReceivedAt)} · 可观测时间覆盖率 {(d.timing.coverage*100).toFixed(1)}% · 不把无输出或失联当作空闲。</p></details>
+ <SessionRuntimeEvidence session={d.session} />
  <HarnessExecutionSummary detail={d} />
  <details className="text-sm"><summary className="cursor-pointer font-medium">工单质量 · {d.quality?`关联缺陷 ${d.quality.defects.length} 个`:"暂无可验证数据"}</summary><p className="mt-3 text-xs text-muted-foreground">单工单展示关联缺陷数；席位缺陷发生率请到席位管理 → 统计分析 → 缺陷与质量查看。</p><p className="text-sm">工单质量：{d.quality?`交付后 ${d.quality.windowDays} 天窗口内关联缺陷 ${d.quality.defects.length} 个 · 采集于 ${stamp(d.quality.observedAt)}`:"尚无可验证的 Jira 关联缺陷快照"}</p>{d.quality&&d.quality.defects.length>0&&<ul className="list-inside list-disc text-xs text-muted-foreground">{d.quality.defects.map(b=><li key={b.key}>{b.key} · {b.severity} · {stamp(b.createdAt)}</li>)}</ul>}</details>
  </>}{view!=="progress"&&<div className="flex flex-wrap gap-2" role="group" aria-label="会话内容视图"><Button variant={mode==="conversation"?"secondary":"ghost"} onClick={()=>setMode("conversation")} aria-pressed={mode==="conversation"}>对话记录</Button><Button variant={mode==="terminal"?"secondary":"ghost"} onClick={()=>setMode("terminal")} aria-pressed={mode==="terminal"}>终端补充</Button>{view!=="records"&&<Button variant={mode==="phases"?"secondary":"ghost"} onClick={()=>setMode("phases")} aria-pressed={mode==="phases"}>执行流程</Button>}</div>}
