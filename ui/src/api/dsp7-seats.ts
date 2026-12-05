@@ -2,7 +2,7 @@ import { api } from "./client";
 import type { ManagedWorkProgress, SeatUpgradeRequest, SeatLaunchOptions, SeatDingtalkTarget, SeatNotificationGroup, SeatQingzhouAccount, SeatQingzhouSave } from "@paperclipai/shared";
 export interface JiraDispatchRule {jiraBaseUrl:string;jiraPatConfigured?:boolean;credentials?:{token:string};enabled:boolean;autoIntake?:boolean;intakePaused?:boolean;jiraAssignee:string;jiraProjectKey:string;projectId:string;workspaceId?:string;readyStatuses:string[];issueTypes:string[];revision?:number;ownerUserId?:string}
 export interface JiraIntakeSnapshot {jiraKey:string;summary:string;status:string;issueType:string;assignee:string|null;assigneeName:string|null;jiraUpdatedAt:string|null;checkedAt:string;eligible:boolean;reasons:string[];ruleRevision:number}
-export interface SeatRuntime { environmentId:string;claudeCommand:string;claudeVersion:string;claudeSettingsFile:string|null;configurationSource:"local-default"|"local-settings-file";harnessRoot:string;settingsDigest:string|null;revision:number;checkedAt:string }
+export interface SeatRuntime { runtimeKind?:"deepseek";sdkPython?:string;sdkVersion?:string;environmentId:string;claudeCommand?:string;claudeVersion?:string;claudeSettingsFile?:string|null;configurationSource:"local-default"|"local-settings-file";harnessRoot:string;settingsDigest:string|null;revision:number;checkedAt:string }
 export interface SeatCheck { id:string;label:string;status:"pass"|"fail"|"warn";message:string }
 export interface SeatAlert { id:string;taskId:string|null;jiraKey:string;level:"info"|"warning"|"urgent";message:string;elapsedMinutes:number }
 export interface SeatTask { taskId:string;jiraKey:string;status:string;mode:"replay"|"formal";automatic?:boolean;stoppedRunId?:string;stopRequestedRunId?:string;ready:boolean }
@@ -51,7 +51,7 @@ export const dsp7SeatsApi={
  previewDispatch:(companyId:string,id:string,value:Partial<JiraDispatchRule>)=>api.post<JiraPreview>(`${base(companyId,id)}/jira-dispatch/preview`,value),
  dispatch:(companyId:string,id:string)=>api.get<JiraDispatchRule|null>(`${base(companyId,id)}/jira-dispatch`),
  saveDispatch:(companyId:string,id:string,value:JiraDispatchRule)=>api.post<JiraDispatchRule>(`${base(companyId,id)}/jira-dispatch`,value),
- quickInvite:(companyId:string,body:{requestId:string;name:string;ownerUserId:string})=>api.post<{invitationId:string;token:string;expiresAt:string}>(`/companies/${companyId}/dsp7-quick-enrollments`,body),
+ quickInvite:(companyId:string,body:{requestId:string;name:string;ownerUserId:string;runtimeKind?:"deepseek"|"claude"})=>api.post<{invitationId:string;token:string;expiresAt:string}>(`/companies/${companyId}/dsp7-quick-enrollments`,body),
  list:(companyId:string)=>api.get<RegisteredSeat[]>(`/companies/${companyId}/dsp7-seats`),
  verify:(companyId:string,seat:RegisteredSeat)=>api.post<{agentId:string;revision:number}>(`${base(companyId,seat.agentId)}/verify`,{revision:seat.runtime?.revision}),
  commands:(companyId:string,id:string)=>api.get<SeatCommand[]>(`${base(companyId,id)}/commands`),

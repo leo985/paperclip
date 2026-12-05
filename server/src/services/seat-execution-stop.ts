@@ -77,7 +77,7 @@ export async function acknowledgeStoppedSeatConversation(db: Db, input: {
   if (!run || run.runtimeMode !== "legacy" || !["cancelled", "failed", "timed_out"].includes(run.status) ||
       !run.finishedAt || (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id ||
       !String(run.contextSnapshot?.wakeReason ?? "").startsWith("本地研发人员主动启动交互会话；") ||
-      await historicalAdapterType(db, run) !== "claude_local") {
+      !["claude_local","deepseek_seat"].includes((await historicalAdapterType(db, run)) ?? "")) {
     throw conflict("旧运行不是已停止的本机 Claude 会话，不能通过席位恢复解除执行保护");
   }
   const [active] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(

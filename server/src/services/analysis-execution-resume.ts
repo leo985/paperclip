@@ -31,7 +31,7 @@ export async function acknowledgeStoppedAnalysisExecution(db: Db, input: {
       (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== issue.id ||
       run.contextSnapshot?.analysisExecutionId !== issue.id ||
       !String(run.contextSnapshot?.wakeReason ?? "").startsWith("智研需求分析授权启动；") ||
-      await historicalAdapterType(db, run) !== "claude_local" ||
+      !["claude_local","deepseek_seat"].includes((await historicalAdapterType(db, run)) ?? "") ||
       !permit?.treeStopVerifiedAt || !permit.processExitObservedAt || !permit.revokedAt ||
       run.processPid || run.processGroupId) throw blocked();
   const [active] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(

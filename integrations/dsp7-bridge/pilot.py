@@ -166,6 +166,23 @@ def load_module(name,path):
     return module
 
 def processes_for_run(run_id):
+    cfg = read_json(DEFAULT_CONFIG) if DEFAULT_CONFIG.is_file() else {}
+    if cfg.get('runtime_kind')=='deepseek':
+        from platform_support import process_table,windows_argv
+        python=cfg['seat_runtime']['sdkPython']
+        entry=str(Path(__file__).with_name('deepseek_terminal.py'))
+        expected=[python,'-I',entry,'--session-id',run_id]
+        found=[]
+        for pid,process in process_table().items():
+            if sys.platform=='win32':
+                argv=windows_argv(process['command'])
+                if argv and argv[0]=='' and process.get('image'):argv[0]=process['image']
+                if len(argv)==5 and argv[1]==expected[1] and argv[3:]==expected[3:] and all(
+                        os.path.normcase(argv[i])==os.path.normcase(expected[i]) for i in (0,2)):
+                    found.append(pid)
+            elif process['command']==' '.join(expected):
+                found.append(pid)
+        return sorted(found)
     if sys.platform=='win32':
         from platform_support import process_table,windows_argv,matches_claude
         executable=(read_json(DEFAULT_CONFIG).get('seat_runtime') or {}).get('claudeCommand')

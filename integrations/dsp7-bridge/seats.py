@@ -47,6 +47,9 @@ def seat_api(b):
 
 
 def runtime_profile(b,command,settings,environment_id):
+    if b.cfg.get('runtime_kind')=='deepseek':
+        from deepseek_seat import profile
+        return profile(b.cfg['harness_root'],Path(b.cfg['database']).parent,b.cfg['sdk_python'],environment_id)
     if WINDOWS:
         from platform_support import windows_git_bash
         windows_git_bash()
@@ -82,8 +85,10 @@ def verify_runtime(b):
     stored=b.cfg.get('seat_runtime')
     if not stored:raise BridgeError('请先运行 harness seat register 登记本机 Claude 配置')
     identity(b)
-    current=runtime_profile(b,stored['claudeCommand'],stored.get('claudeSettingsFile'),stored['environmentId'])
-    if any(stored.get(key)!=value for key,value in current.items()):raise BridgeError('本机 Claude 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新')
+    current=runtime_profile(b,stored.get('claudeCommand'),stored.get('claudeSettingsFile'),stored['environmentId'])
+    if any(stored.get(key) != value for key, value in current.items()):
+        name = 'DeepSeek' if b.cfg.get('runtime_kind') == 'deepseek' else 'Claude'
+        raise BridgeError('本机 ' + name + ' 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新')
     # Machine diagnostics need the full registration, not the board user's
     # permission-filtered display view. Agent mode already uses a seat key.
     api=b.pc if b.agent_mode else seat_api(b)
@@ -110,7 +115,7 @@ def auto_refresh_runtime(b):
         stored=b.cfg.get('seat_runtime') or {}
         if not stored:raise RuntimeRefreshDeferred('identity')
         local=identity(b)
-        current=runtime_profile(b,stored['claudeCommand'],stored.get('claudeSettingsFile'),stored['environmentId'])
+        current=runtime_profile(b,stored.get('claudeCommand'),stored.get('claudeSettingsFile'),stored['environmentId'])
         changed={key for key,value in current.items() if stored.get(key)!=value}
         if changed-{'claudeVersion','settingsDigest'}:
             raise RuntimeRefreshDeferred('path')
@@ -231,7 +236,7 @@ def _command(b,argv):
             environment_id=args.environment or agent.get('defaultEnvironmentId')
             if not environment_id:raise BridgeError('请管理员先为席位设置执行环境')
             settings=None if args.use_default_settings else args.settings or stored.get('claudeSettingsFile')
-            if not settings and not args.use_default_settings:
+            if b.cfg.get('runtime_kind') != 'deepseek' and not settings and not args.use_default_settings:
                 candidate=Path(b.cfg['harness_root'])/'.claude/settings.local.json'
                 if candidate.is_file():settings=str(candidate)
             profile=runtime_profile(b,args.claude or stored.get('claudeCommand') or 'claude',settings,environment_id)

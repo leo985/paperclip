@@ -21,17 +21,28 @@ def organization_config(server, company_id):
 
 
 def configurations():
-    return [p for p in [default_config(), *sorted(default_config().parent.glob('organizations/*/*/config.json'))] if p.is_file()]
+    base = default_config().parent
+    paths = [default_config(), *sorted(base.glob('organizations/*/*/config.json')),
+             *sorted(base.glob('organizations/*/*/deepseek/config.json'))]
+    return [path for path in paths if path.is_file()]
 
 
-def select_config(server, company_id, explicit=None):
+def select_config(server, company_id, explicit=None, runtime_kind='claude'):
+    if runtime_kind not in ('claude', 'deepseek'):
+        raise ValueError('未知的席位运行器')
     for path in ([Path(explicit)] if explicit else configurations()):
         if path.is_file():
             cfg = json.loads(path.read_text())
             if cfg.get('paperclip_url', '').rstrip('/') == server.rstrip('/') and cfg.get('company_id') == company_id:
-                return path
+                if cfg.get('runtime_kind', 'claude') == runtime_kind:
+                    return path
+                if explicit:
+                    raise RuntimeError('指定配置属于其他运行器，不能覆盖')
+                continue
             if explicit:
                 raise RuntimeError('指定配置属于其他组织或网站，不能覆盖；请取消 --config 后重试')
+    if runtime_kind == 'deepseek' and not explicit:
+        return organization_config(server, company_id).parent / 'deepseek' / 'config.json'
     return Path(explicit) if explicit else (default_config() if not default_config().exists() else organization_config(server, company_id))
 
 
@@ -76,6 +87,8 @@ def route_cli(argv):
             cfg = json.loads(path.read_text())
             values = (cfg.get('company_id'), cfg.get('company_name')) if selector[0] == 'company' else (cfg.get('agent_id'),)
             if selector[1] in values: matches.append(path)
+        if selector[0] == 'company' and len(matches) > 1:
+            matches = [path for path in matches if json.loads(path.read_text()).get('runtime_kind', 'claude') == 'claude']
         if len(matches) != 1: raise RuntimeError('未找到唯一的本机组织席位，请核对组织名称或席位编号')
         activate(matches[0])
     return argv

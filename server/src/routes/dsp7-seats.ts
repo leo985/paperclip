@@ -28,7 +28,7 @@ const runtimeSchema = z.object({
   configurationSource: z.enum(["local-default", "local-settings-file"]),
   harnessRoot: absolutePath, settingsDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
 }).strict().refine(value => value.configurationSource === "local-settings-file" ? Boolean(value.claudeSettingsFile && value.settingsDigest) : value.claudeSettingsFile === null && value.settingsDigest === null);
-const registerSchema = identity.extend({ runtime: runtimeSchema }).strict();
+const registerSchema = identity.extend({ runtime: z.union([runtimeSchema, z.object({runtimeKind:z.literal("deepseek"),environmentId:z.string().uuid(),sdkPython:absolutePath,sdkVersion:z.literal("0.2.3a3"),harnessRoot:absolutePath,configurationSource:z.literal("local-settings-file"),settingsDigest:z.string().regex(/^[a-f0-9]{64}$/)}).strict()]) }).strict();
 
 const intakeIdentitySchema = z.object({ jira_key: z.string().regex(/^[A-Z][A-Z0-9_]*-\d+$/), project_id: z.string().uuid(), workspace_id: z.string().uuid(), seat_id: z.string().uuid() });
 const requestSchema = z.discriminatedUnion("version", [
@@ -74,7 +74,7 @@ export function dsp7SeatRoutes(db: Db) {
       if (!agent || agent.adapterType !== "claude_local" || !seat || config?.dsp7WebJiraIntake !== true || seat.machineId !== body.machine_id || seat.machineFingerprint !== body.machine_fingerprint) throw forbidden("仅原管理员登记的电脑可以迁移本席位；不会接管或重新绑定电脑");
       type Migration = { id: string; state: "prepared" | "completed" | "rolled_back" | "restored"; environmentId: string; revision: number; previous: { environmentId: string | null; transport: unknown; runtime: unknown; runtimeConfig: typeof agent.runtimeConfig } };
       const migration = config.dsp7OutboundMigration as Migration | undefined;
-      const reply = (state: string, runtime = config.dsp7SeatRuntime) => ({ state, transport: config.dsp7Transport === "outbound" ? "outbound" : "ssh", migrationId: migration?.id ?? null, runtime: runtime && typeof runtime === "object" ? Object.fromEntries(["environmentId", "claudeCommand", "claudeVersion", "claudeSettingsFile", "configurationSource", "harnessRoot", "settingsDigest", "revision", "checkedAt"].map(key => [key, (runtime as Record<string, unknown>)[key]])) : null });
+      const reply = (state: string, runtime = config.dsp7SeatRuntime) => ({ state, transport: config.dsp7Transport === "outbound" ? "outbound" : "ssh", migrationId: migration?.id ?? null, runtime: runtime && typeof runtime === "object" ? Object.fromEntries(["runtimeKind", "sdkPython", "sdkVersion", "environmentId", "claudeCommand", "claudeVersion", "claudeSettingsFile", "configurationSource", "harnessRoot", "settingsDigest", "revision", "checkedAt"].map(key => [key, (runtime as Record<string, unknown>)[key]])) : null });
       if (body.action === "inspect") {
         if (body.migration_id && migration?.id !== body.migration_id) return reply("absent");
         return reply(migration?.state ?? "absent");
@@ -150,7 +150,8 @@ export function dsp7SeatRoutes(db: Db) {
       const [agent] = await tx.select().from(agents).where(and(eq(agents.id, id), eq(agents.companyId, req.actor.companyId!))).for("update");
       const config = agent?.adapterConfig as Record<string, unknown> | undefined;
       const seat = config?.dsp7Seat as Record<string, unknown> | undefined;
-      if (!agent || agent.adapterType !== "claude_local" || !seat || config?.dsp7WebJiraIntake !== true || seat.machineId !== body.machine_id || seat.machineFingerprint !== body.machine_fingerprint || ["paused", "terminated", "pending_approval"].includes(agent.status)) throw forbidden("请先由管理员授权本机席位与执行环境");
+      const deepseek = "runtimeKind" in body.runtime;
+      if (!agent || agent.adapterType !== (deepseek ? "deepseek_seat" : "claude_local") || (deepseek && config?.dsp7Transport !== "outbound") || !seat || config?.dsp7WebJiraIntake !== true || seat.machineId !== body.machine_id || seat.machineFingerprint !== body.machine_fingerprint || ["paused", "terminated", "pending_approval"].includes(agent.status)) throw forbidden("请先由管理员授权本机席位与执行环境");
       if (body.runtime.environmentId !== agent.defaultEnvironmentId) throw conflict("登记环境必须匹配管理员配置的席位环境");
       const [environment] = await tx.select().from(environments).where(eq(environments.id, body.runtime.environmentId));
       if (!environment || environment.status !== "active" || !["ssh", "local"].includes(environment.driver)) throw conflict("席位执行环境不可用");
@@ -194,7 +195,7 @@ export function dsp7SeatRoutes(db: Db) {
       const seat = agent.adapterConfig.dsp7Seat as Record<string, unknown>;
       const stored = agent.adapterConfig.dsp7SeatRuntime as Record<string, unknown> | undefined;
       // Explicit allowlist prevents accidentally returning credentials or executor env.
-      const runtime = stored ? Object.fromEntries(["environmentId", "claudeCommand", "claudeVersion", "claudeSettingsFile", "configurationSource", "harnessRoot", "settingsDigest", "revision", "checkedAt"].map(key => [key, stored[key]])) : null;
+      const runtime = stored ? Object.fromEntries(["runtimeKind", "sdkPython", "sdkVersion", "environmentId", "claudeCommand", "claudeVersion", "claudeSettingsFile", "configurationSource", "harnessRoot", "settingsDigest", "revision", "checkedAt"].map(key => [key, stored[key]])) : null;
       const environment = envs.find(env => env.id === agent.defaultEnvironmentId);
       const fresh = stored && Number.isFinite(Date.parse(String(stored.checkedAt))) && Date.now() - Date.parse(String(stored.checkedAt)) < 86400000;
       const digest = environment ? executorDigest(agent.adapterConfig, { driver: environment.driver, config: environment.config, envVars: environment.envVars }) : null;

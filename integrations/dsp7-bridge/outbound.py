@@ -97,11 +97,15 @@ def platform_skills(b, files):
             fcntl.flock(publish, fcntl.LOCK_UN)
         yield root
 
-def collect_usage_checkpoint(folder, run_id, lease, cwd, sequence, previous):
+def collect_usage_checkpoint(folder, run_id, lease, cwd, sequence, previous, runtime_kind='claude'):
     from interactive import usage_ledger
     from datetime import datetime, timezone
     try:
-        observed, status = usage_ledger(cwd, run_id)
+        if runtime_kind=='deepseek':
+            from deepseek_terminal import read_usage
+            observed,status=read_usage(folder.parent.parent/'interactive'/'runs'/run_id)
+        else:
+            observed, status = usage_ledger(cwd, run_id)
         if status != 'observed': return sequence, previous
         result = execution_result(0, observed, run_id)
         if not result.get('usage'): return sequence, previous
@@ -151,7 +155,7 @@ def poll(b):
     if b.cfg.get('execution_transport')!='outbound':return
     verify_runtime(b)
     flush_exit_receipts(b)
-    response=seat_api(b).request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-outbound-poll',{**identity(b),'revision':b.cfg['seat_runtime']['revision'],'permitProtocol':1,'supervisionProtocol':2})
+    response=seat_api(b).request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-outbound-poll',{**identity(b),'revision':b.cfg['seat_runtime']['revision'],**({'runtimeKind':'deepseek'} if b.cfg.get('runtime_kind')=='deepseek' else {}),'permitProtocol':1,'supervisionProtocol':2})
     packet=response.get('job')
     if not packet:return
     for key in ('runId','taskId','agentId','companyId','lease'):uuid.UUID(packet[key])
@@ -178,6 +182,7 @@ def record_startup_failure(packet, folder, error):
         '本机 Claude 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新',
         MCP_REVIEW_REQUIRED,
         '已有运行正在使用旧版平台技能，空闲后再启动新版本',
+        '本机 DeepSeek 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新',
         '席位正在升级，未启动任务',
         '本机已暂停新运行，请执行 harness online 恢复',
     }
@@ -216,12 +221,16 @@ def _run(b,packet,config_path):
     if offline_requested(b):raise BridgeError('本机已暂停新运行，请执行 harness online 恢复')
     run_id=str(uuid.UUID(packet['runId']));task_id=str(uuid.UUID(packet['taskId']))
     if packet['agentId']!=b.cfg['agent_id'] or packet['companyId']!=b.cfg['company_id']:raise BridgeError('执行包身份不匹配')
+    runtime_kind=b.cfg.get('runtime_kind','claude')
+    if packet.get('runtimeKind','claude')!=runtime_kind or (runtime_kind=='deepseek' and not packet.get('permit')):
+        raise BridgeError('执行包运行器或许可与席位不匹配')
     with platform_skills(b, packet.get('skills') or []) as asset_root:
         _run_with_skills(b, packet, config_path, asset_root)
 
 
 def _run_with_skills(b, packet, config_path, asset_root):
     run_id=str(uuid.UUID(packet['runId']));task_id=str(uuid.UUID(packet['taskId']))
+    runtime_kind=b.cfg.get('runtime_kind','claude')
     from harness_routing import resolve_route,assert_legacy_development_root
     analysis=packet.get('executionKind')=='analysis'
     delivery=packet.get('executionKind')=='delivery'
@@ -245,7 +254,7 @@ def _run_with_skills(b, packet, config_path, asset_root):
         unattended=bool(d.get('platform_dispatch'))
         from harness_launch import launch_context
         cwd=Path(launch_context(b,d)['cwd'])
-    if unattended:
+    if unattended and runtime_kind=='claude':
         from session_hook import assert_project_mcp_approved
         assert_project_mcp_approved(cwd,b.cfg)
     env=dict(os.environ);env.update(PAPERCLIP_API_URL=b.cfg['paperclip_url'].rstrip('/'),PAPERCLIP_API_KEY=packet['authToken'],PAPERCLIP_RUN_ID=run_id,PAPERCLIP_TASK_ID=task_id,PAPERCLIP_AGENT_ID=b.cfg['agent_id'],PAPERCLIP_COMPANY_ID=b.cfg['company_id'],PAPERCLIP_WAKE_REASON=packet['reason'],DSP7_BRIDGE_CONFIG=str(config_path),DSP7_OUTBOUND_WORKER_PID=str(os.getpid()),DSP7_PROCESS_TREE_ANCHOR=str(folder/'process-tree-anchor.json'))
@@ -320,7 +329,7 @@ def _run_with_skills(b, packet, config_path, asset_root):
                 send(stream,chunk)
             if time.monotonic()-last_pulse>=5:
                 if guard:
-                    usage_sequence,usage_previous=collect_usage_checkpoint(folder,run_id,packet['lease'],cwd,usage_sequence,usage_previous)
+                    usage_sequence,usage_previous=collect_usage_checkpoint(folder,run_id,packet['lease'],cwd,usage_sequence,usage_previous,runtime_kind)
                     flush_exit_receipts(b)
                 if analysis and not (Path(b.cfg['database']).parent/'interactive/runs'/run_id/'analysis-completion.json').exists():
                     # Progress is observed while Claude works, not only at Stop.
@@ -335,6 +344,10 @@ def _run_with_skills(b, packet, config_path, asset_root):
                 except BridgeError:
                     if time.monotonic()-last_success>=30:raise
                 last_pulse=time.monotonic()
+        if runtime_kind=='deepseek' and not summary:
+            from deepseek_terminal import read_usage
+            observed,status=read_usage(folder.parent.parent/'interactive'/'runs'/run_id)
+            if status=='observed':summary=observed
         result=execution_result(child.returncode,summary,run_id)
         send(result=result)
     finally:
@@ -346,7 +359,7 @@ def _run_with_skills(b, packet, config_path, asset_root):
             except (BridgeError,OSError,ValueError,subprocess.SubprocessError):
                 atomic_json(folder/'tree-stop-pending.json',{'runId':run_id,'state':'unknown','reason':'managed_tree_not_verified'})
             finally:guard.close()
-            usage_sequence,usage_previous=collect_usage_checkpoint(folder,run_id,packet['lease'],cwd,usage_sequence,usage_previous)
+            usage_sequence,usage_previous=collect_usage_checkpoint(folder,run_id,packet['lease'],cwd,usage_sequence,usage_previous,runtime_kind)
             if child is None or child.poll() is not None:
                 final=execution_result(child.returncode if child is not None else 1,summary,run_id)
                 if final.get('usage') is not None:
@@ -356,6 +369,9 @@ def _run_with_skills(b, packet, config_path, asset_root):
         else:terminate_tree(child)
         # Run-only MCP credentials should not remain after execution.
         with contextlib.suppress(FileNotFoundError):(folder/'mcp.json').unlink()
+        if runtime_kind=='deepseek':
+            with contextlib.suppress(FileNotFoundError):
+                (folder.parent.parent/'interactive'/'runs'/run_id/'deepseek.patch.yml').unlink()
 
 if __name__=='__main__':
     import argparse

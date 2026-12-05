@@ -22819,7 +22819,7 @@ export function heartbeatService(
         // Outbound seats execute on their registered computer. The bridge
         // validates its bound repository before starting and claiming the run;
         // server fallback paths are not the cwd used by that executor.
-        if (!(agent.adapterType === "claude_local" && resolvedConfig.dsp7Transport === "outbound" && resolvedConfig.dsp7WebJiraIntake === true)) await assertGitSensitiveAdapterWorkspaceValid({
+        if (!(["claude_local","deepseek_seat"].includes(agent.adapterType) && resolvedConfig.dsp7Transport === "outbound" && resolvedConfig.dsp7WebJiraIntake === true)) await assertGitSensitiveAdapterWorkspaceValid({
           adapterType: agent.adapterType,
           agentId: agent.id,
           issue: issueRef

@@ -203,20 +203,22 @@ def wrapper(args):
     # configuration, including native adapter probes. No secrets leave this PC.
     executable=REAL_CLAUDE
     config=read_json(DEFAULT_CONFIG)
+    deepseek=config.get('runtime_kind')=='deepseek'
+    if deepseek and (not config.get('seat_runtime') or not os.environ.get('DSP7_OUTBOUND_WORKER_PID')):
+        raise BridgeError('DeepSeek 席位需要已登记的监督运行')
     if config.get('seat_runtime'):
         from seats import verify_runtime
         profile=verify_runtime(Bridge())
-        executable=profile['claudeCommand']
+        executable=profile['sdkPython'] if deepseek else profile['claudeCommand']
         settings=profile.get('claudeSettingsFile')
         if settings:
             provided=[args[i+1] for i,a in enumerate(args[:-1]) if a=='--settings']+[a.split('=',1)[1] for a in args if a.startswith('--settings=')]
             if provided and any(value!=settings for value in provided):raise BridgeError('启动配置与已登记席位不一致')
             if not provided:args=[*args,'--settings',settings]
-    if '--print' not in args and '-p' not in args:
-        exec_claude(executable,args)
-    if not os.environ.get('PAPERCLIP_RUN_ID'):
-        exec_claude(executable,args)
-    if not all(os.environ.get(k) for k in ('PAPERCLIP_TASK_ID','PAPERCLIP_AGENT_ID','PAPERCLIP_API_URL','PAPERCLIP_API_KEY')):
+    run_context = ('PAPERCLIP_RUN_ID', 'PAPERCLIP_TASK_ID', 'PAPERCLIP_AGENT_ID', 'PAPERCLIP_API_URL', 'PAPERCLIP_API_KEY')
+    if ('--print' not in args and '-p' not in args) or not all(os.environ.get(key) for key in run_context):
+        if deepseek:
+            raise BridgeError('DeepSeek 会话缺少已授权的运行上下文')
         exec_claude(executable,args)
     b=Bridge(agent=True)
     if WINDOWS:
@@ -261,6 +263,7 @@ def wrapper(args):
             return
         pilot,task=b.current_pilot()
         if pilot['details'].get('execution_mode')!='interactive':
+            if deepseek:raise BridgeError('DeepSeek 席位需要有效的交互运行授权')
             exec_claude(executable,args)
         run_id=b.env['PAPERCLIP_RUN_ID'];root=root_for(b)
         if not reason.startswith('本地研发人员主动启动交互会话；'):
@@ -354,13 +357,14 @@ def wrapper(args):
             if anchor:
                 atomic_json(Path(anchor),{'runId':run_id,'supervisorPid':int(os.environ['DSP7_OUTBOUND_WORKER_PID']),'sessionId':os.getpid()})
         from seat_launch_options import effective_receipt, resolve as resolve_launch_options
-        unattended = managed or bool(d.get('platform_dispatch'))
-        launch_args,skip_permissions,launch_options=resolve_launch_options(b,args,unattended=unattended)
-        cli_args=native_args(interactive_args(launch_args,run_id,skip_permissions=skip_permissions),context)
-        info['claude_launch_options']=effective_receipt(launch_options,cli_args)
-        info['claude_skip_permissions']=skip_permissions
         same_session=managed or bool(b.cfg.get('same_session_resume',False))
-        cli_args=with_wait_hook(cli_args,folder,max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))),same_session)
+        unattended = managed or bool(d.get('platform_dispatch'))
+        if not deepseek:
+            launch_args,skip_permissions,launch_options=resolve_launch_options(b,args,unattended=unattended)
+            cli_args=native_args(interactive_args(launch_args,run_id,skip_permissions=skip_permissions),context)
+            info['claude_launch_options']=effective_receipt(launch_options,cli_args)
+            info['claude_skip_permissions']=skip_permissions
+            cli_args=with_wait_hook(cli_args,folder,max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))),same_session)
         try:
             from managed_sessions import launch
             launch(b,run_id,task['id'],cwd,d['state_path'],folder,source_cwd=source_cwd)
@@ -386,14 +390,18 @@ def wrapper(args):
             finally:collector.db.close()
         except Exception:
             pass  # Missing provenance stays unknown; collection cannot block domain work.
-        command=claude_argv(executable,[*cli_args,initial_prompt])
+        if deepseek:
+            from deepseek_seat import prepare_terminal
+            command=prepare_terminal(folder,executable,args,initial_prompt)
+        else:
+            command=claude_argv(executable,[*cli_args,initial_prompt])
         env=dict(os.environ)
         for name in ('TERM','TERM_PROGRAM','COLORTERM'):env.pop(name,None)
         env.update(terminal_env);env.setdefault('TERM','xterm-256color')
         env['DSP7_INTERACTIVE']='1';env['DSP7_SAME_SESSION_RESUME']='1' if same_session else '0';env['DSP7_MANAGED_FOLDER']=str(folder);env['DSP7_ANALYSIS_WAIT_SECONDS']=str(max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))))
-        if unattended:
+        if unattended and not deepseek:
             assert_project_mcp_approved(cwd,b.cfg)
-        if not unattended and pending_project_mcp(cwd) and not startup.reason:
+        if not deepseek and not unattended and pending_project_mcp(cwd) and not startup.reason:
             startup.set_reason('mcp_confirmation')
         next_startup_check = 0
         if WINDOWS:
@@ -454,8 +462,9 @@ def wrapper(args):
                     if data==b'':break
                     if data is not None:
                         log.write(data);log.flush();data=display.feed(data)
-                        with contextlib.suppress(OSError):
-                            startup.feed(data)
+                        if not deepseek:
+                            with contextlib.suppress(OSError):
+                                startup.feed(data)
                     if client and data:
                         try:client.sendall(data)
                         except OSError:
@@ -535,7 +544,12 @@ def wrapper(args):
         info.update(status='exited',terminal_connected=False,finished_at=now(),exit_code=child.returncode if child else None)
         atomic_json(folder/'session.json',info)
         with contextlib.suppress(OSError):info.update(harness_after=git_snapshot(b.root),source_after=git_snapshot(source_cwd))
-        try:usage,status=usage_ledger(cwd,run_id)
+        try:
+            if deepseek:
+                from deepseek_terminal import read_usage
+                usage,status=read_usage(folder)
+            else:
+                usage,status=usage_ledger(cwd,run_id)
         except (OSError,ValueError):usage,status={},'unknown'
         info.update(usage_status=status,usage=usage,cost_status='unknown')
         atomic_json(folder/'summary.json',info);b.event(pilot['jira_key'],'interactive_exited',info,run_id)

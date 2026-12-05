@@ -20,7 +20,7 @@ function rememberedPlatform(key: string): SeatPlatform | null {
 
 function registeredPlatform(seat: RegisteredSeat): SeatPlatform {
   // Use the target seat's paths, never the operator's browser OS or seat name.
-  const paths = [seat.runtime?.harnessRoot, seat.runtime?.claudeCommand, seat.runtime?.claudeSettingsFile];
+  const paths = [seat.runtime?.harnessRoot, seat.runtime?.sdkPython ?? seat.runtime?.claudeCommand, seat.runtime?.claudeSettingsFile];
   return paths.some(path => path && /^(?:[a-z]:[\\/]|\\\\)/i.test(path)) ? "windows" : "unix";
 }
 

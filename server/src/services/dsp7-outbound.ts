@@ -65,14 +65,14 @@ export async function executeOutbound(ctx:AdapterExecutionContext):Promise<Adapt
   // User messages go through the Harness decision relay, never another model.
   const analysis=reason.startsWith("智研需求分析授权启动；")&&typeof ctx.context.analysisExecutionId==="string";
   const delivery=reason.startsWith("智研条目交付授权启动；")&&typeof ctx.context.deliveryWorkflowId==="string";
-  if(!analysis&&!delivery&&!reason.startsWith("本地研发人员主动启动交互会话；"))return {exitCode:1,signal:null,timedOut:false,errorCode:"dsp7_local_start_required",errorMessage:"本次未启动本机 Claude：缺少经过核验的本机启动请求。页面消息由接入桥续传，不能视为执行成功。",resultJson:{dsp7_no_model_invocation:true}};
+  if(!analysis&&!delivery&&!reason.startsWith("本地研发人员主动启动交互会话；"))return {exitCode:1,signal:null,timedOut:false,errorCode:"dsp7_local_start_required",errorMessage:"本次未启动本机运行器：缺少经过核验的本机启动请求。页面消息由接入桥续传，不能视为执行成功。",resultJson:{dsp7_no_model_invocation:true}};
   if(!ctx.authToken)throw new Error("本机执行缺少运行期凭证");
   const taskId=String(ctx.context.issueId??ctx.context.taskId??"");
   if(!/^[a-f0-9-]{36}$/.test(taskId))throw new Error("本机执行需要已登记的任务");
-  const packet={runId:ctx.runId,agentId:ctx.agent.id,companyId:ctx.agent.companyId,taskId,reason,executionKind:delivery?"delivery":analysis?"analysis":"development",deliveryKind:delivery?ctx.context.deliveryKind:undefined,prompt:[renderPaperclipWakePrompt(ctx.context.paperclipWake),selectPaperclipTaskMarkdown(ctx.context),analysis?"按固定的分析 Harness 原生流程执行；不得伪造真实评审或正式发布。":"按已登记的 Harness 流程执行。先 inspect、claim；不得绕过 Jira 审批与领域完成核验。"].filter(Boolean).join("\n\n"),skills:await skills(ctx.config),mcp:ctx.runtimeMcp?.getServers()??[]};
+  const packet={...(ctx.agent.adapterType==="deepseek_seat"?{runtimeKind:"deepseek"}:{}),runId:ctx.runId,agentId:ctx.agent.id,companyId:ctx.agent.companyId,taskId,reason,executionKind:delivery?"delivery":analysis?"analysis":"development",deliveryKind:delivery?ctx.context.deliveryKind:undefined,prompt:[renderPaperclipWakePrompt(ctx.context.paperclipWake),selectPaperclipTaskMarkdown(ctx.context),analysis?"按固定的分析 Harness 原生流程执行；不得伪造真实评审或正式发布。":"按已登记的 Harness 流程执行。先 inspect、claim；不得绕过 Jira 审批与领域完成核验。"].filter(Boolean).join("\n\n"),skills:await skills(ctx.config),mcp:ctx.runtimeMcp?.getServers()??[]};
   await ctx.onCancellationReady?.();
   if(ctx.signal?.aborted)throw new Error("运行已取消");
-  await ctx.onMeta?.({adapterType:"claude_local",command:"本机主动连接",commandNotes:["本机领取真实运行，沿用本机模型配置；不使用 SSH。"]});
+  await ctx.onMeta?.({adapterType:ctx.agent.adapterType??"claude_local",command:"本机主动连接",commandNotes:["本机领取真实运行，沿用本机模型配置；不使用 SSH。"]});
   const outcome=await new Promise<AdapterExecutionResult>(resolve=>{
     const job:Job={ctx,packet,lease:null,lastSeen:Date.now(),sequence:0,dispatching:false,receipts:Promise.resolve(),resolve};jobs.set(ctx.runId,job);
     const timer=setInterval(()=>{
@@ -88,5 +88,5 @@ export async function executeOutbound(ctx:AdapterExecutionContext):Promise<Adapt
 
 export async function outboundSkills(ctx:AdapterSkillContext) {
   const entries=await readPaperclipRuntimeSkillEntries(ctx.config,path.dirname(fileURLToPath(import.meta.url)));
-  return buildRuntimeMountedSkillSnapshot({adapterType:"claude_local",availableEntries:entries,desiredSkills:resolveLegacyPaperclipDesiredSkillNames(ctx.config,entries),configuredDetail:"下一次本机运行领取后加载；本机 Harness 技能由本机工程提供。",externalInstalled:new Map(),externalLocationLabel:"本机",externalDetail:"本机技能不通过服务器文件系统扫描。",skillsHome:"本机运行目录"});
+  return buildRuntimeMountedSkillSnapshot({adapterType:ctx.adapterType,availableEntries:entries,desiredSkills:resolveLegacyPaperclipDesiredSkillNames(ctx.config,entries),configuredDetail:"下一次本机运行领取后加载；本机 Harness 技能由本机工程提供。",externalInstalled:new Map(),externalLocationLabel:"本机",externalDetail:"本机技能不通过服务器文件系统扫描。",skillsHome:"本机运行目录"});
 }

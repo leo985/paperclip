@@ -55,9 +55,9 @@ export function HarnessCapabilities({ companyId, agentId, canConfigure = false, 
               <p className="font-medium">默认研发目录 · 来自设备登记</p>
               <dl className="grid gap-3 break-all text-sm md:grid-cols-2">
                 <div><dt className="text-muted-foreground">Harness 根目录</dt><dd className="font-mono">{defaultRoot}</dd></div>
-                <div><dt className="text-muted-foreground">Claude 命令</dt><dd className="font-mono">{runtime?.claudeCommand ?? "未登记"}</dd></div>
-                <div><dt className="text-muted-foreground">Claude 版本</dt><dd>{runtime?.claudeVersion ?? "未登记"}</dd></div>
-                <div><dt className="text-muted-foreground">Claude 配置来源</dt><dd className="font-mono">{runtime?.claudeSettingsFile ?? "Claude 本机默认配置"}</dd></div>
+                <div><dt className="text-muted-foreground">运行器路径</dt><dd className="font-mono">{runtime?.sdkPython ?? runtime?.claudeCommand ?? "未登记"}</dd></div>
+                <div><dt className="text-muted-foreground">运行器版本</dt><dd>{runtime?.sdkVersion ?? runtime?.claudeVersion ?? "未登记"}</dd></div>
+                <div><dt className="text-muted-foreground">运行配置来源</dt><dd className="font-mono">{runtime?.runtimeKind === "deepseek" ? "席位私有 DeepSeek 配置" : runtime?.claudeSettingsFile ?? "Claude 本机默认配置"}</dd></div>
                 <div><dt className="text-muted-foreground">设备登记版本</dt><dd>{runtime?.revision ?? "未登记"}</dd></div>
                 <div><dt className="text-muted-foreground">最近设备登记／检查</dt><dd>{runtime?.checkedAt ? new Date(runtime.checkedAt).toLocaleString() : "未登记"}</dd></div>
               </dl>

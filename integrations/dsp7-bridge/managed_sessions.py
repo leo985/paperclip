@@ -68,6 +68,9 @@ class Redactor:
         self.values.update(v for k,v in self.rules.get('secret_values',{}).items() if isinstance(v,str) and len(v)>=5)
         # Load only registered settings env for exact-value masking; never queue settings.
         settings=(cfg.get('seat_runtime') or {}).get('claudeSettingsFile')
+        if cfg.get('runtime_kind')=='deepseek':
+            from deepseek_seat import local_settings
+            self.values.add(local_settings(Path(cfg['database']).parent)['apiKey'])
         if settings:
             try:
                 for k,v in json.loads(Path(settings).read_text()).get('env',{}).items():
@@ -288,7 +291,8 @@ class Collector:
             self.db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?,?,?,?)',(self.run_id,str(file.resolve()),generation,offset,identity,sha(prefix)))
     def sources(self):
         projects=Path(os.environ.get('CLAUDE_CONFIG_DIR',str(Path.home()/'.claude')))/'projects'
-        mains=list(projects.glob('*/'+self.run_id+'.jsonl'))
+        mains=([self.folder/'deepseek-messages.jsonl'] if self.cfg.get('runtime_kind')=='deepseek'
+               else list(projects.glob('*/'+self.run_id+'.jsonl')))
         result=[]
         if len(mains)==1:
             main=mains[0]

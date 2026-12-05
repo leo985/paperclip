@@ -81,8 +81,12 @@ def inspect_configuration(b):
     def add(key,label,status,message):checks.append({'id':key,'label':label,'status':status,'message':message})
     try:
         profile=runtime_profile(b,stored.get('claudeCommand') or 'claude',stored.get('claudeSettingsFile'),stored.get('environmentId'))
-        add('claude','Claude 可执行文件','pass',profile['claudeVersion'])
-        add('settings','本机 Claude 配置','pass','JSON 可读，内容不上传' if profile['claudeSettingsFile'] else '沿用本机默认配置，未验证模型认证')
+        if profile.get('runtimeKind')=='deepseek':
+            add('deepseek','DeepSeek Harness SDK','pass',profile['sdkVersion'])
+            add('settings','本机 DeepSeek 配置','pass','已校验私有模型配置')
+        else:
+            add('claude','Claude 可执行文件','pass',profile['claudeVersion'])
+            add('settings','本机 Claude 配置','pass','JSON 可读，内容不上传' if profile['claudeSettingsFile'] else '沿用本机默认配置，未验证模型认证')
         add('harness','Harness 根目录','pass','Harness CLI 存在')
         if not stored or any(stored.get(k)!=v for k,v in profile.items()):
             add('registration','登记一致性','fail','版本、路径或设置已变化，请刷新登记')

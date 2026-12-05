@@ -54,6 +54,13 @@ setDynamicParserResultNotifier(notifyAdapterChange);
 
 function registerBuiltInUIAdapters() {
   for (const adapter of [
+    {
+      type: "deepseek_seat",
+      label: "DeepSeek Harness（电脑席位）",
+      parseStdoutLine: claudeLocalUIAdapter.parseStdoutLine,
+      ConfigFields: () => "在席位管理中登记本机 DeepSeek Harness。",
+      buildAdapterConfig: () => ({}),
+    },
     claudeLocalUIAdapter,
     codexLocalUIAdapter,
     paperclipRunnerUIAdapter,

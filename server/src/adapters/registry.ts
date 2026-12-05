@@ -252,6 +252,24 @@ const grokLoginCapability: AdapterLoginCapability = {
   },
 };
 
+const deepseekSeatAdapter: ServerAdapterModule = {
+  type: "deepseek_seat",
+  runtimeToolDelivery: "native_mcp",
+  requiresMaterializedRuntimeSkills: false,
+  supportsLocalAgentJwt: true,
+  execute: async (ctx) => {
+    if (ctx.config.dsp7Transport !== "outbound" || !ctx.config.dsp7Seat) {
+      throw new Error("DeepSeek Harness 需要已登记的主动连接席位");
+    }
+    return executeOutbound(ctx);
+  },
+  listSkills: outboundSkills,
+  testEnvironment: async () => ({
+    adapterType: "deepseek_seat", status: "warn", testedAt: new Date().toISOString(),
+    checks: [{ code: "seat_runtime_local", level: "warn", message: "在席位设备页检查本机 DeepSeek Harness 环境。" }],
+  }),
+};
+
 const claudeLocalAdapter: ServerAdapterModule = {
   type: "claude_local",
   runtimeToolDelivery: "native_mcp",
@@ -857,6 +875,7 @@ function registerBuiltInAdapters() {
   for (const adapter of [
     acpxLocalAdapter,
     claudeLocalAdapter,
+    deepseekSeatAdapter,
     codexLocalAdapter,
     paperclipRunnerAdapter,
     openCodeLocalAdapter,

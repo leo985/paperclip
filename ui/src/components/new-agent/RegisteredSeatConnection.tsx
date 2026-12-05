@@ -37,8 +37,8 @@ export function RegisteredSeatConnection({ companyId }: { companyId: string }) {
     {seat && <div className="space-y-2 text-xs">
       <p>执行智能体：{seat.agentName}；环境：{seat.environmentName}</p>
       {seat.runtime && <dl className="space-y-1 break-all">
-        <dt className="text-muted-foreground">Claude</dt><dd>{seat.runtime.claudeCommand} · {seat.runtime.claudeVersion}</dd>
-        <dt className="text-muted-foreground">配置来源</dt><dd>{seat.runtime.claudeSettingsFile ?? "本机 Claude 默认配置"}</dd>
+        <dt className="text-muted-foreground">{seat.runtime.runtimeKind==="deepseek"?"DeepSeek Harness":"Claude"}</dt><dd>{seat.runtime.sdkPython ?? seat.runtime.claudeCommand} · {seat.runtime.sdkVersion ?? seat.runtime.claudeVersion}</dd>
+        <dt className="text-muted-foreground">配置来源</dt><dd>{seat.runtime.runtimeKind==="deepseek"?"席位私有 DeepSeek 配置":seat.runtime.claudeSettingsFile ?? "本机 Claude 默认配置"}</dd>
         <dt className="text-muted-foreground">Harness 根目录</dt><dd>{seat.runtime.harnessRoot}</dd>
         <dt className="text-muted-foreground">最近本机检查</dt><dd>{new Date(seat.runtime.checkedAt).toLocaleString()} · 登记版本 {seat.runtime.revision}</dd>
       </dl>}

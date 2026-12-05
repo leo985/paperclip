@@ -448,6 +448,19 @@ def collect_receipt(b,c):
     return {**extra,**({'domainReview':domain_review} if domain_review else {}),**({'testResults':test_results} if test_results else {}),**({'codeReview':code_review} if code_review else {}),'protocolVersion':1,'taskId':s['taskId'],'runId':c['runId'],'stage':s['stage'],'jiraKey':s['jiraKey'],'inputDigest':s['inputDigest'],'stateDigest':hashlib.sha256(before).hexdigest(),'trackerReceiptId':receipt,'jiraReference':base.rstrip('/')+'/browse/'+s['jiraKey'],'artifacts':artifacts}
 
 
+def create_native_question(path,text):
+    # Publish a complete file without replacing an existing decision and its digest.
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as out:
+        tmp=Path(out.name)
+        out.write(json.dumps({'text':text},ensure_ascii=False).encode('utf-8'))
+    try:
+        try:os.link(tmp,path)
+        except FileExistsError:pass
+    finally:tmp.unlink()
+
+
+
 def stop_hook(timeout=3600):
     b,c,folder=context_from_env();deadline=time.monotonic()+timeout
     while time.monotonic()<deadline:
