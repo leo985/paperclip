@@ -11,6 +11,21 @@ import {
 } from "../redaction.js";
 
 describe("redaction", () => {
+  it("preserves the pinned seat SDK version while masking credential-shaped values", () => {
+    const credential = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature";
+    expect(redactAgentAdapterConfig({
+      dsp7SeatRuntime: { runtimeKind: "deepseek", sdkVersion: "0.2.3a3" },
+      apiKey: "0.2.3a3",
+      other: "0.2.3a3",
+      supplied: { sdkVersion: credential },
+    })).toEqual({
+      dsp7SeatRuntime: { runtimeKind: "deepseek", sdkVersion: "0.2.3a3" },
+      apiKey: REDACTED_EVENT_VALUE,
+      other: REDACTED_EVENT_VALUE,
+      supplied: { sdkVersion: REDACTED_EVENT_VALUE },
+    });
+  });
+
   it("keeps the discriminator allowlist in exact PRP v1 schema parity", () => {
     const schema = JSON.parse(
       readFileSync(
