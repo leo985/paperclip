@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -106,9 +107,35 @@ class CompositionTests(unittest.TestCase):
         before = self.state.read_bytes(), self.timer.read_bytes(), (self.bundle/'bundle-lock.json').read_bytes()
         args, env, instruction = self.launch()
         self.assertEqual(args.count('--plugin-dir'), 2); self.assertEqual(env['HARNESS_CORE_CONTEXT'], '1')
-        self.assertIn('/fingard-history-methods:harness-v2-feature-dev-pilot', instruction)
+        plugin = json.loads((self.bundle/'resources/.claude-plugin/plugin.json').read_bytes())
+        self.assertIn(f"/{plugin['name']}:harness-v2-feature-dev-pilot", instruction)
         self.assertEqual(before, (self.state.read_bytes(), self.timer.read_bytes(), (self.bundle/'bundle-lock.json').read_bytes()))
         self.assertEqual(json.loads(Path(env['HARNESS_CONTEXT_FILE']).read_bytes())['state_path'], str(self.state))
+
+    def test_opted_in_check_mod_uses_bridge_bound_context(self):
+        name = 'harness-v2-design-checks'
+        self.cfg['harness_v2_execution']['check_mods'] = {self.digest: [name]}
+        args, env, _ = self.launch()
+        runtime = Path(env['HARNESS_RUNTIME_ROOT'])
+        self.assertEqual(args[-2:], ['--plugin-dir', str(runtime/'check-mods'/name)])
+        brief = self.state.with_name('change-brief.md')
+        brief.write_text('# Test brief\n')
+        before = self.state.read_bytes()
+        native_env = {**os.environ, **env}
+        for key in ('PAPERCLIP_COMPANY_ID', 'PAPERCLIP_AGENT_ID', 'PAPERCLIP_RUN_ID', 'PAPERCLIP_TASK_ID'):
+            native_env.pop(key, None)
+        run = subprocess.run([sys.executable, '-I', '-B', str(runtime/'src/core-entry.py'),
+                              'shared-check', 'document_quality', '--file', str(brief)],
+                             capture_output=True, text=True, env=native_env, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)['status'], 'passed')
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_check_mod_selection_refuses_unrecognized_names(self):
+        self.cfg['harness_v2_execution']['check_mods'] = {self.digest: ['../untrusted']}
+        with self.assertRaises(BridgeError):
+            self.launch()
+        self.assertFalse((self.folder/'harness-execution-context.json').exists())
 
     def test_wrong_workflow_legacy_skill_and_extra_plugins_fail_without_context(self):
         for changes in [dict(workflow='bugfix'), dict(cli_args=['--plugin-dir', 'untrusted'])]:

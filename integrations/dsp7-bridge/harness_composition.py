@@ -13,6 +13,26 @@ SKILLS = {'feature': 'jira-feature-dev', 'bugfix': 'jira-bug-fix', 'design-doc':
           'code-review': 'jira-code-review', 'design-review': 'jira-design-review'}
 ROLES = {'jira-feature-dev': 'coding', 'jira-bug-fix': 'bug-fix', 'jira-design-doc': 'system-design',
          'jira-code-review': 'code-review', 'jira-design-review': 'design-review'}
+CHECK_MODS = {'harness-v2-design-checks', 'harness-v2-delivery-checks'}
+
+
+def selected_check_mods(config, digest, runtime):
+    by_digest = config.get('harness_v2_execution', {}).get('check_mods', {})
+    if not isinstance(by_digest, dict):
+        raise BridgeError('共享检查 Mod 须按组合摘要选择')
+    names = by_digest.get(digest, [])
+    if (not isinstance(names, list) or any(not isinstance(name, str) or name not in CHECK_MODS for name in names)
+            or len(set(names)) != len(names)):
+        raise BridgeError('共享检查 Mod 选择无效')
+    root = Path(runtime)
+    manifest = json.loads((root / 'manifest.json').read_bytes()) if names else {}
+    files = manifest.get('files', {})
+    for name in names:
+        prefix = f'check-mods/{name}/'
+        required = ('.claude-plugin/plugin.json', 'hooks/hooks.json', 'hooks/checks.js', 'validators.json')
+        if any(prefix + entry not in files for entry in required):
+            raise BridgeError(f'已校验运行包缺少共享检查 Mod：{name}')
+    return [str(root / 'check-mods' / name) for name in names]
 
 
 def composition(b, route):
@@ -87,6 +107,7 @@ def prepare_launch(b, route, run_id, task_id, *, project_root, source_root, stat
             plugins.append(cli_args[i+1])
     if plugins and (plugins != [checked['runtimeRoot'], checked['resourceRoot']] or not observer_env):
         raise BridgeError('正式组合不能叠加未知插件入口')
+    check_mods = selected_check_mods(b.cfg, route['composition']['bundle']['bundleDigest'], checked['runtimeRoot'])
     import runpy
     api = runpy.run_path(str(Path(checked['runtimeRoot'])/'src/harness_context.py'))
     context = dict(schema='harness.runtime-context/1', project=route['composition']['bundle']['project'],
@@ -116,6 +137,8 @@ def prepare_launch(b, route, run_id, task_id, *, project_root, source_root, stat
         HARNESS_RUNTIME_ROOT=checked['runtimeRoot'], HARNESS_RESOURCE_ROOT=checked['resourceRoot'],
         HARNESS_BUNDLE_ROOT=checked['root'], HARNESS_BUNDLE_DIGEST=context['bundleDigest'], HARNESS_SESSION_ID=run_id)
     args = list(cli_args) if plugins else [*cli_args, '--plugin-dir', checked['runtimeRoot'], '--plugin-dir', checked['resourceRoot']]
+    for path in check_mods:
+        args.extend(('--plugin-dir', path))
     instruction = ('\n平台原执行许可冻结了方法 '+method['invocation']+'。加载该方法并保留原生身份、计时、确认和交付门禁。'
         '已有工单使用同一原生账本及计时来源恢复，禁止复制账本或重置计时。核心机制通过已冻结环境中的 '
         '"$HARNESS_RUNTIME_ROOT/src/core-entry.py" 调用；路径或许可失效时停止，不回退旧方法。\n')
