@@ -11,7 +11,7 @@ import subprocess
 import sys
 import uuid
 from functools import lru_cache
-from pilot import Api, BridgeError, atomic_json, read_json
+from pilot import Api, BridgeError, JiraIntakeDeferred, atomic_json, read_json
 from platform_support import WINDOWS, credential_private, claude_argv
 
 
@@ -46,7 +46,7 @@ def seat_api(b):
     return Api(b.cfg['paperclip_url'].rstrip('/')+'/api',credentials['token'])
 
 
-def runtime_profile(b,command,settings,environment_id):
+def runtime_profile(b,command,settings,environment_id, *, registering=False):
     if b.cfg.get('runtime_kind')=='deepseek':
         from deepseek_seat import profile
         return profile(b.cfg['harness_root'],Path(b.cfg['database']).parent,b.cfg['sdk_python'],environment_id)
@@ -73,12 +73,34 @@ def runtime_profile(b,command,settings,environment_id):
         if path.suffix!='.json' or not path.is_file():raise BridgeError('请选择有效的 JSON 配置文件')
         try:
             contents=path.read_bytes()
-            if not isinstance(json.loads(contents),dict):raise ValueError()
+            parsed=json.loads(contents)
+            if not isinstance(parsed,dict):raise ValueError()
         except (OSError,ValueError):raise BridgeError('无法读取有效的 Claude JSON 配置；内容不会上传') from None
-        settings_file=str(path);digest=hashlib.sha256(contents).hexdigest()
+        settings_file=str(path)
+        enrolled=(b.cfg.get('seat_runtime') or {}).get('settingsDigest')
+        raw_digest=hashlib.sha256(contents).hexdigest()
+        canonical=json.dumps(parsed,ensure_ascii=True,separators=(',',':'),sort_keys=True)
+        json_digest=hashlib.sha256(canonical.encode()).hexdigest()
+        if not registering and enrolled in (raw_digest,json_digest):
+            digest=enrolled
+        else:
+            plugins=parsed.get('enabledPlugins',{})
+            env=parsed.get('env',{})
+            if not isinstance(plugins,dict) or not isinstance(env,dict):
+                raise BridgeError('Claude 配置的 enabledPlugins 和 env 必须为对象')
+            # The V2 installer appends its bundle hash and optional checkout
+            # hash to the marketplace name. Other marketplace identities stay exact.
+            active={re.sub(r'@harness-v2-local-[0-9a-f]{16}(?:-[0-9a-f]{16})?$', '@harness-v2-local',name)
+                    for name,enabled in plugins.items() if enabled is True}
+            stable=json.dumps({'enabledPlugins':sorted(active),'env':env},sort_keys=True,separators=(',',':'))
+            digest=hashlib.sha256(b'seat-settings-v2\0'+stable.encode()).hexdigest()
     return {'environmentId':environment_id,'claudeCommand':executable,'claudeVersion':version,
             'claudeSettingsFile':settings_file,'configurationSource':'local-settings-file' if settings_file else 'local-default',
             'harnessRoot':str(root),'settingsDigest':digest}
+
+
+class RefreshableRuntimeDrift(BridgeError):
+    pass
 
 
 def verify_runtime(b):
@@ -86,9 +108,11 @@ def verify_runtime(b):
     if not stored:raise BridgeError('请先运行 harness seat register 登记本机 Claude 配置')
     identity(b)
     current=runtime_profile(b,stored.get('claudeCommand'),stored.get('claudeSettingsFile'),stored['environmentId'])
-    if any(stored.get(key) != value for key, value in current.items()):
+    changed={key for key,value in current.items() if stored.get(key)!=value}
+    if changed:
         name = 'DeepSeek' if b.cfg.get('runtime_kind') == 'deepseek' else 'Claude'
-        raise BridgeError('本机 ' + name + ' 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新')
+        error_type=RefreshableRuntimeDrift if changed <= {'claudeVersion','settingsDigest'} else BridgeError
+        raise error_type('本机 ' + name + ' 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新')
     # Machine diagnostics need the full registration, not the board user's
     # permission-filtered display view. Agent mode already uses a seat key.
     api=b.pc if b.agent_mode else seat_api(b)
@@ -134,7 +158,24 @@ def auto_refresh_runtime(b):
         except RuntimeError:raise RuntimeRefreshDeferred('busy') from None
         # Reuse the authoritative registration route and its transaction-time
         # active-run guard. _command runs under our existing config lock.
-        _command(b,['seat','register'])
+        _command(b,['seat','register'] + (['--use-default-settings'] if not stored.get('claudeSettingsFile') else []))
+
+
+def verify_intake_runtime(b):
+    try:
+        return verify_runtime(b)
+    except RefreshableRuntimeDrift:
+        pass
+    transient={key:b.cfg[key] for key in ('_platform_dispatches','_dispatch_rule') if key in b.cfg}
+    try:
+        auto_refresh_runtime(b)
+    except RuntimeRefreshDeferred as error:
+        if error.reason=='busy':
+            raise JiraIntakeDeferred('席位忙，空闲后重新核验登记') from error
+        raise
+    finally:
+        b.cfg.update(transient)
+    return verify_runtime(b)
 
 
 def reserve(b,task_id):
@@ -239,7 +280,7 @@ def _command(b,argv):
             if b.cfg.get('runtime_kind') != 'deepseek' and not settings and not args.use_default_settings:
                 candidate=Path(b.cfg['harness_root'])/'.claude/settings.local.json'
                 if candidate.is_file():settings=str(candidate)
-            profile=runtime_profile(b,args.claude or stored.get('claudeCommand') or 'claude',settings,environment_id)
+            profile=runtime_profile(b,args.claude or stored.get('claudeCommand') or 'claude',settings,environment_id,registering=True)
         result=api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-registration',{**identity(b),'runtime':profile})
         # The registration endpoint is authoritative; general Agent views may
         # omit private adapter metadata. Never infer SSH from a missing field.

@@ -123,13 +123,13 @@ export async function acknowledgeStoppedSeatConversation(db: Db, input: {
 }
 
 /** Durable intent precedes any signal/cancel, including a later failed exit. */
-export async function recordSeatStopIntent(db: Db, agent: typeof agents.$inferSelect, runId: string, taskId?: string) {
+export async function recordSeatStopIntent(db: Db, agent: typeof agents.$inferSelect, runId: string, taskId?: string, source: "harness_stop" | "dispatch_invalid" = "harness_stop") {
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).for("update");
   const issueId = run?.nativeIssueId ?? run?.contextSnapshot?.issueId;
   const [task] = typeof issueId === "string" ? await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId), eq(issues.assigneeAgentId, agent.id))).limit(1) : [];
   if (!run || !task || (taskId && task.id !== taskId) || agent.adapterConfig.dsp7Transport !== "outbound" || !agent.adapterConfig.dsp7Seat) throw conflict("停止请求与本席位运行不匹配");
   if (run.resultJson?.dsp7StopIntent) return run;
-  const intent = { source: "harness_stop", requestedAt: new Date().toISOString(), agentId: agent.id, taskId: task.id };
+  const intent = { source, requestedAt: new Date().toISOString(), agentId: agent.id, taskId: task.id };
   const [updated] = await db.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, dsp7StopIntent: intent }, updatedAt: new Date() }).where(eq(heartbeatRuns.id, run.id)).returning();
   await db.insert(activityLog).values({ companyId: agent.companyId, agentId: agent.id, actorType: "agent", actorId: agent.id, action: "dsp7.seat.stop.requested", entityType: "heartbeat_run", entityId: run.id, details: intent });
   await fencePendingSeatRetry(db, run);

@@ -767,14 +767,16 @@ Jira: {self.jira_config()[0]}/browse/{pilot['jira_key']}
         from jira_intake import process_requests
         try:process_requests(self)
         except (BridgeError,ValueError,OSError) as e:errors.append({"web_intake_error":str(e)})
-        for row in self.db.execute('SELECT jira_key FROM pilots WHERE enabled=1').fetchall():
+        for row in self.db.execute("SELECT jira_key FROM pilots WHERE enabled=1 OR status='dispatch_block_pending'").fetchall():
             pilot=self.pilot(row['jira_key'])
             try:
                 from jira_dispatch import monitor
                 finishing=monitor(self,pilot)
                 if not finishing and self.pilot(pilot['jira_key'])['enabled']:self.tick_pilot(self.pilot(pilot['jira_key']))
             except BridgeError as e:
-                message=str(e);self.update(pilot['jira_key'],last_error=message)
+                message=str(e)
+                if self.pilot(pilot['jira_key'])['status']!='dispatch_block_pending':
+                    self.update(pilot['jira_key'],last_error=message)
                 errors.append({'jira_key':pilot['jira_key'],'error':message})
         try:
             from managed_sessions import drain

@@ -211,14 +211,22 @@ export function dsp7SeatControlRoutes(db: Db) {
     return transaction?execute(transaction):db.transaction(tx=>execute(tx as unknown as Db));
   }
   router.post("/agents/:id/dsp7-seat-stop",async(req,res)=>{
-    const agent=await own(req);const parsed=z.object({runId:uuid}).safeParse(req.body);
+    const agent=await own(req);
+    const parsed=z.union([
+      z.object({runId:uuid,source:z.literal("dispatch_invalid"),taskId:uuid}),
+      z.object({runId:uuid,source:z.undefined()}),
+    ]).safeParse(req.body);
     if(!parsed.success)throw badRequest("请选择本席位运行");
+    const input=parsed.data;
     // Commit intent before cancellation. Unknown network outcomes remain stopped.
     await db.transaction(async tx=>{
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${agent.id+":seat-commands"},0))`);
-      await recordSeatStopIntent(tx as unknown as Db,agent,parsed.data.runId);
+      await recordSeatStopIntent(tx as unknown as Db,agent,input.runId,
+        input.source === "dispatch_invalid" ? input.taskId : undefined, input.source);
     });
-    await heartbeatService(db).cancelRun(parsed.data.runId,"Stopped explicitly with harness stop",{resultJson:{cancelledByActorType:"user",dsp7StopOrigin:"harness_stop"}});
+    const dispatchStop=input.source==="dispatch_invalid";
+    await heartbeatService(db).cancelRun(input.runId,dispatchStop ? "Seat dispatch validation failed" : "Stopped explicitly with harness stop",
+      {resultJson:{cancelledByActorType:dispatchStop ? "agent" : "user",dsp7StopOrigin:input.source ?? "harness_stop"}});
     res.json({runId:parsed.data.runId,stopRequested:true});
   });
   async function deliverableCommands(agent: typeof agents.$inferSelect) {

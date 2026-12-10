@@ -153,8 +153,8 @@ def flush_exit_receipts(b):
 
 def poll(b):
     if b.cfg.get('execution_transport')!='outbound':return
-    verify_runtime(b)
     flush_exit_receipts(b)
+    verify_runtime(b)
     response=seat_api(b).request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-outbound-poll',{**identity(b),'revision':b.cfg['seat_runtime']['revision'],**({'runtimeKind':'deepseek'} if b.cfg.get('runtime_kind')=='deepseek' else {}),'permitProtocol':1,'supervisionProtocol':2})
     packet=response.get('job')
     if not packet:return

@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, companies, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
-import { acknowledgeStoppedSeatConversation, recordBudgetSeatStopIntent } from "./seat-execution-stop.js";
+import { acknowledgeStoppedSeatConversation, recordBudgetSeatStopIntent, recordSeatStopIntent } from "./seat-execution-stop.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("explicit seat resume stop acknowledgement", () => {
@@ -33,6 +33,15 @@ const support = await getEmbeddedPostgresTestSupport();
       nextAction: "Automatic recovery stopped", evidence: { runId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } });
     return { agent: agent!, task: task!, runId, actorId: "owner" };
   }
+  it("binds a dispatch stop to its task and records the seat as its source", async () => {
+    const { agent, task, runId } = await seed();
+    await expect(recordSeatStopIntent(db, agent, runId, randomUUID(), "dispatch_invalid")).rejects.toThrow("不匹配");
+    await recordSeatStopIntent(db, agent, runId, task.id, "dispatch_invalid");
+    await recordSeatStopIntent(db, agent, runId, task.id, "dispatch_invalid");
+    const events = await db.select().from(activityLog).where(eq(activityLog.entityId, runId));
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ actorType: "agent", actorId: agent.id, details: { taskId: task.id, source: "dispatch_invalid" } });
+  });
   it("persists a deduplicated budget stop intent without claiming the machine has exited", async () => {
     const f=await seed();
     const [run]=await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id,f.runId));

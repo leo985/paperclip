@@ -1,10 +1,11 @@
 """Website dispatch authorizes execution; Jira assignees are informational."""
 from platform_support import fcntl
 import json
+import subprocess
 import time
 import urllib.parse
 from pathlib import Path
-from pilot import BridgeError, TYPE_WORKFLOW, atomic_json, read_json, now, ACTIVE, stop_run_locally
+from pilot import BridgeError, TransientApiError, TYPE_WORKFLOW, atomic_json, read_json, now, ACTIVE, stop_run_locally
 from seats import identity,seat_api
 
 
@@ -42,12 +43,15 @@ def tick(b):
         details=json.loads(row['config']);authorization=queue[row['task_id']]
         if details.get('platform_authorization_id')==authorization:continue
         details.update(platform_dispatch=True,jira_dispatch=True,platform_authorization_id=authorization)
-        with b.db:b.db.execute('UPDATE pilots SET config=?,last_error=NULL WHERE jira_key=?',(json.dumps(details,ensure_ascii=False),row['jira_key']))
+        with b.db:b.db.execute("UPDATE pilots SET config=?,status=CASE WHEN status='dispatch_block_pending' THEN 'blocked' ELSE status END,last_error=NULL WHERE jira_key=?",(json.dumps(details,ensure_ascii=False),row['jira_key']))
 
 
 def monitor(b,p):
     """Stop when platform authorization or Jira requirements no longer match."""
     if not p['details'].get('jira_dispatch'):return
+    if p.get('status')=='dispatch_block_pending':
+        report_block(b,p,p['last_error'])
+        return True
     completion=Path(p['details']['state_path']).parent/'paperclip-completion.json'
     if completion.is_file() and b.state(p,required=False).get('状态')=='completed':
         task=b.pc.request('GET','/issues/'+p['task_id'])
@@ -60,27 +64,60 @@ def monitor(b,p):
         verify(b,p['task_id'])
         b.validate_jira(p)
         return
+    except TransientApiError:
+        raise
     except BridgeError as error:
         # Connectivity failures are not evidence of a business change.
-        if '网络异常' in str(error) or 'HTTP 5' in str(error):raise
+        if '网络异常' in str(error) or 'HTTP 5' in str(error) or 'HTTP 429' in str(error):raise
         message=str(error)
     runs=b.runs_for(p)
+    failures=[]
     for run in runs:
-        if run['status'] in ACTIVE:
-            b.pc.request('POST','/heartbeat-runs/'+run['id']+'/cancel',{})
-            stop_run_locally(run['id'])
+        if run['status'] not in ACTIVE:
+            continue
+        run_id=run['id']
+        try:
+            if b.cfg.get('execution_transport')=='outbound':
+                seat_api(b).request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-stop',
+                                    {**identity(b),'runId':run_id,'taskId':p['task_id'],'source':'dispatch_invalid'})
+            else:
+                b.pc.request('POST','/heartbeat-runs/'+run_id+'/cancel',{})
+        except BridgeError as error:
+            failures.append(run_id+' 平台停止待核验：'+str(error)[:180])
+        try:
+            stop_run_locally(run_id)
+        except (BridgeError,OSError,subprocess.SubprocessError):
+            failures.append(run_id+' 本机进程停止待核验')
+    if failures:
+        message+='；'+'；'.join(failures)
+    # Disable before publishing: retries of the block report must never
+    # repeat cancellation, release the lease, or schedule another executor.
+    b.update(p['jira_key'],enabled=0,status='dispatch_block_pending',last_error=message)
+    report_block(b,p,message)
+    return True
+
+
+def report_block(b,p,message):
+    action='核对平台派单授权、Jira 变更及执行进程后处理：'+message[:1000]
+    try:
+        task=b.pc.request('GET','/issues/'+p['task_id'])
+        if task.get('status') not in ('done','cancelled') and (
+            task.get('status')!='blocked' or (task.get('unblockDescriptor') or {}).get('action')!=action
+        ):
+            b.pc.request('PATCH','/issues/'+p['task_id'],{'status':'blocked','unblockDescriptor':{'owner':'board','action':action}})
+            b.pc.request('POST','/issues/'+p['task_id']+'/comments',{'body':'派单已暂停，执行停止状态请单独核验。'+action})
+    except BridgeError as error:
+        if getattr(error.__cause__,'code',None) not in (401,403,404):
+            raise
+        message+='；阻塞回执未获平台确认，请负责人核对。'
     b.update(p['jira_key'],enabled=0,last_error=message,status='blocked')
-    task=b.pc.request('GET','/issues/'+p['task_id'])
-    if task.get('status') not in ('done','cancelled'):
-        b.pc.request('PATCH','/issues/'+p['task_id'],{'status':'blocked','unblockDescriptor':{'owner':'board','action':'核对平台派单授权、Jira 变更及执行进程后处理：'+message[:1000]}})
-        b.pc.request('POST','/issues/'+p['task_id']+'/comments',{'body':'自动执行已停止，等待负责人处理：'+message+'。请核对平台授权、需求或调度规则变化；不会转交未确认停止的执行权。'})
     b.event(p['jira_key'],'jira_dispatch_stopped',{'reason':message,'at':now()})
     from seat_control import once_notice,dingtalk_notice
     saved=Path(b.cfg['database']).parent/'seat-control/state.json'
     policy=(read_json(saved) if saved.is_file() else {}).get('policy') or {}
     notice='dispatch-stopped:'+p['task_id']+':'+str(p['updated_at'])
-    once_notice(b,notice,'Paperclip：自动执行已停止',p['jira_key']+' '+message)
-    dingtalk_notice(b,policy,p['jira_key'],notice,p['jira_key']+' 自动执行已停止：'+message,p['task_id'],dispatch_authorized=True)
+    once_notice(b,notice,'Paperclip：派单已阻塞',p['jira_key']+' '+message)
+    dingtalk_notice(b,policy,p['jira_key'],notice,p['jira_key']+' 派单已阻塞：'+message,p['task_id'],dispatch_authorized=True)
 
 
 def check_other_executor(b,key):

@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
-from pilot import Bridge, BridgeError, atomic_json, now, read_json, ACTIVE, processes_for_run
+from pilot import Bridge, BridgeError, TransientApiError, atomic_json, now, read_json, ACTIVE, processes_for_run
 from seats import identity, runtime_profile, seat_api, verify_runtime
 from seat_lifecycle import offline_requested
 
@@ -243,7 +243,7 @@ def collect(b,checks,folder):
                 stopped_run=latest['id'] if stopped else None
                 action=str((task.get('unblockDescriptor') or {}).get('action') or '')
                 owned_interruption=task['status']=='blocked' and action.startswith('执行已中断') and ('运行编号：'+latest['id']) in action
-                if owned_interruption or (p['enabled'] and (task['status']=='in_progress' or (task['status']=='blocked' and not task.get('unblockDescriptor') and not cur))):
+                if p['status']!='dispatch_block_pending' and (owned_interruption or (p['enabled'] and (task['status']=='in_progress' or (task['status']=='blocked' and not task.get('unblockDescriptor') and not cur)))):
                     message=(('执行已中断：已记录用户停止指令，不自动重试；可在网页明确恢复执行。' if stop_requested or (latest.get('resultJson') or {}).get('dsp7StopIntent') or (latest.get('resultJson') or {}).get('cancelledByActorType')=='user' else ('执行已中断：本机旧进程已停止；平台将核验一次自动重试条件，不满足或已用尽时需明确恢复。' if latest['status']!='cancelled' and (latest.get('contextSnapshot') or {}).get('dsp7SeatAutoRetryV1') is True else '执行已中断：本机会话已结束，需在网页明确恢复执行。')) if stopped else '执行已中断：正在核验本机旧进程是否停止，确认前不能恢复执行。')
                     target=message+' 运行编号：'+latest['id']
                     reported=task['status']=='blocked' and action==target
@@ -428,6 +428,11 @@ def tick(b):
     if not offline_requested(b) and all(c['status']!='fail' for c in checks):
         from outbound import poll
         poll(b)
+    elif b.cfg.get('execution_transport')=='outbound':
+        # Existing proof is bound to the original lease. Reporting it must not
+        # depend on eligibility to launch the next task.
+        from outbound import flush_exit_receipts
+        flush_exit_receipts(b)
     # Proactive scheduling only for registered, ready, explicitly allowlisted jobs.
     policy=response['policy']
     from jira_dispatch import authorized
@@ -516,20 +521,36 @@ def accept(b,command_id,automatic=False,deny=False):
         if not row or row['status']!='awaiting_local':raise BridgeError('请求不存在、已领取或取消')
         command=json.loads(row['payload'])
         mapped=b.db.execute('SELECT jira_key FROM pilots WHERE task_id=?',(command['taskId'],)).fetchone()
-        if not mapped:raise BridgeError('本机任务登记已变化')
+        if not mapped:
+            receipt(b,command,'failed','本机任务登记已变化，请核对后重新派单')
+            return
         p=b.pilot(mapped['jira_key'])
         if deny:receipt(b,command,'denied','研发人员已在本机拒绝启动');return
+        if command['revision']!=(b.cfg.get('seat_runtime') or {}).get('revision'):
+            receipt(b,command,'failed','本机登记版本已变化，请重新选择席位')
+            return
         from jira_dispatch import rule_for
         if (rule_for(b) or {}).get('intakePaused'):
             receipt(b,command,'denied','席位已暂停接单，恢复后重新请求；当前运行继续');return
-        if automatic:
-            agent=seat_api(b).request('GET','/agents/'+b.cfg['agent_id']);policy=(agent.get('adapterConfig') or {}).get('dsp7SeatPolicy') or DEFAULT_POLICY
-            from jira_dispatch import authorized,verify
-            rule=(agent.get('adapterConfig') or {}).get('dsp7JiraDispatch')
-            if p['details'].get('platform_dispatch'):verify(b,p['task_id'],start=True)
-            elif authorized(b,p,rule):verify(b,p['task_id'],start=True)
-            elif policy['mode']!='auto' or p['jira_key'] not in policy['jiraKeys'] or not permit(b,p['jira_key']):raise BridgeError('本机自动授权失效，请手动核对请求')
-        else:
+        # This command is pinned to its original revision. Fail before claiming
+        # or spawning it when the enrolled runtime no longer matches.
+        try:
+            verify_runtime(b)
+            if automatic:
+                agent=seat_api(b).request('GET','/agents/'+b.cfg['agent_id']);policy=(agent.get('adapterConfig') or {}).get('dsp7SeatPolicy') or DEFAULT_POLICY
+                from jira_dispatch import authorized,verify
+                rule=(agent.get('adapterConfig') or {}).get('dsp7JiraDispatch')
+                if p['details'].get('platform_dispatch'):verify(b,p['task_id'],start=True)
+                elif authorized(b,p,rule):verify(b,p['task_id'],start=True)
+                elif policy['mode']!='auto' or p['jira_key'] not in policy['jiraKeys'] or not permit(b,p['jira_key']):raise BridgeError('本机自动授权失效，请手动核对请求')
+        except TransientApiError:
+            raise
+        except BridgeError as error:
+            if 'HTTP 5' in str(error) or 'HTTP 429' in str(error):
+                raise
+            receipt(b,command,'failed','启动前登记或授权核验失败，请核对后重新派单')
+            return
+        if not automatic:
             print('网页请求执行 '+p['jira_key']+'。请确认没有其他 Claude／人员正在执行此工单。',flush=True)
             if input('输入 yes 启动；其他输入拒绝：').strip().lower()!='yes':receipt(b,command,'denied','研发人员已在本机拒绝启动');return
         # Recheck receipt on server immediately before wake. Website cancellation
