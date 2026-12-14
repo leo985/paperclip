@@ -20,7 +20,9 @@ rl.on("line", (line) => {
       id: message.id,
       result: {
         ok: true,
-        supportedMethods: ["environmentExecute"],
+        supportedMethods: message.params.config.supportDeliveryExtensions
+          ? ["environmentExecute", "evaluateDeliveryExtension"]
+          : ["environmentExecute"],
       },
     });
     return;
@@ -41,6 +43,26 @@ rl.on("line", (line) => {
         },
       });
     }, delayMs);
+    return;
+  }
+
+  if (method === "evaluateDeliveryExtension") {
+    const { artifact, config, companyId } = message.params;
+    if (message.paperclipInvocation?.scope.companyId !== companyId) {
+      send({ jsonrpc: "2.0", id: message.id, error: { code: -32005, message: "Missing company scope" } });
+      return;
+    }
+    const observedVersion = config.policy === "return-stale" ? "obsolete" : artifact.version;
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        status: "passed",
+        observedVersion,
+        evidence: [{ source: "ci", objectId: "report", version: observedVersion, artifactVersion: observedVersion, observedAt: "2026-12-14T08:00:00Z" }],
+        summary: "Passed",
+      },
+    });
     return;
   }
 

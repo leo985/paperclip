@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 export function PlatformBrand({ compact = false, header = false }: { compact?: boolean; header?: boolean }) {
   const { isMobile, setSidebarOpen } = useSidebar();
   return (
-    <Link to="/dashboard" title="智研协同平台 · 返回工作台" aria-label="智研协同平台，返回工作台"
+    <Link to={isMobile ? "/m" : "/dashboard"} title="智研协同平台 · 返回工作台" aria-label="智研协同平台，返回工作台"
       onClick={() => { if (isMobile) setSidebarOpen(false); }}
       className={cn("platform-brand flex min-w-0 items-center gap-2.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", compact ? "mx-3 px-3 py-4" : header ? "mr-3 shrink-0 p-1" : "mx-3 px-3 py-4")}>
       <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground"><Paperclip className="size-4" aria-hidden="true" /></span>

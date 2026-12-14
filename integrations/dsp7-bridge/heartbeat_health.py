@@ -44,6 +44,7 @@ def failure(b, error):
                   'httpStatus': status, 'consecutiveFailures': min(count + 1, 1000000),
                   'lastSuccessAt': previous.get('lastSuccessAt')}
     atomic_json(path, diagnostic)
+    atomic_json(folder(b) / 'heartbeat-last-failure.json', diagnostic)
     return diagnostic
 
 

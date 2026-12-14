@@ -1,4 +1,4 @@
-import { SeatStartupProgress } from "./SeatStartupProgress";
+import { SeatDispatchFailureDetails, SeatStartupProgress } from "./SeatStartupProgress";
 import { JiraIntakeSourceStatus } from "./JiraIntakeSourceStatus";
 import { useManagementAccess } from "@/hooks/useManagementAccess";
 import { useState } from "react";
@@ -14,9 +14,14 @@ import { Badge } from "./ui/badge";
 import { executionMessage } from "../lib/dsp7-execution";
 import { Link } from "../lib/router";
 
+function readIntake(description: string | null | undefined): Partial<HarnessManagedJiraIntake> {
+  try { return JSON.parse(description?.match(/<!-- DSP7-JIRA-INTAKE (.*?) -->/)?.[1] ?? "{}") ?? {}; }
+  catch { return {}; }
+}
+
 /** Uses authenticated task creation; no local paths or credentials are sent to a browser-side executor. */
 export function Dsp7JiraIntake({ project, initialSeatId = "", initialJiraKey = "", snapshotId = "" }: { project: Project; initialSeatId?: string; initialJiraKey?: string; snapshotId?: string }) {
-  const { canOperate, loading: accessLoading } = useManagementAccess();
+  const { canManage, canOperate, loading: accessLoading } = useManagementAccess();
   const [open, setOpen] = useState(Boolean(initialSeatId || initialJiraKey));
   const [execution, setExecution] = useState<"dispatch"|"register">("dispatch");
   const [jira, setJira] = useState(initialJiraKey);
@@ -62,11 +67,10 @@ export function Dsp7JiraIntake({ project, initialSeatId = "", initialJiraKey = "
     queryFn: () => issuesApi.get(taskId!), enabled: Boolean(taskId),
     refetchInterval: (query) => query.state.data?.description?.includes('"status": "ready"') || query.state.data?.status === "blocked" ? false : 3000,
   });
-  let taskSeat = "";
-  try { taskSeat = JSON.parse(task?.description?.match(/<!-- DSP7-JIRA-INTAKE (.*?) -->/)?.[1] ?? "{}").seat_id ?? ""; } catch { /* Invalid metadata does not authorize dispatch. */ }
+  const taskSeat = readIntake(task?.description).seat_id ?? "";
   const dispatchState = useQuery({ queryKey: ["platform-dispatch", project.companyId, taskSeat, taskId], queryFn: () => dsp7SeatsApi.dispatchStatus(project.companyId, taskSeat, taskId!), enabled: Boolean(taskId && taskSeat), refetchInterval: 3000 });
   const phaseLabels: Record<string,string> = {command_pending:"等待本机领取",opening_terminal:"打开本机终端",starting:"正在启动",retry_pending:"准备自动重试（最多一次）",interrupted:"执行已中断",reconnecting:"等待终端重连",startup_failed:"启动未完成",waiting_online:"等待席位上线",queued:"排队中",preparing:"准备中",ready_to_start:"等待启动",running:"执行中",waiting_decision:"等待人工决策",blocked:"已阻塞",done:"已完成",cancelled:"已取消",dispatch_cancelled:"已取消自动执行",registered_only:"仅登记"};
-  const dispatch = useMutation({ mutationFn: (action: "authorize"|"cancel"|"resume") => dsp7SeatsApi.platformDispatch(project.companyId, taskSeat, taskId!, action), onSuccess: () => { void dispatchState.refetch(); void refetch(); } });
+  const dispatch = useMutation({ mutationFn: (action: "authorize"|"cancel"|"resume"|"restart") => dsp7SeatsApi.platformDispatch(project.companyId, taskSeat, taskId!, action), onSuccess: () => { void dispatchState.refetch(); void refetch(); } });
   let result: { status: string; message: string; jira_key?: string; seat_name?: string } | null = null;
   try {
     const raw = task?.description?.match(/<!-- DSP7-INTAKE-RESULT (.*?) -->/)?.[1];
@@ -75,7 +79,6 @@ export function Dsp7JiraIntake({ project, initialSeatId = "", initialJiraKey = "
   const submit = useMutation({
     mutationFn: async () => {
       const key = jira.trim().toUpperCase();
-      if (task && task.description?.includes('"jira_key":"'+key+'"')) throw new Error("此工单已接入，请在下方原任务卡片查看进度或恢复执行，无需再次派单");
       if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(key)) throw new Error("请输入有效的 Jira 子工单号");
       if (!seatId) throw new Error(matchOwner ? "尚未匹配到唯一的工单负责人席位，请核对匹配结果" : "请选择执行席位");
       await verifyOwnerSeat();
@@ -83,11 +86,15 @@ export function Dsp7JiraIntake({ project, initialSeatId = "", initialJiraKey = "
       await dsp7SeatsApi.verify(project.companyId, selectedSeat);
       // Reconcile a lost create response or a repeated click before creating another request.
       const prior = await issuesApi.list(project.companyId, { projectId: project.id, q: key });
-      const existing = prior.find((item) => item.status !== "cancelled" && item.description?.includes('"jira_key":"'+key+'"') && item.description.includes("DSP7-JIRA-INTAKE"));
+      const matching = prior.filter(item => readIntake(item.description).jira_key === key);
+      const registered = matching.filter(item => item.description?.includes(`DSP7-PILOT:${key}`));
+      if (registered.length > 1) throw new Error("该 Jira 工单关联多个已登记任务，请核对原任务和执行席位");
+      const existing = registered[0] ?? matching.find(item => item.status !== "cancelled");
       const request: HarnessManagedJiraIntake = { version: 4, seat_id: seatId, jira_key: key, project_id: project.id, status_source: "seat_rule" };
       if (existing) {
-        const previous = JSON.parse(existing.description?.match(/<!-- DSP7-JIRA-INTAKE (.*?) -->/)?.[1] ?? "{}");
-        if (![2, 3, 4].includes(previous.version) || previous.seat_id !== seatId || previous.project_id !== project.id) throw new Error("该工单已有不同席位或配置的申请，请打开已有任务核对，不能重复分派");
+        const previous = readIntake(existing.description);
+        if (![2, 3, 4].includes(previous.version ?? 0) || previous.seat_id !== seatId || previous.project_id !== project.id) throw new Error("该工单已有不同席位或配置的申请，请打开已有任务核对，不能重复分派");
+        if (registered.length || existing.status === "done" || existing.id === task?.id) return existing;
       }
       if (execution === "dispatch" && !selectedSeat?.presence?.capabilities?.includes("platform-dispatch-v1")) throw new Error("请先更新所选席位客户端以支持平台派单执行");
       if (!existing && !supportsSeatRule) throw new Error("请先到席位详情 → 设备与诊断更新客户端，等待席位上报支持新版接入规则后再提交");
@@ -135,7 +142,7 @@ export function Dsp7JiraIntake({ project, initialSeatId = "", initialJiraKey = "
         <label className="block text-sm space-y-1"><span>Jira 子工单号</span><Input value={jira} onChange={(event) => setJira(event.target.value)} placeholder="ATSES-XXXXX" required /></label>
         {matchOwner && (!validJiraKey ? <p className="text-sm text-muted-foreground">填写有效 Jira 子工单号后自动匹配负责人席位。</p> : ownerSeats.isPending || registry.isPending || agentQuery.isPending ? <p role="status" className="text-sm text-muted-foreground">正在按 Jira 工单负责人匹配席位…</p> : ownerSeats.isError || agentQuery.isError || registry.isError ? <p role="alert" className="text-sm text-destructive">负责人席位匹配失败：{(ownerSeats.error ?? agentQuery.error ?? registry.error)?.message}<Button type="button" variant="ghost" onClick={() => { void ownerSeats.refetch(); void registry.refetch(); void agentQuery.refetch(); }}>重试匹配</Button></p> : !choices.length ? <p role="alert" className="text-sm text-destructive">工单负责人未配置本项目可接单的授权席位，请在席位管理核对负责人、Jira 账号映射和接单设置。</p> : choices.length === 1 ? <p role="status" className="text-sm">已按工单负责人自动匹配执行席位：{selectedSeat?.name ?? seatName(choices[0]!)}</p> : <p className="text-sm text-muted-foreground">工单负责人有多个匹配席位，请选择本次执行的电脑。</p>)}
         {(!matchOwner || choices.length > 1) && <label className="block text-sm space-y-1"><span>执行席位</span><select aria-label="执行席位" className="w-full rounded-md border border-input bg-background p-2" value={seatId} onChange={(event) => setSeatChoice({key:matchKey,id:event.target.value})} required><option value="">请选择执行电脑／研发席位</option>{choices.map((agent) => <option key={agent.id} value={agent.id}>{registry.data?.find(seat=>seat.agentId===agent.id)?.name ?? seatName(agent)}</option>)}</select></label>}
-        {selectedSeat && <p className="text-xs text-muted-foreground">{selectedSeat.environmentName} · {selectedSeat.runtime?.claudeVersion ?? "未登记 Claude"} · {selectedSeat.message}</p>}
+        {selectedSeat && <p className="text-xs text-muted-foreground">{selectedSeat.environmentName} · {selectedSeat.runtime?.sdkVersion ?? selectedSeat.runtime?.claudeVersion ?? "运行器未登记"} · {selectedSeat.message}</p>}
         {registry.error && <p role="alert" className="text-sm text-destructive">{registry.error.message}</p>}
         {seatId && <div className="space-y-2 rounded-md bg-muted p-3 text-sm">
           <p className="font-medium">复用席位接单规则，无需重复选择状态</p>
@@ -171,6 +178,7 @@ export function Dsp7JiraIntake({ project, initialSeatId = "", initialJiraKey = "
         {currentSeat && <p className="text-muted-foreground">执行席位：{currentSeat.name}</p>}
         <div role="status" className="space-y-2">
           {taskMessage.text && <p>{taskMessage.text}</p>}
+          <SeatDispatchFailureDetails failure={dispatchState.data?.failure} seatId={taskSeat} />
           <SeatStartupProgress progress={dispatchState.data?.startup} />
           {dispatchState.data?.phase === "interrupted" && !dispatchState.data.canResume && dispatchState.data.resumeBlockedReason && <p className="text-muted-foreground">{dispatchState.data.resumeBlockedReason}</p>}
           {dispatchState.data?.phase === "interrupted" && <p className="text-muted-foreground">恢复将继续原任务和 Harness 进度，并打开新的 Claude 会话。</p>}
@@ -183,6 +191,7 @@ export function Dsp7JiraIntake({ project, initialSeatId = "", initialJiraKey = "
             {taskSeat && task && ["backlog","todo"].includes(task.status) && !dispatchState.data?.authorized && <Button type="button" disabled={dispatch.isPending} onClick={()=>dispatch.mutate("authorize")}>执行 {currentTaskLabel}</Button>}
             {dispatchState.data?.authorized && ["waiting_online","queued","preparing","ready_to_start","retry_pending","startup_failed","command_pending","opening_terminal"].includes(dispatchState.data.phase) && <Button type="button" variant="outline" disabled={dispatch.isPending} onClick={()=>dispatch.mutate("cancel")}>取消自动执行</Button>}
             {dispatchState.data?.phase === "interrupted" && <Button type="button" disabled={dispatch.isPending || !dispatchState.data?.canResume} onClick={()=>dispatch.mutate("resume")}>{dispatch.isPending ? "正在恢复…" : `恢复 ${currentTaskLabel}`}</Button>}
+            {canManage && taskSeat && task?.status === "cancelled" && task.description?.includes("DSP7-PILOT:") && <Button type="button" disabled={dispatch.isPending} onClick={()=>dispatch.mutate("restart")}>{dispatch.isPending ? "正在重新派发…" : `重新派发 ${currentTaskLabel}`}</Button>}
             {task?.status === "blocked" && dispatchState.data?.phase !== "interrupted" && <Button type="button" variant="outline" disabled={retry.isPending} onClick={() => retry.mutate()}>修复后重试接入</Button>}
           </div>
         </div>

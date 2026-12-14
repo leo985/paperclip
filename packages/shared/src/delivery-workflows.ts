@@ -1,8 +1,9 @@
-import type { DeliveryTemplateSnapshot } from "./delivery-templates.js";
+import type { DeliveryIndependentNode, DeliveryTemplateSnapshot } from "./delivery-templates.js";
 import { z } from "zod";
 const uuid = z.string().uuid(),
   hash = z.string().regex(/^[a-f0-9]{64}$/);
-export const DELIVERY_STAGE_MAX_RESUMES = 3;
+export const DELIVERY_STAGE_MAX_RESUMES = 10;
+export const DELIVERY_STAGE_MAX_AUTOMATIC_REWORKS = 3;
 export const DELIVERY_MAX_REPAIR_CYCLES = 3;
 export const DELIVERY_STAGES = [
   "analysis",
@@ -110,7 +111,7 @@ export const deliveryWorkflowStartSchema = z
   .strict();
 export type DeliveryWorkflowConfig = z.infer<
   typeof deliveryWorkflowStartSchema
-> & { template?: DeliveryTemplateSnapshot; seatAssignment?: "jira_assignee";
+> & { startInputDigest?: string; extensionAcceptanceDigest?: string; template?: DeliveryTemplateSnapshot; seatAssignment?: "jira_assignee";
   automaticPlan?: { digest: string; inputDigest: string; sourceDigest: string; seatDigests: Record<string, string>; priorVersions: Record<string, string> };
   historicalVerifications?: Record<string, string>;
   entryScope?: {
@@ -165,6 +166,7 @@ export interface DeliveryAutomaticPlan {
   canSaveIgnored?: boolean;
   branches?: Array<{ parentKey: string; scopeChanged?: boolean; canIgnore?: boolean; canSkipTestCases?: boolean; skipTestCases?: true; afterParentKey?: string; impactedParents?: string[]; state: "ready" | "blocked" | "started" | "verified" | "ignored"; nodes: DeliveryAutomaticPlan["nodes"]; blockers: DeliveryAutomaticPlan["blockers"]; excluded: DeliveryAutomaticPlan["excluded"] }>;
   nodes: Array<{
+    extensionNodeKey?: string;
     stage: DeliveryStage;
     jiraKey: string | null;
     title: string;
@@ -253,7 +255,9 @@ export const deliveryStageReceiptSchema = z
       .optional(),
     domainReview: z
       .object({
-        decision: z.literal("passed"),
+        decision: z.enum(["passed","rejected"]),
+        note: z.string().trim().min(1).max(2000).optional(),
+        requirementsReportSha256: hash.optional(),
         reviewedVersionDigest: hash,
         sourcePath: z.string().min(1).max(1000),
         sourceSha256: hash,
@@ -295,7 +299,17 @@ export const deliveryStageReceiptSchema = z
   })
   .strict();
 export type DeliveryStageReceipt = z.infer<typeof deliveryStageReceiptSchema>;
+export const deliveryDesignReworkRequestSchema = z.object({
+  designTaskId: uuid,
+  designDigest: hash,
+  inputDigest: hash,
+  note: z.string().trim().min(1).max(2000),
+}).strict();
+
 export interface DeliveryStageRecord {
+  // Existing records without a discriminator are native stages.
+  nodeType?: "native" | "extension";
+  independentNode?: DeliveryIndependentNode;
   stage: DeliveryStage;
   priorCompletion?: DeliveryPriorCompletion & { by: string; at: string; snapshotId: string; jiraEvidence?: { updated: string; status: string; reviewResult?: string; testResult?: string; artifacts: Array<{path: string; sha256: string; downloadUrl: string}>; comments: Array<{id: string; body: string; updated: string}> } };
   historicalVerification?: { jiraOrigin: string };
@@ -327,9 +341,11 @@ export interface DeliveryStageRecord {
     by: string;
     at: string;
   }>;
+  requirementsReview?: true;
   /** Task IDs are stable graph node identities; absent dependencies retain legacy serial behavior. */
   dependsOn?: string[];
   requiresReview?: boolean;
+  seatReviewConfirmation?: true;
   reviewerUserId?: string;
   startMode?: "automatic" | "confirmation";
   startApprovedBy?: string;
@@ -350,16 +366,28 @@ export interface DeliveryStageRecord {
     | "review"
     | "done"
     | "interrupted";
+  pendingDesignRework?: {
+    designTaskId: string;
+    designDigest: string;
+    rejection: NonNullable<DeliveryStageRecord["review"]>;
+  };
   /** Every invalidated delivery/review retains the exact prior evidence. */
   reworkHistory?: Array<{
     round: number;
     reviewTaskId: string;
-    kind?: "scope_change";
+    kind?: "scope_change" | "upstream_design";
+    designTaskId?: string;
     rejection: NonNullable<DeliveryStageRecord["review"]>;
     previous: Pick<DeliveryStageRecord, "state" | "inputDigest" | "dispatchId" | "runId" | "receipt" | "receiptDigest" | "manualDelivery" | "review">;
   }>;
   /** Explicit operator resumes; legacy records start at zero. */
   resumeCount?: number;
+  /** Read projection from the prior run, permit, and recovery audit. */
+  recoveryStatus?: "ready" | "awaiting_stop" | "limit_reached" | "reconciliation_required";
+  recoveryManualStopRunId?: string;
+  recoveryManuallyConfirmedRunId?: string;
+  /** Operator action is available only for the verified source run of this node. */
+  recoveryReconciliationRunId?: string;
   runId: string | null;
   capabilityId: string | null;
   registryRevision: number | null;
@@ -377,10 +405,13 @@ export interface DeliveryStageRecord {
   };
   message: string | null;
   waitingSince?: string;
+  formalReviewHistory?: Array<{decision: "approve" | "reject"; note: string; reference: string; digest: string; by: string; at: string}>;
   question?: {
     text: string;
     digest: string;
     answer: string | null;
+    receivedByRunId?: string | null;
+    pendingFormalReview?: {decision: "approve" | "reject"; note: string; by: string; at: string};
     by: string | null;
     at: string | null;
   };
@@ -407,8 +438,16 @@ export interface DeliveryWorkflow {
   updatedAt: string;
 }
 
+export const seatReviewResultPassed = (stage: DeliveryStageRecord) =>
+  (stage.receipt?.domainReview ?? stage.receipt?.codeReview)?.decision === "passed";
+
 export const deliveryReviewDigest = (stage: DeliveryStageRecord) => stage.executionMode === "human" ? stage.inputDigest : stage.receiptDigest;
+export function independentDeliveryNodeKey(parentKey: string | undefined, nodeKey: string) {
+  return "independent:" + (parentKey ?? "workflow") + ":" + nodeKey;
+}
+
 export function deliveryRecordLabel(stage: DeliveryStageRecord): string {
+  if (stage.independentNode) return stage.independentNode.title;
   return stage.intent === "design-review" ? "设计评审单" : stage.intent === "test-case-review" ? "用例评审单" : stage.intent === "code-review" ? "独立代码评审" : stage.intent === "bugfix" ? "缺陷修复" : stage.intent === "retest" ? "功能重测" : DELIVERY_STAGE_LABELS[stage.stage];
 }
 
@@ -430,6 +469,13 @@ export interface DeliveryWorkflowAction {
 export interface DeliveryWorkflowInbox {
   actions: DeliveryWorkflowAction[];
   managedTaskIds: string[];
+  analysisStartBlockers?: Array<{
+    taskId: string;
+    projectId: string;
+    title: string;
+    reason: string;
+    createdAt: string;
+  }>;
 }
 export interface DeliveryWorkflowTaskContext {
   workflowId: string;
@@ -438,4 +484,27 @@ export interface DeliveryWorkflowTaskContext {
   stage: DeliveryStageRecord;
   href: string;
   actions: DeliveryWorkflowAction[];
+  canRecover?: boolean;
+}
+
+export interface DeliveryFormalReviewRequest {
+  requestCommentId: string;
+  artifactName: string;
+  artifactSha256: string;
+}
+
+/** Formal gates carry a versioned request. Recognize the original QA P4 wording for in-flight runs. */
+export function deliveryFormalReviewRequest(
+  stage: Pick<DeliveryStageRecord, "stage" | "jiraKey">,
+  text: string,
+): DeliveryFormalReviewRequest | null {
+  const encoded = /^\[Paperclip 审签 ([A-Z][A-Z0-9_]*-\d+) (\d{1,16}) ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}) ([a-f0-9]{64})\](?:\r?\n|$)/.exec(text);
+  if (encoded && encoded[1] === stage.jiraKey) {
+    return { requestCommentId: encoded[2], artifactName: encoded[3], artifactSha256: encoded[4] };
+  }
+  if (stage.stage !== "test-cases") return null;
+  const legacy = /^([A-Z][A-Z0-9_]*-\d+) 已在 Jira 评论 (\d{1,16}) 发起 P4 评审。[^\n]*?test-cases\.json SHA-256 ([a-f0-9]{64}) 的通过意见或需修改项。[^\n]*网页答复本身不作为批准。$/.exec(text);
+  return legacy && legacy[1] === stage.jiraKey
+    ? { requestCommentId: legacy[2], artifactName: "test-cases.json", artifactSha256: legacy[3] }
+    : null;
 }

@@ -17,17 +17,7 @@ export interface ConfigValidationResult {
   errors?: { field: string; message: string }[];
 }
 
-/**
- * Validate a config object against a JSON Schema.
- *
- * @param configJson - The configuration values to validate.
- * @param schema - The JSON Schema from the plugin manifest's `instanceConfigSchema`.
- * @returns Validation result with structured field errors on failure.
- */
-export function validateInstanceConfig(
-  configJson: Record<string, unknown>,
-  schema: JsonSchema,
-): ConfigValidationResult {
+function compileConfigSchema(schema: JsonSchema) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const AjvCtor = (Ajv as any).default ?? Ajv;
   const ajv = new AjvCtor({ allErrors: true });
@@ -39,6 +29,20 @@ export function validateInstanceConfig(
   // hint only — UUID validation happens in the secrets handler at resolve time.
   ajv.addFormat("secret-ref", { validate: () => true });
   const validate = ajv.compile(schema);
+  if (validate.$async) throw new Error("Async plugin configuration validators are not supported");
+  return validate;
+}
+
+export function assertValidPluginConfigSchema(schema: JsonSchema): void {
+  compileConfigSchema(schema);
+}
+
+/** Validate config values against the JSON Schema declared by a plugin. */
+export function validateInstanceConfig(
+  configJson: Record<string, unknown>,
+  schema: JsonSchema,
+): ConfigValidationResult {
+  const validate = compileConfigSchema(schema);
   const valid = validate(configJson);
 
   if (valid) {

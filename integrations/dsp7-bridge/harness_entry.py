@@ -15,6 +15,11 @@ from pilot import DEFAULT_CONFIG,read_json,BridgeError
 if sys.argv[1:2] and (sys.argv[1] in {'online','offline','upgrade','service'} or sys.argv[1]=='doctor' and not any(x in sys.argv[2:] for x in ('--environment','--repo','-C','--clean-lastupdated'))):
     from seat_lifecycle import main
     main(sys.argv[1:])
+elif sys.argv[1:2] == ['recover-delivery-stop']:
+    from delivery_execution import recover_stop
+    try:recover_stop(sys.argv[2:])
+    except (BridgeError,OSError,ValueError) as e:
+        print('停止回执补验失败：'+str(e),file=sys.stderr);sys.exit(2)
 elif sys.argv[1:2]==['capability']:
     from harness_capabilities import main
     try:main(sys.argv[2:])

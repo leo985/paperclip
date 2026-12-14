@@ -65,6 +65,7 @@ export async function assertTemplateReviewer(
   db: Db,
   companyId: string,
   userId: string,
+  options?: { requiresWriteAccess?: boolean },
 ) {
   if (
     userId === "local-board" &&
@@ -72,7 +73,7 @@ export async function assertTemplateReviewer(
   )
     return;
   const [member] = await db
-    .select({ id: companyMemberships.id })
+    .select({ id: companyMemberships.id, role: companyMemberships.membershipRole })
     .from(companyMemberships)
     .where(
       and(
@@ -84,4 +85,6 @@ export async function assertTemplateReviewer(
     );
   if (!member)
     throw conflict("模板指定的审核人已不属于本组织或已停用，请修改流程配置");
+  if (options?.requiresWriteAccess && member.role === "viewer")
+    throw conflict("独立办理负责人需要组织内的任务办理权限");
 }

@@ -41,13 +41,18 @@ class HarnessLaunchTest(unittest.TestCase):
         self.assertEqual(self.settings.read_bytes(), before)
         self.assertNotIn('local-secret', json.dumps(result))
 
-    def test_missing_guide_skills_or_invalid_json_never_falls_back(self):
-        for file, replacement in [(self.root / 'CLAUDE.md', ''), (self.settings, '{"secret":"do-not-echo",')]:
-            before = file.read_text(); file.write_text(replacement)
-            with self.assertRaises(BridgeError) as error: launch_context(self.b, self.details)
-            self.assertNotIn('do-not-echo', str(error.exception)); file.write_text(before)
+    def test_routing_requires_harness_guide_and_leaves_local_tool_configuration_to_claude(self):
+        guide = self.root / 'CLAUDE.md'
+        before = guide.read_text()
+        guide.write_text('')
+        with self.assertRaises(BridgeError):
+            launch_context(self.b, self.details)
+        guide.write_text(before)
         (self.root / '.claude/skills/jira-feature-dev/SKILL.md').unlink()
-        with self.assertRaises(BridgeError): launch_context(self.b, self.details)
+        mcp = self.root / '.mcp.json'
+        mcp.write_text('{not valid json')
+        self.assertEqual(launch_context(self.b, self.details)['cwd'], str(self.root.resolve()))
+        self.assertEqual(mcp.read_text(), '{not valid json')
 
     def test_missing_source_is_not_replaced_by_harness(self):
         self.source.rmdir()
@@ -76,10 +81,10 @@ class HarnessLaunchTest(unittest.TestCase):
     def test_project_settings_load_natively_once_external_settings_and_mcp_are_preserved(self):
         context = launch_context(self.b, self.details)
         external = self.base / 'external.json'; external.write_text('{}')
-        args = native_args(['--settings', str(self.settings), '--mcp-config', '/platform/mcp.json', '--settings='+str(external)], context)
+        args = native_args(['--settings', str(self.settings), '--mcp-config', '/seat/mcp.json', '--settings='+str(external)], context)
         self.assertNotIn(str(self.settings), args)
         self.assertIn('--settings='+str(external), args)
-        self.assertIn('/platform/mcp.json', args)
+        self.assertIn('/seat/mcp.json', args)
         self.assertEqual(args[-4:], ['--setting-sources', 'user,project,local', '--add-dir', str(self.source.resolve())])
         with self.assertRaises(BridgeError): native_args(['--strict-mcp-config'], context)
         with self.assertRaises(BridgeError): native_args(['--setting-sources', 'user'], context)

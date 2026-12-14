@@ -119,6 +119,9 @@ import {
   responsibleUserLabel,
 } from "@paperclipai/shared";
 import { ResponsibleUserDenialNotice } from "../components/ResponsibleUserDenialNotice";
+import { ManagedSessionPanel } from "../components/ManagedSessionPanel";
+import { runIssueId } from "../lib/management-runs";
+import { FailedRunDiagnosis, isFailedRun } from "../components/FailedRunDiagnosis";
 import { RunWorkspaceRecoverySurface } from "../components/RunWorkspaceRecoverySurface";
 import { buildPermissionsForTrustPreset, getTrustPreset } from "../lib/trust-policy-ui";
 import { redactHomePathUserSegments, redactHomePathUserSegmentsInValue } from "@paperclipai/adapter-utils";
@@ -3245,6 +3248,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
     ),
   });
   const run = hydratedRun ?? initialRun;
+  const seatTaskId = adapterConfig.dsp7Seat ? runIssueId(run) : null;
   const metrics = runMetrics(run);
   const { data: userDirectory } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(run.companyId),
@@ -3386,6 +3390,10 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
       {/* Workspace-validation recovery: surfaces the recovery card when this run was declined over a
           git workspace it could not validate, wired to the same reconcile / repair / re-issue /
           break-glass handlers as the task detail page. */}
+      {seatTaskId && <ManagedSessionPanel key={run.id} companyId={run.companyId} taskId={seatTaskId}
+        runId={run.id} view="records" hideDiagnosis />}
+      {adapterConfig.dsp7Seat && isFailedRun(run.status)
+        ? <FailedRunDiagnosis key={run.id} companyId={run.companyId} seatId={run.agentId} runId={run.id} /> : null}
       <RunWorkspaceRecoverySurface run={run} />
       {/* Run summary card */}
       <div className="border border-border rounded-lg overflow-hidden">

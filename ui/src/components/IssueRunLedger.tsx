@@ -1,3 +1,4 @@
+import { FailedRunDiagnosis, isFailedRun } from "./FailedRunDiagnosis";
 import { uiTextFormat,  localizedStatus, uiText } from "@/i18n/interface";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { ActivityEvent, Issue, Agent, ProviderTraceMetadata } from "@paperclipai/shared";
@@ -48,6 +49,7 @@ type IssueRunLedgerProps = {
 };
 
 type IssueRunLedgerContentProps = {
+  failureDiagnosis?: (run: LedgerRun) => ReactNode;
   runs: RunForIssue[];
   liveRuns?: LiveRunForIssue[];
   activeRun?: ActiveRunForIssue | null;
@@ -564,6 +566,8 @@ export function IssueRunLedger({
 
   return (
     <IssueRunLedgerContent
+      failureDiagnosis={run => agentMap.get(run.agentId)?.adapterConfig?.dsp7Seat && isFailedRun(run.status)
+        ? <FailedRunDiagnosis companyId={companyId} seatId={run.agentId} runId={run.runId} /> : null}
       runs={runs ?? []}
       liveRuns={liveRuns}
       activeRun={activeRun}
@@ -591,6 +595,7 @@ export function IssueRunLedger({
 }
 
 export function IssueRunLedgerContent({
+  failureDiagnosis,
   runs,
   liveRuns,
   activeRun,
@@ -968,6 +973,7 @@ export function IssueRunLedgerContent({
                   </div>
                 ) : null}
 
+                {failureDiagnosis?.(run)}
                 {run.livenessReason ? (
                   <p className="min-w-0 break-words text-xs leading-5 text-muted-foreground">
                     {run.livenessReason}

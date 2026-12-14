@@ -18,5 +18,6 @@ export const HTTP_LOG_REDACT_PATHS = [
   // at the final serialization boundary in case a future custom serializer
   // bypasses the recursive redactor.
   "reqBody.credentials",
+  "reqBody.recoverySecret",
   "errorContext.details.credentials",
 ] as const;

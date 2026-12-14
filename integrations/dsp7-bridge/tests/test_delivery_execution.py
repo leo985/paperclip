@@ -1,7 +1,11 @@
-import hashlib,json,sys,tempfile,unittest
+from contextlib import nullcontext
+import hashlib,json,os,sqlite3,sys,tempfile,unittest
+from datetime import datetime, timedelta, timezone
+from urllib.error import URLError
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from uuid import uuid4
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import delivery_execution as delivery
 from pilot import atomic_json,BridgeError
@@ -12,6 +16,207 @@ class DeliveryExecutionTest(unittest.TestCase):
   self.c={'root':str(self.root),'ticketDirectory':str(self.ticket),'statePath':str(self.ticket/'state.json'),'stage':self.stage,'runId':'run'}
   self.state={'工单号':'TEST-1','状态':'completed','Phase状态':{'P1':{'状态':'completed'}}}
   atomic_json(self.ticket/'state.json',self.state);(self.ticket/'design.md').write_text('real artifact')
+ def test_requirements_review_prepares_in_registered_analysis_harness(self):
+  import harness_routing
+  stage={**self.stage,'requirementsReview':True,'intent':'design-review','parentKey':'TEST-2','dispatchId':str(uuid4())}
+  state=self.root/'工单'/'requirements-review-TEST-1'/stage['dispatchId']/'state.json'
+  guard=SimpleNamespace(resolve=lambda key,role:{'status':'ready','target':{'父工单号':'TEST-2'}},state_path=lambda _:state)
+  bridge=SimpleNamespace(cfg={'company_id':'company'},config_path=self.root/'config.json')
+  packet={'runId':'run','lease':'lease','executionRoute':{}}
+  with patch.object(delivery,'api_call',return_value={'stage':stage}),patch.object(harness_routing,'resolve_route',return_value={'root':str(self.root),'roles':['requirements-analysis','requirements-review']}) as route,patch.object(delivery,'load_module',return_value=guard) as load:
+   prepared=delivery.prepare(bridge,packet,self.root/'outbound')
+  self.assertEqual(route.call_args.args[-1],'analysis')
+  self.assertEqual(load.call_args.args[-1],self.root/'.claude/skills/requirements-review/review.py')
+  self.assertEqual(prepared['statePath'],str(state))
+  self.assertIn('requirements-review/SKILL.md',delivery.prompt(prepared))
+
+ def test_requirements_review_checks_every_approved_criterion_and_both_versions(self):
+  raw=json.dumps({'items':[{'id':'R1','acceptance':['can resubmit']}]})
+  self.c['requirementsBaseline']={'inputDigest':'b'*64,'documents':[{'path':'requirements.json','content':raw,'sha256':hashlib.sha256(raw.encode()).hexdigest()}]}
+  self.stage['reviewWorkKeys']=['D-1']
+  row={'requirementId':'R1','criterion':'can resubmit','designKey':'D-1','locator':'section 2','status':'已覆盖'}
+  report={'analysisDigest':'b'*64,'designDigest':self.stage['inputDigest'],'workKeys':['D-1'],'rows':[row]}
+  def validate(decision):
+   atomic_json(self.ticket/'requirements-coverage.json',report)
+   return delivery.validate_coverage(self.c,self.ticket,delivery.artifact_index(self.ticket),decision)
+  self.assertRegex(validate('passed'),r'^[a-f0-9]{64}$')
+  row.update(status='缺失',action='补充退回后重新提交步骤')
+  with self.assertRaises(BridgeError):validate('passed')
+  self.assertRegex(validate('rejected'),r'^[a-f0-9]{64}$')
+  report['rows']=[]
+  with self.assertRaises(BridgeError):validate('rejected')
+  report.update(rows=[row],analysisDigest='stale')
+  with self.assertRaises(BridgeError):validate('rejected')
+ def test_native_readiness_points_to_authenticated_read_without_acknowledging(self):
+  path=self.ticket/'delivery-question.json';atomic_json(path,{'text':'H1/H2 如何处理？'})
+  digest=hashlib.sha256(path.read_bytes()).hexdigest()
+  ctx=(Mock(),self.c,self.ticket)
+  for start in (True,False):
+   event={'session_id':'run','hook_event_name':'SessionStart' if start else 'PreToolUse','tool_name':'AskUserQuestion'}
+   with patch.object(delivery,'api_call',return_value={'answer':'example-approval'}) as api:
+    result=delivery.delivery_question_hook(event,start,ctx)['hookSpecificOutput']
+    message=result.get('additionalContext') or result['permissionDecisionReason']
+    self.assertIn('--read-answer',message)
+    self.assertNotIn('example-approval',message)
+    self.assertEqual([c.kwargs for c in api.call_args_list],[{'text':'H1/H2 如何处理？','digest':digest,'awaitReceipt':True}])
+    self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),digest)
+
+ def test_native_new_question_is_registered_before_stop_but_readiness_is_not_a_decision(self):
+  ctx=(Mock(),self.c,self.ticket)
+  event={'session_id':'run','hook_event_name':'PreToolUse','tool_name':'AskUserQuestion',
+         'tool_input':{'questions':[{'question':'准备好开始处理下一条确认问题了吗？','options':[{'label':'开始处理'},{'label':'暂不处理'}]}]}}
+  with patch.object(delivery,'api_call',return_value={'answer':None}) as api:
+   self.assertEqual(delivery.delivery_question_hook(event,context=ctx)['hookSpecificOutput']['permissionDecision'],'deny')
+   api.assert_not_called()
+   event['tool_input']['questions'][0]={'question':'请选择真实交付路径','options':[{'label':'A','description':'记录风险'},{'label':'B','description':'退回'}]}
+   self.assertIn('已上报',delivery.delivery_question_hook(event,context=ctx)['hookSpecificOutput']['permissionDecisionReason'])
+   api.assert_called_once();self.assertIn('B：退回',api.call_args.kwargs['text'])
+   self.assertNotIn('received',api.call_args.kwargs)
+   self.assertEqual(delivery.delivery_question_hook({**event,'tool_name':'Bash'},context=ctx),{})
+   api.reset_mock();delivery.delivery_question_hook({**event,'session_id':'foreign'},context=ctx);api.assert_not_called()
+ def jira_start_fixture(self, statuses, transitions=None, post_error=None, parent='TEST-0'):
+  self.stage['parentKey']='TEST-0'
+  answers=iter(statuses)
+  opener=Mock()
+  calls=[]
+  def respond(request, timeout):
+   method=request.get_method()
+   if request.full_url.endswith('/transitions'):
+    calls.append((method, json.loads(request.data) if request.data else None))
+    if method=='POST' and post_error:
+     raise post_error
+    payload={'transitions':transitions if transitions is not None else [
+     {'id':'22','name':'开始处理','to':{'name':'处理中'}},
+     {'id':'23','name':'作废','to':{'name':'已作废'}},
+    ]}
+   else:
+    calls.append(('status',None))
+    payload={'key':'TEST-1','fields':{'parent':{'key':parent},'status':{'name':next(answers)}}}
+   response=Mock()
+   response.read.return_value=json.dumps(payload).encode()
+   return nullcontext(response)
+  opener.open.side_effect=respond
+  native=SimpleNamespace(credentials=lambda: ('https://jira.example.test','test-token'))
+  for replacement in (
+   patch.object(delivery,'load_module',return_value=native),
+   patch.object(delivery.urllib.request,'build_opener',return_value=opener),
+  ):
+   replacement.start()
+   self.addCleanup(replacement.stop)
+  return calls
+
+ def test_jira_start_reads_back_the_matching_work_transition(self):
+  calls=self.jira_start_fixture(['待受理','待受理','处理中'])
+  delivery.start_jira_work(self.c,lambda: calls.append(('renew',None)))
+  self.assertEqual(calls,[('status',None),('GET',None),('status',None),('renew',None),
+                          ('POST',{'transition':{'id':'22'}}),('status',None)])
+
+ def test_jira_start_does_not_retransition_or_touch_a_different_parent(self):
+  calls=self.jira_start_fixture(['处理中'])
+  delivery.start_jira_work(self.c,Mock(side_effect=AssertionError('unexpected renewal')))
+  self.assertEqual(calls,[('status',None)])
+  with self.subTest('foreign parent'):
+   calls=self.jira_start_fixture(['待受理'],parent='OTHER-1')
+   with self.assertRaisesRegex(delivery.JiraStartError,'父工单'):
+    delivery.start_jira_work(self.c,Mock())
+   self.assertEqual(calls,[('status',None)])
+
+ def test_jira_start_never_writes_without_a_matching_transition_or_live_run(self):
+  calls=self.jira_start_fixture(['待受理','待受理'],transitions=[{'id':'9','name':'开始处理','to':{'name':'已完成'}}])
+  with self.assertRaisesRegex(delivery.JiraStartError,'未找到唯一'):
+   delivery.start_jira_work(self.c,Mock())
+  self.assertNotIn('POST',[method for method,_ in calls])
+  calls=self.jira_start_fixture(['待受理','待受理'])
+  with self.assertRaisesRegex(BridgeError,'许可已失效'):
+   delivery.start_jira_work(self.c,Mock(side_effect=BridgeError('许可已失效')))
+  self.assertNotIn('POST',[method for method,_ in calls])
+
+ def test_jira_start_reconciles_a_lost_post_response_without_repeating_it(self):
+  calls=self.jira_start_fixture(['待受理','待受理','处理中'],post_error=URLError('lost reply'))
+  delivery.start_jira_work(self.c,Mock())
+  self.assertEqual([method for method,_ in calls].count('POST'),1)
+
+ def test_jira_start_requires_readback_to_confirm_in_progress(self):
+  self.jira_start_fixture(['待受理','待受理','待受理'])
+  with self.assertRaisesRegex(delivery.JiraStartError,'未回读到'):
+   delivery.start_jira_work(self.c,Mock())
+
+ def test_stop_recovery_uses_the_matching_local_run_lease_and_windows_boot_time(self):
+  run_id,lease=str(uuid4()),str(uuid4())
+  folder=self.root/'outbound'/run_id
+  folder.mkdir(parents=True)
+  atomic_json(folder/'tree-stop-pending.json',{'runId':run_id,'reason':'managed_tree_not_verified'})
+  old=1_700_000_000
+  os.utime(folder/'tree-stop-pending.json',(old,old))
+  atomic_json(folder/'delivery-context.json',{'runId':str(uuid4()),'lease':lease})
+  bridge=SimpleNamespace(cfg={'database':self.root/'bridge.sqlite3','agent_id':'original-seat'},db=Mock())
+  api=Mock()
+  api.request.return_value={'executionStopVerified':True}
+  with patch('platform_support.WINDOWS',True), patch('platform_support.powershell',return_value=SimpleNamespace(stdout='2026-11-20 13:00:00.000')), patch.object(delivery,'Bridge',return_value=bridge), patch.object(delivery,'identity',return_value={'seat_id':'original-seat'}), patch.object(delivery,'seat_api',return_value=api), patch('builtins.print'):
+   with self.assertRaisesRegex(BridgeError,'停止待核验记录'):
+    delivery.recover_stop([run_id])
+   api.request.assert_not_called()
+   atomic_json(folder/'delivery-context.json',{'runId':run_id,'lease':lease})
+   delivery.recover_stop([run_id])
+  method,path,body=api.request.call_args.args
+  self.assertEqual((method,path),('POST',f'/agents/original-seat/dsp7-outbound-runs/{run_id}/stopped'))
+  self.assertEqual(body['lease'],lease)
+  self.assertEqual(body['treeProof']['bootedAt'],'2026-11-20T13:00:00+00:00')
+ def test_watcher_submits_only_pending_stops_from_before_the_current_boot(self):
+  run_ids=[str(uuid4()),str(uuid4())]
+  booted=datetime.now(timezone.utc)-timedelta(minutes=1)
+  markers=[]
+  for run_id in run_ids:
+   folder=self.root/'outbound'/run_id
+   folder.mkdir(parents=True)
+   marker=folder/'tree-stop-pending.json'
+   atomic_json(marker,{'runId':run_id,'reason':'managed_tree_not_verified'})
+   atomic_json(folder/'delivery-context.json',{'runId':run_id,'lease':str(uuid4())})
+   markers.append(marker)
+  before_boot=booted.timestamp()-10
+  os.utime(markers[0],(before_boot,before_boot))
+  bridge=SimpleNamespace(cfg={'database':self.root/'bridge.sqlite3','agent_id':'original-seat'})
+  api=Mock()
+  api.request.return_value={'executionStopVerified':True}
+  with patch('platform_support.WINDOWS',True), patch.object(delivery,'windows_boot_time',return_value=booted), patch.object(delivery,'identity',return_value={'seat_id':'original-seat'}), patch.object(delivery,'seat_api',return_value=api):
+   delivery.recover_pending_windows_stops(bridge)
+   delivery.recover_pending_windows_stops(bridge)
+  self.assertEqual(api.request.call_count,1)
+  self.assertEqual(api.request.call_args.args[2]['treeProof']['runId'],run_ids[0])
+  self.assertEqual(json.loads(markers[0].read_text())['state'],'verified')
+  self.assertNotIn('state',json.loads(markers[1].read_text()))
+ def test_watcher_can_verify_the_original_windows_supervisor_without_rebooting(self):
+  run_id,lease,task_id=str(uuid4()),str(uuid4()),str(uuid4())
+  folder=self.root/'outbound'/run_id
+  folder.mkdir(parents=True)
+  marker=folder/'tree-stop-pending.json'
+  atomic_json(marker,{'runId':run_id,'reason':'managed_tree_not_verified'})
+  atomic_json(folder/'delivery-context.json',{'runId':run_id,'lease':lease,'stage':{'taskId':task_id}})
+  atomic_json(folder/'launch-attempt.json',{'runId':run_id,'state':'spawn_attempted'})
+  session=self.root/'interactive'/'runs'/run_id/'session.json'
+  session.parent.mkdir(parents=True)
+  atomic_json(session,{'run_id':run_id,'task_id':task_id,'execution_kind':'delivery','supervisor_pid':1234,'wrapper_pid':1235,'pid':1236})
+  db=sqlite3.connect(':memory:')
+  self.addCleanup(db.close)
+  db.execute('CREATE TABLE events (jira_key TEXT, kind TEXT, data TEXT, created_at TEXT)')
+  started=datetime.now(timezone.utc)-timedelta(minutes=1)
+  db.execute('INSERT INTO events VALUES (?, ?, ?, ?)',('_seat','outbound_worker_started',json.dumps({'run_id':run_id,'pid':1234}),started.isoformat()))
+  db.execute('INSERT INTO events VALUES (?, ?, ?, ?)',('_seat','outbound_worker_started',json.dumps({'run_id':str(uuid4()),'pid':5678}),started.isoformat()))
+  bridge=SimpleNamespace(cfg={'database':self.root/'bridge.sqlite3','agent_id':'original-seat'},db=db)
+  api=Mock()
+  api.request.return_value={'executionStopVerified':True}
+  with patch('platform_support.WINDOWS',True), patch.object(delivery,'windows_boot_time',return_value=started), patch.object(delivery,'identity',return_value={'seat_id':'original-seat'}), patch.object(delivery,'seat_api',return_value=api), patch('process_tree.windows_process_exited',side_effect=[True]*5+[False]+[True]*6) as exited:
+   delivery.recover_pending_windows_stops(bridge)
+   api.request.assert_not_called()
+   bridge._restart_stop_attempts.clear()
+   delivery.recover_pending_windows_stops(bridge)
+  self.assertEqual([c.args[0] for c in exited.call_args_list],[1234,1235,1236]*4)
+  api.request.assert_called_once()
+  self.assertEqual(api.request.call_args.args[2]['lease'],lease)
+  proof=api.request.call_args.args[2]['treeProof']
+  self.assertEqual((proof['isolation'],proof['runId'],proof['supervisorPid'],proof['wrapperPid'],proof['claudePid']),
+                   ('windows-job-supervisor-exit',run_id,1234,1235,1236))
+  self.assertEqual(json.loads(marker.read_text())['state'],'verified')
  def test_separate_review_delegation_does_not_claim_the_review_ticket_in_the_coding_run(self):
   c={**self.c,'role':'coding','workflow':'feature','environmentReference':'','upstream':[],'delegatedReviewKeys':['REV-2']}
   text=delivery.prompt(c)
@@ -75,6 +280,25 @@ class DeliveryExecutionTest(unittest.TestCase):
   with patch.object(delivery,'api_call',return_value={'stage':{**self.stage,'executionMode':'human'}}):
    with self.assertRaisesRegex(BridgeError,'不能由席位执行通道代办'):
     delivery.prepare(bridge,{'runId':'run','lease':'lease','executionRoute':{}},self.root)
+ def test_design_rework_hook_accepts_only_the_current_run_and_pinned_design(self):
+  path=self.ticket/'delivery-design-rework.json'
+  self.c['designReworkTargets']=[{'designTaskId':'design','designDigest':'d'*64}]
+  data={'runId':'old','designTaskId':'design','designDigest':'d'*64,'note':'补齐异常回滚'}
+  atomic_json(path,data)
+  with patch.object(delivery,'api_call') as api:
+   self.assertFalse(delivery.submit_design_rework(None,self.c))
+   api.assert_not_called()
+  atomic_json(path,{**data,'runId':'run','designDigest':'e'*64})
+  self.assertEqual(delivery.stop_hook(context=(None,self.c,self.ticket))['decision'],'block')
+  atomic_json(path,{**data,'runId':'run'})
+  with patch.object(delivery,'api_call',return_value={'received':True}) as api, patch.object(delivery,'collect_receipt') as collect:
+   self.assertEqual(delivery.stop_hook(context=(None,self.c,self.ticket)),{})
+   collect.assert_not_called()
+   api.assert_called_once_with(None,self.c,'design-rework',request={
+    'designTaskId':'design','designDigest':'d'*64,'inputDigest':'a'*64,'note':'补齐异常回滚',
+   })
+  self.assertNotIn('delivery-design-rework.json',[row['path'] for row in delivery.artifact_index(self.ticket)])
+
  def test_rework_prompt_contains_human_feedback_and_forbids_reusing_completed_evidence(self):
   c={**self.c,'role':'design','workflow':'design-doc','environmentReference':'','upstream':[],'stage':{**self.stage,'reworkHistory':[{'round':1,'rejection':{'note':'补充异常处理设计'}}]}}
   text=delivery.prompt(c)
@@ -95,6 +319,28 @@ class DeliveryExecutionTest(unittest.TestCase):
   for change in ({'工单号':'TEST-2'},{'Jira确认':{'当前':{'状态':'pending'}}}):
    atomic_json(self.ticket/'state.json',{**self.state,**change})
    with self.assertRaises(BridgeError):delivery.collect_receipt(None,self.c)
+ def test_coding_completion_is_scoped_and_rejects_approval_fields(self):
+  current={'状态':'已完成','完成评论':'comment 123（完成）','流转':'完成','核验时间':'2026-12-02','产物附件':'report.zip'}
+  state={'类型':'feature','Jira确认':{'当前':current}}
+  self.assertEqual(delivery.coding_completion_comment({'stage':'coding'},state),'123')
+  self.assertIsNone(delivery.coding_completion_comment({'stage':'coding','intent':'code-review'},state))
+  current['确认编号']='REQ-123'
+  self.assertIsNone(delivery.coding_completion_comment({'stage':'coding'},state))
+ def test_completion_archive_matches_report_and_rejects_stale_or_foreign_members(self):
+  import io,zipfile
+  (self.ticket/'completion-report.md').write_bytes(b'report')
+  artifacts=delivery.artifact_index(self.ticket)
+  for name,value,expected in [('completion-report.md',b'report',True),('completion-report.md',b'stale',False),('../outside.md',b'report',False)]:
+   buffer=io.BytesIO()
+   with zipfile.ZipFile(buffer,'w') as archive:archive.writestr(self.ticket.name+'/'+name,value)
+   self.assertEqual(delivery.matches_completion_archive(buffer.getvalue(),self.ticket,artifacts),expected)
+ def test_technical_failure_reports_observation_without_creating_human_question(self):
+  error='仍有待确认的正式 Jira 门禁'
+  with patch.object(delivery,'collect_receipt',side_effect=BridgeError(error)),patch.object(delivery,'api_call') as api:
+   result=delivery.stop_hook(timeout=1,context=(None,self.c,self.root))
+  self.assertEqual(result['decision'],'block')
+  self.assertEqual(api.call_args.kwargs['observation'],{'waiting':False,'message':error})
+  self.assertFalse((self.ticket/'delivery-question.json').exists())
  def test_failed_native_identity_is_never_reported_as_completed(self):
   with patch.object(delivery.subprocess,'run',return_value=SimpleNamespace(returncode=1)),self.assertRaises(BridgeError):delivery.collect_receipt(None,self.c)
  def test_only_matching_jira_attachment_freezes_the_receipt(self):
@@ -116,6 +362,23 @@ class DeliveryExecutionTest(unittest.TestCase):
  def test_symlinks_are_not_delivery_artifacts(self):
   outside=self.root/'secret.md';outside.write_text('secret');(self.ticket/'leak.md').symlink_to(outside)
   self.assertNotIn('leak.md',[a['path'] for a in delivery.artifact_index(self.ticket)])
+ def test_retry_uses_registered_native_reporter_only_for_matching_pending_ticket(self):
+  script=self.root/'harness/scripts/zhiyan_auto.py'
+  script.parent.mkdir(parents=True);script.touch()
+  self.state['知言自动上报']={'状态':'pending'}
+  atomic_json(self.ticket/'state.json',self.state)
+  with patch.object(delivery.subprocess,'run') as run:
+   atomic_json(self.ticket/'delivery-question.json',{'text':'Scope?'})
+   delivery.retry_pending_native_report(self.c);run.assert_not_called()
+   atomic_json(self.ticket/'delivery-question.json',{'text':delivery.RECEIPT_CHECK_QUESTION})
+   delivery.retry_pending_native_report(self.c)
+   self.assertEqual(run.call_args.args[0][-3:],['report','--state',self.c['statePath']])
+   self.assertEqual(run.call_args.kwargs['env']['HARNESS_SESSION_ID'],'run')
+   self.state['知言自动上报']={'状态':'acknowledged'}
+   atomic_json(self.ticket/'state.json',self.state)
+   delivery.retry_pending_native_report(self.c)
+   self.assertEqual(run.call_count,1)
+
  def test_delivery_without_frozen_server_ack_never_exits(self):
   with patch.object(delivery,'context_from_env',return_value=(None,self.c,self.root)),patch.object(delivery,'collect_receipt',return_value={'runId':'run'}),patch.object(delivery,'api_call',side_effect=BridgeError('network')):
    with self.assertRaises(BridgeError):delivery.stop_hook(timeout=1)
@@ -125,6 +388,70 @@ class DeliveryExecutionTest(unittest.TestCase):
   with patch.object(delivery,'context_from_env',return_value=(None,self.c,self.root)),patch.object(delivery,'collect_receipt',return_value=None),patch.object(delivery,'api_call',return_value={'answer':'Use design A'}) as api:
    result=delivery.stop_hook(timeout=1);self.assertIn('Use design A',result['reason']);self.assertEqual(api.call_args.kwargs['digest'],hashlib.sha256((self.ticket/'delivery-question.json').read_bytes()).hexdigest())
   self.assertNotIn('Jira确认',json.loads((self.ticket/'state.json').read_text()))
+ def test_synchronous_stop_does_not_redeliver_a_received_answer(self):
+  atomic_json(self.ticket/'delivery-question.json',{'text':'Scope?'})
+  with patch.object(delivery,'context_from_env',return_value=(None,self.c,self.root)),patch.object(delivery,'collect_receipt',return_value=None),patch.object(delivery,'api_call',return_value={'answer':'A'}) as api:
+   self.assertIn('真实人工答复：A',delivery.stop_hook(timeout=1)['reason'])
+   self.assertEqual(delivery.stop_hook(timeout=1),{})
+   self.assertEqual(api.call_count,2)
+   self.assertTrue(api.call_args_list[0].kwargs['awaitReceipt'])
+   self.assertTrue(api.call_args_list[1].kwargs['received'])
+ def test_late_answer_wakes_and_only_the_authenticated_read_acknowledges(self):
+  from interactive import with_wait_hook
+  question=self.ticket/'delivery-question.json'
+  atomic_json(question,{'text':'选 A 或 B？'})
+  context=(None,self.c,self.root)
+  with patch.dict(os.environ,{'DSP7_EXECUTION_KIND':'delivery'}):
+   with_wait_hook([],self.root,30)
+  hooks=json.loads((self.root/'session-settings.json').read_text())['hooks']
+  self.assertTrue(any(h.get('asyncRewake') for entry in hooks['Stop'] for h in entry['hooks']))
+  self.assertTrue(any(e.get('matcher')=='AskUserQuestion' and e['hooks'][0]['command'].endswith('--route-question') for e in hooks['PreToolUse']))
+  self.assertTrue(any(e['hooks'][0]['command'].endswith('--resume-question') for e in hooks['SessionStart']))
+  self.assertEqual(hooks['Notification'][-1]['matcher'],'idle_prompt')
+  with patch.object(delivery,'collect_receipt',return_value=None):
+   self.assertEqual(delivery.stop_hook(context=context),{})
+  marker=self.root/'wait.json'
+  wait=json.loads(marker.read_text());wait['waitingSince']-=7200;atomic_json(marker,wait)
+  with patch.object(delivery,'context_from_env',return_value=context),patch.object(delivery.time,'sleep'),patch.object(delivery,'api_call',side_effect=[BridgeError('offline'),{}, {'answer':'选择 A'}, {'answer':'选择 A'}, {'answer':'选择 A'}, {'answer':'选择 A'}]) as api:
+   notice=delivery.native_rewake(False)['reason']
+   self.assertIn('--read-answer',notice)
+   self.assertNotIn('选择 A',notice)
+   self.assertEqual(json.loads(marker.read_text())['status'],'waiting_confirmation')
+   self.assertEqual(delivery.native_rewake(False),{})
+   self.assertIn('--read-answer',delivery.native_rewake(True)['reason'])
+   self.assertEqual(delivery.native_rewake(True),{})
+   self.assertTrue(all(c.kwargs.get('awaitReceipt') for c in api.call_args_list))
+   self.assertEqual(delivery.read_delivery_answer()['answer'],'选择 A')
+   self.assertEqual(delivery.native_rewake(True),{})
+   self.assertEqual(api.call_count,6)
+   self.assertTrue(api.call_args.kwargs['received'])
+  self.assertEqual(json.loads(marker.read_text())['status'],'resuming')
+
+ def test_authenticated_read_does_not_acknowledge_a_replaced_question(self):
+  question=self.ticket/'delivery-question.json'
+  atomic_json(question,{'text':'original'})
+  def changed(*args,**kwargs):
+   atomic_json(question,{'text':'new question'})
+   return {'answer':'obsolete'}
+  with patch.object(delivery,'api_call',side_effect=changed) as api:
+   with self.assertRaisesRegex(BridgeError,'question changed'):
+    delivery.read_delivery_answer((None,self.c,self.root))
+   api.assert_called_once()
+   self.assertTrue(api.call_args.kwargs['awaitReceipt'])
+ def test_rewake_drops_answer_after_question_file_changes(self):
+  question=self.ticket/'delivery-question.json'
+  atomic_json(question,{'text':'original'})
+  context=(None,self.c,self.root)
+  with patch.object(delivery,'collect_receipt',return_value=None):
+   delivery.stop_hook(context=context)
+  def changed(*args,**kwargs):
+   atomic_json(question,{'text':'new question'})
+   return {'answer':'obsolete'}
+  with patch.object(delivery,'context_from_env',return_value=context),patch.object(delivery,'api_call',side_effect=changed) as api:
+   self.assertEqual(delivery.native_rewake(True),{})
+   self.assertEqual(delivery.native_rewake(True),{})
+   self.assertEqual(api.call_count,1)
+
  def test_qa_prepare_needs_harness_and_environment_but_no_business_repository(self):
   import harness_routing
   bridge=SimpleNamespace(cfg={'company_id':'company'},config_path=self.root/'config.json')

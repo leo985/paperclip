@@ -1,7 +1,7 @@
 export interface SeatRunControl {
   runId: string;
   mode: "legacy" | "observed_cost" | "not_applicable";
-  stopStatus: "running" | "pending" | "verified";
+  stopStatus: "running" | "pending" | "verified" | "manually_confirmed";
   meteringStatus: "unknown" | "partial_observation" | "final_reported";
   tokens: { inputTokens: number; outputTokens: number; cachedInputTokens: number } | null;
   costStatus: "unpriced" | "reported";

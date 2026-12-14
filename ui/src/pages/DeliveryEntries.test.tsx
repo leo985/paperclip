@@ -2,7 +2,7 @@
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DeliveryPlan, DeliveryWorkItem } from "@paperclipai/shared";
+import type { DeliveryPlan, DeliveryWorkflow, DeliveryWorkItem } from "@paperclipai/shared";
 import { DeliveryEntries } from "./DeliveryEntries";
 
 const state = vi.hoisted(() => ({
@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   locationKey: "entry",
   canManage: true,
   multipleProjects: false,
+  workflows: [] as DeliveryWorkflow[],
 }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: state.companyId }) }));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: state.breadcrumbs }) }));
@@ -29,7 +30,9 @@ vi.mock("@/lib/router", () => ({
 vi.mock("@tanstack/react-query", () => ({ useQuery: ({ queryKey }: any) => ({
   isSuccess: true,
   refetch: vi.fn(),
-  data: queryKey[0] === "delivery-entry" ? {
+  data: queryKey[0] === "delivery-workflows" ? state.workflows
+    : queryKey[0] === "delivery-workflow-seats" ? [{ id: "dev", name: "设计席位", online: false }]
+    : queryKey[0] === "delivery-entry" ? {
     snapshot: { id: state.params.get("snapshotId"), projectId: "project", demandNo: "DEMAND-1", collectedAt: "2026-11-06", plan: { title: "条目", roles: [], differences: [], mains: [], items: [], sourceAnalysis: { sourceStatus: "需求评审通过", analysisSaved: true, reviewStages: [] }, ...state.plan } },
     chainAdmission: { ready: true },
     analyses: state.hasAnalysis ? [{ id: "analysis-a", title: "分析报告", revision: 2, state: "published", updatedAt: "2026-11-06" }] : [],
@@ -52,10 +55,11 @@ function render() { flushSync(() => root.render(<DeliveryEntries />)); }
 function mount() {
   localStorage.clear();
   state.multipleProjects = false;
+  state.workflows = [];
   state.companyId = "company-a";
   state.canManage = true;
   state.hasAnalysis = true;
-  state.plan = {};
+  state.plan = { mains: [{ key: "MAIN-1", sourceId: "1", title: "主工单" }] };
   state.hash = "";
   state.locationKey = "entry";
   state.params = new URLSearchParams("snapshotId=entry-a");
@@ -69,11 +73,11 @@ function mount() {
 function openStart() {
   const button = [...container.querySelectorAll("button")].find(b => b.textContent === "启动 AI 交付链")!;
   flushSync(() => button.click());
-  expect(container.querySelector("details")?.open).toBe(true);
+  expect(container.querySelector<HTMLDetailsElement>("#delivery-workflow")?.open).toBe(true);
   expect(container.querySelector("[data-start-requested]")?.getAttribute("data-start-requested")).toBe("true");
 }
 function expectClosed() {
-  expect(container.querySelector("details")?.open).toBe(false);
+  expect(container.querySelector<HTMLDetailsElement>("#delivery-workflow")?.open).toBe(false);
   expect(container.querySelector("[data-start-requested]")?.getAttribute("data-start-requested")).toBe("false");
 }
 afterEach(() => {
@@ -83,23 +87,42 @@ afterEach(() => {
 });
 
 describe("delivery entry start panel navigation", () => {
-  it("opens and scrolls to the plan from a work link without requesting generation", async () => {
+  it("opens analysis before main tickets exist and restores planning after the split", () => {
+    mount();
+    state.hasAnalysis = false;
+    state.plan = { mains: [] };
+    render();
+    const action = () => container.querySelector("header a") as HTMLAnchorElement;
+    const params = new URL(action().href).searchParams;
+    expect(Object.fromEntries(params)).toMatchObject({
+      createAnalysis: "1", taskType: "analysis", projectId: "project", demandNo: "DEMAND-1", snapshotId: "entry-a",
+    });
+    expect(container.querySelector("#delivery-workflow")).toBeNull();
+    state.hasAnalysis = true;
+    render();
+    expect(action().getAttribute("href")).toBe("/issues/analysis-a");
+    state.plan = { mains: [{ key: "MAIN-1", sourceId: "1", title: "主工单" }] };
+    render();
+    openStart();
+  });
+
+  it("keeps the background panel collapsed when a work link requests the plan dialog", async () => {
     mount();
     state.params.set("tab", "work");
     state.hash = "#delivery-workflow";
     state.locationKey = "plan";
     render();
     const panel = container.querySelector<HTMLDetailsElement>("#delivery-workflow")!;
-    await vi.waitFor(() => expect(panel.open).toBe(true));
+    expect(panel.open).toBe(false);
     expect(container.querySelector("[data-start-requested]")?.getAttribute("data-start-requested")).toBe("false");
     panel.scrollIntoView = vi.fn();
     vi.mocked(requestAnimationFrame).mock.lastCall?.[0](0);
-    expect(panel.scrollIntoView).toHaveBeenCalledWith({ block: "start" });
+    expect(panel.scrollIntoView).not.toHaveBeenCalled();
   });
 
   it("opens delivery configuration with the review selected from the work table", async () => {
     mount(); state.params = new URLSearchParams("snapshotId=entry-a&tab=work&reviewKey=REVIEW-1"); render();
-    await vi.waitFor(()=>expect(container.querySelector("details")?.open).toBe(true));
+    await vi.waitFor(()=>expect(container.querySelector<HTMLDetailsElement>("#delivery-workflow")?.open).toBe(true));
     expect(container.querySelector("[data-review-key]")?.getAttribute("data-review-key")).toBe("REVIEW-1");
     expect(container.querySelector("[data-start-requested]")?.getAttribute("data-start-requested")).toBe("true");
   });
@@ -124,7 +147,7 @@ describe("delivery entry start panel navigation", () => {
   it("resets across companies but preserves the panel when changing tabs on the same entry", () => {
     mount(); openStart();
     state.params.set("tab", "materials"); render();
-    expect(container.querySelector("details")?.open).toBe(true);
+    expect(container.querySelector<HTMLDetailsElement>("#delivery-workflow")?.open).toBe(true);
     state.companyId = "company-b"; render();
     expectClosed();
   });
@@ -318,4 +341,38 @@ it("opens the merged work view from legacy evidence links", () => {
   expect(activeTab?.textContent).toBe("工单与执行");
   expect(container.querySelector('[aria-label="主子工单与执行"]')).not.toBeNull();
   expect(container.querySelector('[aria-label="正式验收"]')).not.toBeNull();
+});
+
+
+it("offers the defect and rework list directly in entry details with a clear empty state", () => {
+  mount();
+  const summary = [...container.querySelectorAll("summary")].find(element => element.textContent === "缺陷与返工");
+  expect(summary).toBeDefined();
+  expect(summary?.parentElement?.textContent).toContain("当前条目尚无交付链实例");
+});
+
+
+it("shows rework against the original design ticket and filters in place", () => {
+  mount();
+  const rejection = { digest: "version", decision: "reject", note: "补充边界条件", at: "2026-12-12", reference: "https://jira.test/design", by: "agent:reviewer" } as const;
+  const reworkHistory = [{ round: 1, reviewTaskId: "review", rejection, previous: { state: "done" } }];
+  state.workflows = [{
+    id: "flow", state: "active", config: {},
+    stages: [
+      { taskId: "design", stage: "design", jiraKey: "DSP-1", seatId: "dev", state: "pending", reworkHistory },
+      { taskId: "review", stage: "design", intent: "design-review", reviewWorkKeys: ["DSP-1"], state: "pending", reworkHistory },
+    ],
+  }] as DeliveryWorkflow[];
+  render();
+  const section = [...container.querySelectorAll("details")].find(element => element.firstElementChild?.textContent?.includes("已发起返工 1 轮"))!;
+  expect(section.querySelector('a[href="/issues/design"]')?.textContent).toBe("DSP-1");
+  expect(section.textContent).toContain("设计席位");
+  expect(section.textContent).toContain("待执行 · 有席位离线");
+  const filter = section.querySelector("select")!;
+  flushSync(() => {
+    filter.value = "qa";
+    filter.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(section.textContent).toContain("该来源暂无记录");
+  expect(section.querySelector('a[href="/issues/design"]')).toBeNull();
 });

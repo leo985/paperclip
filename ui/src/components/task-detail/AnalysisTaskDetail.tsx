@@ -12,7 +12,7 @@ import { AnalysisQingzhouWriteback } from "@/components/AnalysisQingzhouWritebac
 import { ManagedSessionPanel } from "@/components/ManagedSessionPanel";
 import { TaskIdentitySummary } from "./TaskIdentitySummary";
 import { TaskDetailLayout } from "./TaskDetailLayout";
-const stateNames: Record<string, string> = {
+export const analysisStateNames: Record<string, string> = {
   interrupted: "会话已结束 · 分析未交付，可核验后恢复",
   draft: "未派发",
   queued: "已授权排队",
@@ -21,6 +21,11 @@ const stateNames: Record<string, string> = {
   local_completed: "本地分析完成 · 待正式发布",
   published: "已登记正式发布",
 };
+export function analysisRunError(error: string | null | undefined) {
+  return error === "Process lost -- server may have restarted"
+    ? "平台已失去对这次运行的跟踪。"
+    : error;
+}
 const runNames: Record<string, string> = {
   queued: "排队中",
   running: "运行中",
@@ -166,10 +171,12 @@ export function AnalysisTaskDetail({
   detail,
   listHref,
   platformDeliverables,
+  decisionId,
 }: {
   detail: AnalysisDetail;
   listHref: string;
   platformDeliverables?: ReactNode;
+  decisionId?: string | null;
 }) {
   const e = detail.execution,
     c = e.companyId,
@@ -208,13 +215,61 @@ export function AnalysisTaskDetail({
         qc.invalidateQueries({ queryKey: ["analysis-list", c] }),
         qc.invalidateQueries({ queryKey: ["analysis-detail", c] }),
         qc.invalidateQueries({ queryKey: ["task-analysis", c, e.id] }),
+        qc.invalidateQueries({ queryKey: ["task-analysis-status", c, e.id] }),
         qc.invalidateQueries({ queryKey: ["issues"] }),
+        qc.invalidateQueries({ queryKey: ["workbench-analysis-actions", c] }),
       ]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "操作未完成，请刷新重试");
+      await qc.invalidateQueries({ queryKey: ["task-analysis", c, e.id] });
     } finally {
       setBusy(false);
     }
+  }
+  const canAnswer = (d: AnalysisDecision) =>
+    run?.status === "running" && d.runId === run.id && d.runId === e.activeRunId && !e.delivery;
+  const renderAnswer = (d: AnalysisDecision) => (
+    <Answer
+      key={d.id + d.contentDigest + d.inputDigest}
+      d={d}
+      materials={e.snapshot?.reviewMaterials}
+      reportName={analysisReportName(e.demandNo, e.id)}
+      canAnswer={canAnswer(d)}
+      busy={busy}
+      onAnswer={(d, a) =>
+        void act(
+          () => analysisApi.answer(c!, e.id, d, a),
+          "答复已保存，等待同一会话领取；不代表领域门禁已通过。",
+        )
+      }
+    />
+  );
+  if (decisionId) {
+    const selected = detail.decisions.find(d => d.id === decisionId);
+    const next = detail.decisions.find(d => d.id !== decisionId && d.status === "open" && canAnswer(d));
+    const taskHref = "/issues/" + e.id;
+    return <section aria-label="分析问题详情" className="min-w-0 space-y-3">
+      <p className="text-sm text-muted-foreground">需求分析 · {e.demandNo ?? e.title} · 修订 {e.revision}</p>
+      {selected ? <>
+        {e.brief && <details className="text-sm"><summary className="cursor-pointer">查看任务需求说明</summary><p className="whitespace-pre-wrap break-words">{e.brief}</p></details>}
+        {renderAnswer(selected)}
+        {selected.status === "open" && !canAnswer(selected) && <p role="status">此问题所属运行已结束或已更换。</p>}
+        {selected.status === "answered" && <p role="status">答复已保存，等待席位领取。</p>}
+        {selected.status === "delivered" && <p role="status">{selected.runId === e.activeRunId && e.delivery
+          ? "席位已接收答复，本轮分析已本地交付。"
+          : selected.runId === e.activeRunId && run?.status === "running" && e.state === "running" && selected.ackedAt && Date.parse(e.updatedAt) > Date.parse(selected.ackedAt)
+            ? "席位已接收答复，并已上报继续执行。"
+            : "席位已接收答复。可在任务详情核对执行进展。"}</p>}
+      </> : <p role="status">当前任务找不到通知中的问题，可打开任务详情核对最新状态。</p>}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {message && selected?.status === "open" && <p role="status">{message}</p>}
+      <div className="flex flex-wrap gap-3 text-sm">
+        <Link className="underline md:hidden" to="/m">待我处理</Link>
+        <Link className="hidden underline md:inline" to="/dashboard?tab=pending">待我处理</Link>
+        <Link className="underline" to={taskHref}>查看任务详情</Link>
+        {next && <Link className="underline" to={taskHref + "?decisionId=" + encodeURIComponent(next.id)}>处理下一项 · {next.key}</Link>}
+      </div>
+    </section>;
   }
   return (
     <TaskDetailLayout
@@ -230,12 +285,12 @@ export function AnalysisTaskDetail({
               </Button>
             </div>
             <p>
-              {stateNames[e.state] ?? e.state}
+              {analysisStateNames[e.state] ?? e.state}
               {run ? ` · 运行：${runNames[run.status] ?? run.status}` : ""}
             </p>
             {detail.dispatchProblem && <p role="alert" className="text-sm text-destructive">{detail.dispatchProblem}</p>}
             {run?.error && (
-              <p className="text-sm text-destructive">{run.error}</p>
+              <p className="text-sm text-destructive">{analysisRunError(run.error)}</p>
             )}
             <p className="whitespace-pre-wrap text-sm">{e.brief}</p>
             <p className="text-sm">关联需求：{e.demandNo ?? "独立平台分析"}</p>
@@ -308,22 +363,7 @@ export function AnalysisTaskDetail({
           <section className="space-y-3">
             {e.delivery?.analysisMarkdown && <AnalysisReportFile name={analysisReportName(e.demandNo, e.id)} content={e.delivery.analysisMarkdown} inputDigest={e.delivery.inputDigest} sha256={e.delivery.artifacts.find(file => file.path === "analysis.md")?.sha256} />}
             <h3 className="font-semibold">待决定问题与质量评审</h3>
-            {detail.decisions.map((d) => (
-              <Answer
-                key={d.id + d.contentDigest + d.inputDigest}
-                d={d}
-                materials={e.snapshot?.reviewMaterials}
-                reportName={analysisReportName(e.demandNo, e.id)}
-                canAnswer={run?.status === "running" && !e.delivery}
-                busy={busy}
-                onAnswer={(d, a) =>
-                  void act(
-                    () => analysisApi.answer(c!, e.id, d, a),
-                    "答复已保存，等待同一会话领取；不代表领域门禁已通过。",
-                  )
-                }
-              />
-            ))}
+            {detail.decisions.map(renderAnswer)}
             {!detail.decisions.length && (
               <p className="text-sm text-muted-foreground">
                 尚无上报问题；本机权限确认仍需在 Claude 终端处理。
@@ -405,9 +445,15 @@ export function AnalysisTaskDetail({
                     {new Date(e.publication.verifiedAt).toLocaleString()}
                   </p>
                   <p>{e.publication.note}</p>
-                  <p>
-                    此记录为人工核验，尚无来源接口自动回读，不自动派发研发工单。
-                  </p>
+                  {e.publication.deliveryStart?.state === "started" ? (
+                    <Link className="underline" to={`/delivery?projectId=${e.projectId}&snapshotId=${e.publication.deliveryStart.snapshotId}`}>
+                      查看条目交付进度
+                    </Link>
+                  ) : e.publication.deliveryStart?.state === "pending" ? (
+                    <p role="status">{e.publication.deliveryStart.message ?? "等待核对工单及席位，符合条件后自动启动交付链。"}</p>
+                  ) : e.publication.deliveryStart?.state === "stopped" || e.publication.deliveryStart?.state === "needs_admin" ? (
+                    <p role="status">{e.publication.deliveryStart.message}</p>
+                  ) : <p>此记录为人工核验登记。</p>}
                 </div>
               ) : canManage ? (
                 <form

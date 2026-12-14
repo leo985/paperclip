@@ -18,11 +18,18 @@
  * @see PLUGIN_SPEC.md §13 — Host-Worker Protocol
  */
 
+import { realpathSync } from "node:fs";
+import path from "node:path";
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import {
+  DELIVERY_EXTENSION_CAPABILITIES,
+  deliveryExtensionInvocationSchema,
+  parseDeliveryExtensionResult,
+  type PaperclipPluginManifestV1,
+} from "@paperclipai/shared";
 import {
   JSONRPC_VERSION,
   JSONRPC_ERROR_CODES,
@@ -65,6 +72,8 @@ import {
   type LoginCommandKey,
 } from "./login-command.js";
 import { logger } from "../middleware/logger.js";
+import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
+import { validateInstanceConfig } from "./plugin-config-validator.js";
 import { traceparentFromContextToken } from "../instrumentation.js";
 
 // ---------------------------------------------------------------------------
@@ -404,6 +413,7 @@ export interface DuplexRouteSlotController {
 
 export interface WorkerStartOptions {
   /** Absolute path to the plugin worker entrypoint (CJS bundle). */
+  deliveryBundle?: { root: string; digest: string };
   entrypointPath: string;
   /** Plugin manifest. */
   manifest: PaperclipPluginManifestV1;
@@ -676,6 +686,7 @@ interface ExecuteLogRoute {
  * with exponential backoff automatically when `autoRestart` is enabled.
  */
 export interface PluginWorkerHandle {
+  readonly deliveryArtifactDigest?: string;
   /** The plugin ID this worker serves. */
   readonly pluginId: string;
 
@@ -2881,9 +2892,21 @@ export function createPluginWorkerHandle(
       TZ: process.env.TZ ?? "UTC",
     };
 
+    let execArgv = options.execArgv ?? [];
+    if (options.deliveryBundle) {
+      const root = realpathSync(options.deliveryBundle.root);
+      // Node implicitly allows the entrypoint. Check it independently of the read allowlist.
+      const entry = path.relative(root, realpathSync(options.entrypointPath));
+      if (entry.startsWith(".." + path.sep) || entry === ".." || path.isAbsolute(entry) || root.includes("*")) {
+        throw new Error("Delivery worker entrypoint must be inside its verified bundle");
+      }
+      delete workerEnv.NODE_OPTIONS;
+      delete workerEnv.NODE_PATH;
+      execArgv = ["--permission", `--allow-fs-read=${root}`];
+    }
     const child = fork(options.entrypointPath, [], {
       stdio: ["pipe", "pipe", "pipe", "ipc"],
-      execArgv: options.execArgv ?? [],
+      execArgv,
       env: workerEnv,
       // Don't let the child keep the parent alive
       detached: false,
@@ -3104,7 +3127,16 @@ export function createPluginWorkerHandle(
     setStatus("starting");
     stderrExcerpt = "";
 
-    const child = spawnProcess();
+    let child: ChildProcess;
+    try {
+      if (options.deliveryBundle && distributionBundleDigest(options.deliveryBundle.root) !== options.deliveryBundle.digest) {
+        throw new Error("Delivery extension bundle changed; reload plugin before restarting the worker");
+      }
+      child = spawnProcess();
+    } catch (error) {
+      setStatus("crashed");
+      throw error;
+    }
     childProcess = child;
     attachStdioHandlers(child);
     startedAt = Date.now();
@@ -3128,6 +3160,9 @@ export function createPluginWorkerHandle(
         throw new Error("Worker initialize returned ok=false");
       }
       supportedMethods = result.supportedMethods ?? [];
+      if (options.manifest.deliveryExtensions?.length && !supportedMethods.includes("evaluateDeliveryExtension")) {
+        throw new Error("Worker does not implement the declared delivery extension RPC");
+      }
     } catch (err) {
       // Initialize failed — kill the process and propagate
       const msg = err instanceof Error ? err.message : String(err);
@@ -3389,11 +3424,29 @@ export function createPluginWorkerHandle(
     return rpcPromise;
   }
 
+  async function callDeliveryExtension(params: unknown, timeoutMs?: number) {
+    const input = deliveryExtensionInvocationSchema.parse(params);
+    const declaration = options.manifest.deliveryExtensions?.find((extension) =>
+      extension.key === input.contributionKey && extension.kind === input.kind,
+    );
+    if (!declaration || !options.manifest.capabilities.includes(DELIVERY_EXTENSION_CAPABILITIES[input.kind])) {
+      throw new Error("Delivery extension is not declared with the required capability");
+    }
+    const config = validateInstanceConfig(input.config, declaration.configSchema);
+    if (!config.valid) throw new Error("Delivery extension configuration does not match its schema");
+    const remaining = Date.parse(input.deadlineAt) - Date.now();
+    if (remaining <= 0) throw new Error("Delivery extension invocation deadline expired");
+    const timeout = Math.min(remaining, resolveRpcCallTimeoutMs(timeoutMs, rpcTimeoutMs));
+    const result = await callInternal("evaluateDeliveryExtension", input, timeout);
+    return parseDeliveryExtensionResult(input, result);
+  }
+
   // -----------------------------------------------------------------------
   // Public API
   // -----------------------------------------------------------------------
 
   const handle: PluginWorkerHandle = {
+    deliveryArtifactDigest: options.deliveryBundle?.digest,
     get pluginId() {
       return pluginId;
     },
@@ -3431,6 +3484,9 @@ export function createPluginWorkerHandle(
             `Cannot call "${method}" — worker for "${pluginId}" is ${status}`,
           ),
         );
+      }
+      if (method === "evaluateDeliveryExtension") {
+        return callDeliveryExtension(params, timeoutMs) as Promise<HostToWorkerMethods[M][1]>;
       }
       return callInternal(method, params, timeoutMs, executeLogSink);
     },

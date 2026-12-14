@@ -15,49 +15,6 @@ STARTUP_REASONS = {
     'auto_mode_unavailable': '当前模型链路无法执行 auto 权限检查，请核对权限模式',
     'startup_timeout': '启动后 90 秒未收到有效工作事件，请检查席位终端',
 }
-MCP_REVIEW_REQUIRED = '项目 MCP 未批准或配置已变化，请在席位电脑运行 harness seat project-mcp 核对后重新派单'
-
-
-def project_mcp_review(root):
-    """Read Claude's native approval and fingerprint the exact project MCP definitions."""
-    root = Path(root)
-    config = root/'.mcp.json'
-    if not config.is_file():
-        return '', [], []
-    entries = json.loads(config.read_text(encoding='utf-8')).get('mcpServers', {})
-    digest = hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    approved, disabled = set(), set()
-    allow_all = False
-    claude_config = Path(os.environ['CLAUDE_CONFIG_DIR'])/'.claude.json' if os.environ.get('CLAUDE_CONFIG_DIR') else Path.home()/'.claude.json'
-    settings_stack = []
-    if claude_config.is_file():
-        config_json = json.loads(claude_config.read_text(encoding='utf-8'))
-        settings_stack.append(config_json.get('projects', {}).get(str(root.resolve()), {}))
-    for filename in ('settings.json', 'settings.local.json'):
-        path = root/'.claude'/filename
-        if path.is_file():
-            settings_stack.append(json.loads(path.read_text(encoding='utf-8')))
-    for settings in settings_stack:
-        if type(settings.get('enableAllProjectMcpServers')) is bool:
-            allow_all = settings['enableAllProjectMcpServers']
-        for key, target in (('enabledMcpjsonServers', approved), ('disabledMcpjsonServers', disabled)):
-            values = settings.get(key)
-            if isinstance(values, list):
-                target.update(name for name in values if isinstance(name, str))
-    enabled = set(entries) - disabled
-    return digest, sorted(enabled), sorted(enabled - approved) if not allow_all else []
-
-
-def pending_project_mcp(root):
-    return bool(project_mcp_review(root)[2])
-
-
-def assert_project_mcp_approved(root, cfg):
-    from pilot import BridgeError
-    digest, enabled, pending = project_mcp_review(root)
-    approved = (cfg.get('approved_project_mcp') or {}).get(str(Path(root).resolve()))
-    if pending or (enabled and digest != approved):
-        raise BridgeError(MCP_REVIEW_REQUIRED)
 
 
 class StartupWatch:

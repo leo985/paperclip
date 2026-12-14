@@ -79,6 +79,16 @@ export function workbenchActions(input: {
       title:item.title,reason:item.reason,actionLabel:item.actionLabel,href:item.href,createdAt:item.createdAt,ownerUserId:item.ownerUserId,taskId:item.taskId,row:item.taskId?rowById.get(item.taskId):undefined});
     if(item.taskId)covered.add(item.taskId);
   }
+  for (const item of scope === "company" ? input.delivery?.analysisStartBlockers ?? [] : []) {
+    if (!projectMatches(item.projectId)) continue;
+    const row = rowById.get(item.taskId);
+    actions.push({
+      id: `analysis-start:${item.taskId}`, kind: "recovery", title: item.title, reason: item.reason,
+      actionLabel: "核对交付链启动", href: `/issues/${row?.issue.identifier ?? item.taskId}`,
+      createdAt: item.createdAt, ownerUserId: null, taskId: item.taskId, row,
+    });
+    covered.add(item.taskId);
+  }
   const versions = new Set<string>();
   for (const item of analysis) {
     if (!projectMatches(item.projectId) || scope === "mine" && item.ownerUserId !== userId) continue;
@@ -87,7 +97,7 @@ export function workbenchActions(input: {
     versions.add(version);
     const row = rowById.get(item.taskId);
     actions.push({ id: `analysis:${item.id}`, kind: item.kind, title: item.title, reason: item.prompt,
-      actionLabel: item.kind === "review" ? "评审分析结果" : "回答业务问题", href: `/issues/${row?.issue.identifier ?? item.taskId}`,
+      actionLabel: item.kind === "review" ? "评审分析结果" : "回答业务问题", href: `/issues/${row?.issue.identifier ?? item.taskId}?decisionId=${encodeURIComponent(item.id)}`,
       createdAt: item.createdAt, ownerUserId: item.ownerUserId, taskId: item.taskId, row });
     covered.add(item.taskId);
   }

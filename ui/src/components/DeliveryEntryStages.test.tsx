@@ -33,6 +33,16 @@ function mount(extra: Partial<StageFixture> = {}) {
 }
 const record=(stage:DeliveryStageRecord["stage"],jiraKey:string|null,state:DeliveryStageRecord["state"]):DeliveryStageRecord=>({stage,jiraKey,state,taskId:stage+"-task",seatId:"seat-1",ownerUserId:"owner",dispatchId:"dispatch",runId:null,capabilityId:null,registryRevision:null,inputDigest:"a".repeat(64),receipt:null,receiptDigest:null,review:null,message:null});
 describe("entry stage delivery overview",()=>{
+ it("leads with verified design and running coding while retaining the original Jira snapshot",()=>{
+  const copy={...detail,snapshot:{...detail.snapshot,plan:{...detail.snapshot.plan,items:[
+    item("D","系统设计",{status:"处理中"}),item("R","设计评审"),item("C","编码")]}}};
+  const workflow={state:"active",stages:[record("design","D","done"),record("design","R","done"),record("coding","C","running")]} as DeliveryWorkflow;
+  const cards=mount({detail:copy,workflow}).querySelectorAll('[aria-label="选择条目交付阶段"] button');
+  expect(cards[1].textContent).toContain("设计已完成（交付已核验）");
+  expect(cards[1].textContent).toContain("Jira 来源快照：设计中");
+  expect(cards[2].textContent).toContain("编码执行中");
+  expect(cards[2].textContent).toContain("Jira 来源快照：待编码");
+ });
  it("shows Jira parents above delivery stages and links child rows back to their parent",()=>{
   const node=mount({selectedStage:"design"});
   const mains=node.querySelector('[aria-label="关联主工单"]')!;

@@ -30,7 +30,7 @@ export function seatUpgradeRoutes(db: Db, own: (req: Request) => Promise<Seat>, 
   async function save(tx: Db, agent: Seat, request: SeatUpgradeRequest, actorType: "user" | "agent", actorId: string, action: string) {
     const value = { ...request, updatedAt: new Date().toISOString() };
     await tx.update(agents).set({ adapterConfig: { ...agent.adapterConfig, dsp7SeatUpgrade: value }, updatedAt: new Date() }).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId)));
-    await tx.insert(activityLog).values({ companyId: agent.companyId, agentId: agent.id, actorType, actorId, action, entityType: "dsp7_seat_upgrade", entityId: value.requestId, details: { targetSha256: value.targetSha256, status: value.status } });
+    await tx.insert(activityLog).values({ companyId: agent.companyId, agentId: agent.id, actorType, actorId, action, entityType: "dsp7_seat_upgrade", entityId: value.requestId, details: { targetSha256: value.targetSha256, status: value.status, ...(value.diagnostic ? { diagnostic: value.diagnostic } : {}) } });
     return value;
   }
   router.get("/companies/:companyId/dsp7-seats/:id/client-upgrade", async (req, res) => res.json(seatUpgradeState(await board(req))));
@@ -83,14 +83,28 @@ export function seatUpgradeRoutes(db: Db, own: (req: Request) => Promise<Seat>, 
     }));
   });
   router.post("/agents/:id/dsp7-seat-upgrade/result", async (req, res) => {
-    const agent = await own(req); const parsed = seatUpgradeResultSchema.safeParse({ requestId: req.body.requestId, targetSha256: req.body.targetSha256, status: req.body.status });
+    const agent = await own(req); const parsed = seatUpgradeResultSchema.safeParse({
+      requestId: req.body.requestId,
+      targetSha256: req.body.targetSha256,
+      status: req.body.status,
+      ...(req.body.diagnostic === undefined ? {} : { diagnostic: req.body.diagnostic }),
+    });
     if (!parsed.success) throw badRequest("升级回执无效");
+    const result = parsed.data;
     res.json(await db.transaction(async transaction => {
       const tx = transaction as unknown as Db; const fresh = await locked(tx, agent); const request = seatUpgradeState(fresh);
       if (!request || request.requestId !== parsed.data.requestId || request.targetSha256 !== parsed.data.targetSha256) throw conflict("升级请求已变化");
-      if (request.status === "succeeded") return request;
+      if (request.status === "succeeded" || (request.status === "failed" && result.status === "failed")) return request;
       if (!["claimed", "verifying"].includes(request.status)) throw conflict("升级请求未领取或已结束");
-      const next = parsed.data.status === "installed" ? { status: "verifying" as const, message: "本机安装完成，等待目标版本的新心跳" } : parsed.data.status === "deferred" ? { status: "queued" as const, message: "本机仍忙碌，待空闲后重试管理员请求" } : { status: "failed" as const, message: "本机升级失败，请查看原电脑日志后由管理员重试" };
+      const next = result.status === "installed"
+        ? { status: "verifying" as const, message: "本机安装完成，等待目标版本的新心跳" }
+        : result.status === "deferred"
+          ? { status: "queued" as const, message: "本机仍忙碌，待空闲后重试管理员请求" }
+          : {
+              status: "failed" as const,
+              diagnostic: result.diagnostic,
+              message: result.diagnostic ? "本机升级失败，已收到升级日志" : "本机升级失败，请查看原电脑日志后由管理员重试",
+            };
       return save(tx, fresh, { ...request, ...next }, "agent", fresh.id, "dsp7.seat.upgrade.result");
     }));
   });

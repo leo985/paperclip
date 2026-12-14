@@ -2,6 +2,7 @@ import { asc, eq, isNull, ne, sql, and } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   plugins,
+  deliveryExtensionGrants,
   pluginConfig,
   pluginCompanySettings,
   pluginEntities,
@@ -27,6 +28,7 @@ import type {
   PluginJobRunTrigger,
   PluginWebhookDeliveryStatus,
 } from "@paperclipai/shared";
+import { lockExtensionPolicy } from "./delivery-extension-grants.js";
 import { conflict, notFound } from "../errors.js";
 
 // ---------------------------------------------------------------------------
@@ -79,6 +81,17 @@ export function pluginRegistryService(db: Db) {
       .from(plugins)
       .where(eq(plugins.pluginKey, pluginKey))
       .then((rows) => rows[0] ?? null);
+  }
+
+  async function writeCompanyConfig<T>(pluginId: string, companyId: string, write: (store: Db) => Promise<T>): Promise<T> {
+    return db.transaction(async tx => {
+      const store = tx as unknown as Db;
+      await lockExtensionPolicy(store, companyId, true);
+      const result = await write(store);
+      if (result) await tx.update(deliveryExtensionGrants).set({ revision: sql`${deliveryExtensionGrants.revision} + 1` })
+        .where(and(eq(deliveryExtensionGrants.pluginId, pluginId), eq(deliveryExtensionGrants.companyId, companyId), eq(deliveryExtensionGrants.enabled, true)));
+      return result;
+    });
   }
 
   async function nextInstallOrder(): Promise<number> {
@@ -200,6 +213,7 @@ export function pluginRegistryService(db: Db) {
       data: {
         packageName?: string;
         packagePath?: string;
+        deliveryArtifactDigest?: string;
         status?: "upgrade_pending";
         version?: string;
         manifest?: PaperclipPluginManifestV1;
@@ -211,6 +225,7 @@ export function pluginRegistryService(db: Db) {
       const setClause: Partial<typeof plugins.$inferInsert> & { updatedAt: Date } = {
         updatedAt: new Date(),
       };
+      if (data.deliveryArtifactDigest !== undefined) setClause.deliveryArtifactDigest = data.deliveryArtifactDigest;
       if (data.packageName !== undefined) setClause.packageName = data.packageName;
       if (data.packagePath !== undefined) setClause.packagePath = data.packagePath;
       if (data.status !== undefined) {
@@ -322,18 +337,18 @@ export function pluginRegistryService(db: Db) {
      * If a config row already exists for the plugin/company pair it is replaced;
      * otherwise a new row is inserted.
      */
-    upsertConfig: async (pluginId: string, companyId: string, input: UpsertPluginConfig) => {
-      const plugin = await getById(pluginId);
+    upsertConfig: async (pluginId: string, companyId: string, input: UpsertPluginConfig) => writeCompanyConfig(pluginId, companyId, async store => {
+      const [plugin] = await store.select({ id: plugins.id }).from(plugins).where(eq(plugins.id, pluginId));
       if (!plugin) throw notFound("Plugin not found");
 
-      const existing = await db
+      const existing = await store
         .select()
         .from(pluginConfig)
         .where(and(eq(pluginConfig.pluginId, pluginId), eq(pluginConfig.companyId, companyId)))
         .then((rows) => rows[0] ?? null);
 
       if (existing) {
-        return db
+        return store
           .update(pluginConfig)
           .set({
             configJson: input.configJson,
@@ -345,7 +360,7 @@ export function pluginRegistryService(db: Db) {
           .then((rows) => rows[0]);
       }
 
-      return db
+      return store
         .insert(pluginConfig)
         .values({
           pluginId,
@@ -354,17 +369,17 @@ export function pluginRegistryService(db: Db) {
         })
         .returning()
         .then((rows) => rows[0]);
-    },
+    }),
 
     /**
      * Partially update a plugin's company-scoped configuration via shallow merge.
      * If no config row exists yet one is created with the supplied values.
      */
-    patchConfig: async (pluginId: string, companyId: string, input: PatchPluginConfig) => {
-      const plugin = await getById(pluginId);
+    patchConfig: async (pluginId: string, companyId: string, input: PatchPluginConfig) => writeCompanyConfig(pluginId, companyId, async store => {
+      const [plugin] = await store.select({ id: plugins.id }).from(plugins).where(eq(plugins.id, pluginId));
       if (!plugin) throw notFound("Plugin not found");
 
-      const existing = await db
+      const existing = await store
         .select()
         .from(pluginConfig)
         .where(and(eq(pluginConfig.pluginId, pluginId), eq(pluginConfig.companyId, companyId)))
@@ -372,7 +387,7 @@ export function pluginRegistryService(db: Db) {
 
       if (existing) {
         const merged = { ...existing.configJson, ...input.configJson };
-        return db
+        return store
           .update(pluginConfig)
           .set({
             configJson: merged,
@@ -384,7 +399,7 @@ export function pluginRegistryService(db: Db) {
           .then((rows) => rows[0]);
       }
 
-      return db
+      return store
         .insert(pluginConfig)
         .values({
           pluginId,
@@ -393,7 +408,7 @@ export function pluginRegistryService(db: Db) {
         })
         .returning()
         .then((rows) => rows[0]);
-    },
+    }),
 
     /**
      * Record an error against a plugin's config (e.g. validation failure
@@ -411,14 +426,14 @@ export function pluginRegistryService(db: Db) {
     },
 
     /** Delete a plugin's config row. */
-    deleteConfig: async (pluginId: string, companyId: string) => {
-      const rows = await db
+    deleteConfig: async (pluginId: string, companyId: string) => writeCompanyConfig(pluginId, companyId, async store => {
+      const rows = await store
         .delete(pluginConfig)
         .where(and(eq(pluginConfig.pluginId, pluginId), eq(pluginConfig.companyId, companyId)))
         .returning();
 
       return rows[0] ?? null;
-    },
+    }),
 
     // ----- Company settings ----------------------------------------------
 
@@ -439,43 +454,23 @@ export function pluginRegistryService(db: Db) {
       companyId: string,
       input: { enabled?: boolean; settingsJson: Record<string, unknown>; lastError?: string | null },
     ): Promise<PluginCompanySettings> => {
-      const plugin = await getById(pluginId);
-      if (!plugin) throw notFound("Plugin not found");
-
-      const existing = await db
-        .select()
-        .from(pluginCompanySettings)
-        .where(and(
-          eq(pluginCompanySettings.pluginId, pluginId),
-          eq(pluginCompanySettings.companyId, companyId),
-        ))
-        .then((rows) => rows[0] ?? null);
-
-      if (existing) {
-        return db
-          .update(pluginCompanySettings)
-          .set({
-            enabled: input.enabled ?? existing.enabled,
-            settingsJson: input.settingsJson,
-            lastError: input.lastError ?? null,
-            updatedAt: new Date(),
-          })
-          .where(eq(pluginCompanySettings.id, existing.id))
-          .returning()
-          .then((rows) => rows[0]) as Promise<PluginCompanySettings>;
-      }
-
-      return db
-        .insert(pluginCompanySettings)
-        .values({
-          pluginId,
-          companyId,
-          enabled: input.enabled ?? true,
-          settingsJson: input.settingsJson,
-          lastError: input.lastError ?? null,
-        })
-        .returning()
-        .then((rows) => rows[0]) as Promise<PluginCompanySettings>;
+      return db.transaction(async tx => {
+        // Serialize the first company override with a delivery signature which
+        // may have observed the implicit company default (no settings row).
+        const [plugin] = await tx.select({id: plugins.id}).from(plugins).where(eq(plugins.id, pluginId)).for("update");
+        if (!plugin) throw notFound("Plugin not found");
+        const [settings] = await tx.insert(pluginCompanySettings).values({
+          pluginId, companyId, enabled: input.enabled ?? true,
+          settingsJson: input.settingsJson, lastError: input.lastError ?? null,
+        }).onConflictDoUpdate({
+          target: [pluginCompanySettings.companyId, pluginCompanySettings.pluginId],
+          set: {
+            ...(input.enabled === undefined ? {} : {enabled: input.enabled}),
+            settingsJson: input.settingsJson, lastError: input.lastError ?? null, updatedAt: new Date(),
+          },
+        }).returning();
+        return settings as PluginCompanySettings;
+      });
     },
 
     // ----- Entities -------------------------------------------------------

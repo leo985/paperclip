@@ -1,4 +1,5 @@
 import { DeliveryEntryOverview } from "@/components/DeliveryEntryOverview";
+import { DeliveryEntryDefects } from "@/components/DeliveryEntryDefects";
 import { DeliveryEntryEvidence, deliveryEvidenceRecords, type DeliveryEvidenceState } from "@/components/DeliveryMaterials";
 import { ApiError } from "@/api/client";
 import { DeliveryEntryStages } from "@/components/DeliveryEntryStages";
@@ -40,7 +41,12 @@ function DeliveryEntriesPage() {
   const { canManage } = useManagementAccess();
   const [params, setParams] = useSearchParams();
   const { hash, key: locationKey } = useLocation();
-  const viewPlanRequest = hash === "#delivery-workflow" ? locationKey : undefined;
+  const [planClick, setPlanClick] = useState(0);
+  function viewPlan(button: HTMLButtonElement) {
+    button.focus({ preventScroll: true });
+    setPlanClick(count => count + 1);
+  }
+  const viewPlanRequest = hash === "#delivery-workflow" ? JSON.stringify([locationKey, planClick]) : planClick ? String(planClick) : undefined;
   const [workflowPanelOpen, setWorkflowPanelOpen] = useState(false);
   const [startRequested, setStartRequested] = useState(false);
   const workflowPanelRef = useRef<HTMLDetailsElement>(null);
@@ -93,7 +99,7 @@ function DeliveryEntriesPage() {
     retry: false,
   });
   const workflows = workflowQuery.data ?? [];
-  const workflow = workflows[0];
+  const workflow = workflows.find(instance => instance.state !== "cancelled");
   const evidenceRecords = tab === "work" ? deliveryEvidenceRecords(workflows) : [];
   const workflowState: DeliveryEvidenceState = workflowQuery.isPending ? "loading" : workflowQuery.isError ? "unavailable" : "ready";
   const workflowUnavailable=workflowQuery.error instanceof ApiError&&workflowQuery.error.status===404;
@@ -107,14 +113,9 @@ function DeliveryEntriesPage() {
   const flowLabels:Record<string,string>={active:"自动交付中",blocked:"交付阻塞待处理",acceptance:"待正式验收",completed:"已登记正式验收",cancelled:"自动交付已取消"};
   const snapshot = detail.data?.snapshot;
   const stages = detail.data ? deliveryEntryStageRows(detail.data, workflow) : [];
+  const awaitingMain = workflowQuery.isSuccess && !workflow && snapshot?.plan.mains.length === 0;
+  const latestAnalysis = stages.find(stage => stage.id === "analysis")?.analyses[0];
   const renderedSnapshotId = snapshot?.id;
-  const workflowReady = !!renderedSnapshotId && workflowQuery.isSuccess;
-  useEffect(() => {
-    if (viewPlanRequest === undefined || !workflowReady) return;
-    setWorkflowPanelOpen(true);
-    const frame = requestAnimationFrame(() => workflowPanelRef.current?.scrollIntoView({ block: "start" }));
-    return () => cancelAnimationFrame(frame);
-  }, [viewPlanRequest, workflowReady]);
   useEffect(() => {
     if (hash === `#${DELIVERY_ANALYSIS_SECTION_ID}` && renderedSnapshotId && selectedStage === "analysis") {
       document.getElementById(DELIVERY_ANALYSIS_SECTION_ID)?.scrollIntoView({ block: "start" });
@@ -139,12 +140,19 @@ function DeliveryEntriesPage() {
   if (snapshotId) return <div className="space-y-5">
     <Button variant="ghost" onClick={() => change({ snapshotId: undefined, tab: undefined, stage: undefined })}>返回条目列表</Button>
     {detail.isPending ? <p role="status">正在读取条目交付…</p> : detail.isError ? <div role="alert"><p>条目加载失败：{detail.error.message}</p><Button variant="outline" onClick={() => void detail.refetch()}>重试</Button></div> : snapshot && detail.data && <>
-      <header className="space-y-3"><p className="text-sm text-muted-foreground">{projectName(snapshot.projectId)} · 当前查看来源采集于 {time(snapshot.collectedAt)}</p><div className="flex flex-wrap items-center justify-between gap-3"><h1 className="text-2xl font-semibold">{snapshot.demandNo} · {snapshot.plan.title}</h1><Button variant="cta" disabled={!workflow && !canStartWorkflow} onClick={() => openWorkflow()}>{workflow ? "查看交付进度" : "启动 AI 交付链"}</Button></div>{!workflow&&startBlockReason&&<p className="text-sm text-muted-foreground" role="status">{startBlockReason}</p>}<p className="text-sm">{snapshot.plan.roles.map(r => `${r.label}：${r.name || "来源未提供"}`).join(" · ") || "来源未提供负责人"}</p>
+      <header className="space-y-3"><p className="text-sm text-muted-foreground">{projectName(snapshot.projectId)} · 当前查看来源采集于 {time(snapshot.collectedAt)}</p><div className="flex flex-wrap items-center justify-between gap-3"><h1 className="text-2xl font-semibold">{snapshot.demandNo} · {snapshot.plan.title}</h1>{awaitingMain ? (
+          latestAnalysis ? <Button variant="cta" asChild><Link to={`/issues/${latestAnalysis.id}`}>查看需求分析任务</Link></Button>
+            : canManage && <Button variant="cta" asChild><Link to={href("/issues", {
+              taskType: "analysis", createAnalysis: "1", projectId: snapshot.projectId,
+              demandNo: snapshot.demandNo, snapshotId: snapshot.id,
+            })}>创建需求分析任务</Link></Button>
+        ) : <Button variant="cta" disabled={!workflow && !canStartWorkflow} onClick={() => openWorkflow()}>{workflow ? "查看交付进度" : "启动 AI 交付链"}</Button>}</div>{awaitingMain && <p role="status" className="text-sm text-muted-foreground">当前条目尚无主工单。需求分析完成后拆分主工单，同步条目来源，再从最新版本生成交付计划。</p>}{!awaitingMain&&!workflow&&startBlockReason&&<p className="text-sm text-muted-foreground" role="status">{startBlockReason}</p>}<p className="text-sm">{snapshot.plan.roles.map(r => `${r.label}：${r.name || "来源未提供"}`).join(" · ") || "来源未提供负责人"}</p>
         <div className="flex flex-wrap gap-3"><Button variant="outline" asChild><Link to={sourceHref}>来源与历史</Link></Button><Button variant="outline" onClick={() => { void detail.refetch(); if(!workflowUnavailable)void workflowQuery.refetch(); }} disabled={detail.isFetching}>刷新执行情况</Button><Button variant="outline" asChild><Link to={href("/delivery-workbench", { projectId: snapshot.projectId, view: "reports" })}>项目交付报表</Link></Button></div>
       </header>
-      <DeliveryEntryStages snapshot={snapshot} stages={stages} workflow={workflow} canManage={canManage} selectedStage={selectedStage} onSelectStage={stage => change({ stage, ...(tabParam === "analysis" ? { tab } : {}) })}/>
+      <DeliveryEntryStages onViewPlan={viewPlan} snapshot={snapshot} stages={stages} workflow={workflow} canManage={canManage} selectedStage={selectedStage} onSelectStage={stage => change({ stage, ...(tabParam === "analysis" ? { tab } : {}) })}/>
+      {companyId && <DeliveryEntryDefects companyId={companyId} workflows={workflows} queryState={workflowState} />}
       {workflowQuery.isError&&!workflowUnavailable&&<div role="alert" className="text-sm text-destructive">自动交付核验记录读取失败：{workflowQuery.error.message}<Button variant="ghost" onClick={()=>void workflowQuery.refetch()}>重试</Button></div>}
-      {companyId&&workflowQuery.isSuccess&&<details id="delivery-workflow" ref={workflowPanelRef} className="rounded-lg border border-border p-4" open={!!workflow||workflowPanelOpen||!!params.get("taskId")} onToggle={event=>setWorkflowPanelOpen(event.currentTarget.open)}><summary className="cursor-pointer font-medium">交付链实例与节点办理</summary><div className="mt-4"><DeliveryWorkflowPanel key={snapshot.id} companyId={companyId} snapshot={snapshot} canManage={canManage} startRequested={startRequested} initialReviewKey={requestedReviewKey} viewPlanRequest={viewPlanRequest}/></div></details>}
+      {companyId&&workflowQuery.isSuccess&&!awaitingMain&&<details id="delivery-workflow" ref={workflowPanelRef} className="rounded-lg border border-border p-4" open={!!workflow||workflowPanelOpen||!!params.get("taskId")} onToggle={event=>setWorkflowPanelOpen(event.currentTarget.open)}><summary className="cursor-pointer font-medium">交付链实例与节点办理</summary><div className="mt-4"><DeliveryWorkflowPanel key={snapshot.id} companyId={companyId} snapshot={snapshot} canManage={canManage} startRequested={startRequested} initialReviewKey={requestedReviewKey} viewPlanRequest={viewPlanRequest}/></div></details>}
       <div className="grid gap-3 md:grid-cols-3">{[["来源业务状态", snapshot.plan.status || "来源未提供"], ["已接入平台执行", `${detail.data.tasks.length} 个任务 · ${detail.data.analyses.length} 个分析修订`], ["正式交付核验", workflow?(flowLabels[workflow.state]??workflow.state):"待核验"]].map(([label, value]) => <section key={label} className="space-y-2 rounded-lg border border-border p-4"><p className="text-sm text-muted-foreground">{label}</p><p className="font-medium">{value}</p></section>)}</div>
       {/* Keep the tab bar in view when a shorter panel reduces the scroll range. */}
       <div className="min-h-dvh space-y-5">
@@ -167,7 +175,7 @@ function DeliveryEntriesPage() {
             Jira 交付材料读取失败
             <Button variant="ghost" size="sm" onClick={() => void jiraReviewResults.refetch()}>重试</Button>
           </p>}
-          <DeliveryWorkDispatch
+          <DeliveryWorkDispatch onViewPlan={viewPlan}
             key={snapshot.id}
             plan={snapshot.plan}
             tasks={detail.data.tasks}

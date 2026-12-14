@@ -6,23 +6,29 @@ import express from "express";
 import request from "supertest";
 import { eq, and } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, projects, deliverySnapshots, deliveryWorkflowTemplates, deliveryWorkflows, heartbeatRuns, seatExecutionPermits, issues, activityLog, createDb, type Db } from "@paperclipai/db";
-import { DEFAULT_DELIVERY_TEMPLATE, type DeliveryPlan, type DeliveryStageRecord, type DeliveryStageReceipt, type DeliveryTemplateDefinition } from "@paperclipai/shared";
+import { agents, analysisExecutions, companies, companyMemberships, companySecrets, deliveryConnections, projects, deliverySnapshots, deliveryWorkflowTemplates, deliveryWorkflows, heartbeatRuns, seatExecutionPermits, issues, activityLog, createDb, type Db } from "@paperclipai/db";
+import { DEFAULT_DELIVERY_TEMPLATE, type AnalysisDelivery, type DeliveryPlan, type DeliveryStageRecord, type DeliveryStageReceipt, type DeliveryTemplateDefinition } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 const external = vi.hoisted(() => ({
   wake: vi.fn(),
+  cancel: vi.fn(),
   source: vi.fn(),
+  sync: vi.fn(),
   assignments: vi.fn(),
   jira: vi.fn()
 }));
 vi.mock("../services/heartbeat.js", () => ({
   heartbeatService: () => ({
     wakeup: external.wake,
-    cancelRun: vi.fn()
+    cancelRun: external.cancel
   })
 }));
 vi.mock("../services/delivery-automatic-source.js", () => ({
   readAutomaticDeliverySource: external.source
+}));
+vi.mock("../services/delivery-source-operations.js", async original => ({
+  ...(await original<typeof import("../services/delivery-source-operations.js")>()),
+  createDeliverySourceOperations: () => ({ sync: external.sync }),
 }));
 vi.mock("../services/delivery-seat-assignment.js", async original => ({
   ...(await original<typeof import("../services/delivery-seat-assignment.js")>()),
@@ -34,7 +40,11 @@ vi.mock("../services/delivery-repair-jira.js", async original => ({
 }));
 import { deliveryWorkflowRoutes } from "./delivery-workflows.js";
 import { deliveryTemplateRoutes } from "./delivery-templates.js";
-import { deliveryDigest, reconcileDeliveryWorkflow } from "../services/delivery-workflows.js";
+import { analysisExecutionRoutes } from "./analysis-executions.js";
+import { sweepPublishedAnalysisDelivery } from "../services/delivery-analysis-handoff.js";
+import { JiraAssigneeReadError } from "../services/delivery-seat-assignment.js";
+import { seatPermitService } from "../services/seat-execution-permits.js";
+import { assertDeliveryRun, deliveryDigest, reconcileDeliveryWorkflow, startDeliveryRepair } from "../services/delivery-workflows.js";
 const support = await getEmbeddedPostgresTestSupport();
 const reports: Array<{
   name: string;
@@ -76,10 +86,12 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
   async function fixture(name: string, options: {
     repair?: boolean;
     agentReviews?: boolean;
+    designConfirmation?: boolean;
     humanWork?: boolean;
     codingRejection?: "automatic_rework" | "pause";
     busy?: boolean;
     offline?: boolean;
+    fromAnalysisPublication?: boolean;
   } = {}) {
     const started = performance.now(),
       report = {
@@ -190,6 +202,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
         review: "none"
       });
     }
+    if (options.designConfirmation) definition.stages.design.seatReviewConfirmation = { mode: "seat_owner" };
     if (options.repair) definition.automaticRepair = {
       maxCycles: 2,
       jiraProjectKey: "SIM",
@@ -205,6 +218,12 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
         qaSeatId: seats.get("qa")!.id
       }]
     };
+    const environmentReference = "https://env.example/simulation";
+    if (options.fromAnalysisPublication) {
+      definition.stages.analysis.enabled = true;
+      definition.stages["functional-test"].start = "automatic";
+      definition.startAfterAnalysisPublication = true;
+    }
     const [occupiedRun] = options.busy ? await db.insert(heartbeatRuns).values({
       companyId,
       agentId: seats.get("dev-a")!.id,
@@ -240,7 +259,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       sourceMode: "online_readonly",
       executionAllowed: false
     };
-    await db.insert(deliverySnapshots).values({
+    const [snapshot] = await db.insert(deliverySnapshots).values({
       id: snapshotId,
       companyId,
       projectId,
@@ -250,7 +269,8 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       collectedAt: new Date(),
       createdByUserId: "local-board",
       plan: source
-    });
+    }).returning();
+    external.sync.mockResolvedValue({ snapshot });
     external.source.mockImplementation(async () => ({
       origin,
       parents: ["SIM-100"],
@@ -347,6 +367,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       });
       a.use(deliveryTemplateRoutes(db));
       a.use(deliveryWorkflowRoutes(db));
+      a.use(analysisExecutionRoutes(db));
       a.use((err: any, _req: any, res: any, _next: any) => res.status(err.status ?? 500).json({
         error: err.message
       }));
@@ -359,26 +380,81 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       definition
     });
     expect(published.status, published.text).toBe(201);
-    const input = {
-      snapshotId,
-      environmentReference: "https://env.example/simulation"
-    };
-    const preview = await request(app()).post(base + "/plan").send(input);
-    expect(preview.status, preview.text).toBe(200);
-    expect(preview.body.ready, JSON.stringify(preview.body.blockers)).toBe(true);
-    expect(preview.body.nodes).toHaveLength(rows.length);
-    for (const node of preview.body.nodes.filter((n: any) => n.mode === "seat")) expect(node.seatId).toBe(seats.get(accounts.get(node.jiraKey)!)!.id);
-    const startInput = {
-      requestId: randomUUID(),
-      plan: input,
-      expectedDigest: preview.body.digest,
-      authorized: true,
-      automaticRepairAuthorized: !!options.repair
-    };
-    const created = await request(app()).post(base + "/automatic-start").send(startInput);
-    expect(created.status, created.text).toBe(201);
-    const id = created.body.id as string;
+    let id: string;
+    if (options.fromAnalysisPublication) {
+      const analysisId = randomUUID();
+      const delivery = { inputDigest: hash("analysis-input"), handoffDigest: hash("analysis-handoff") } as AnalysisDelivery;
+      await db.insert(issues).values({ id: analysisId, companyId, projectId, title: "模拟分析" });
+      await db.insert(analysisExecutions).values({
+        id: analysisId, companyId, projectId, demandNo: source.demandNo,
+        seatId: seats.get("dev-a")!.id, ownerUserId: "local-board", createdBy: "local-board",
+        requestId: randomUUID(), title: "模拟分析", brief: "正式发布后启动", state: "local_completed", delivery,
+      });
+      const [secret] = await db.insert(companySecrets).values({ companyId, name: "Simulation source", key: "simulation_source" }).returning();
+      await db.insert(deliveryConnections).values({ companyId, projectId, organizationId: "1", credentialSecretId: secret.id });
+      await db.insert(companyMemberships).values({
+        companyId, principalType: "user", principalId: "local-board", membershipRole: "admin", status: "active",
+      });
+      const registered = await request(app()).post(`/companies/${companyId}/analysis-executions/${analysisId}/publication`).send({
+        url: origin + "/browse/SIM-100", note: "已核验当前分析版本及正式交付材料",
+        inputDigest: delivery.inputDigest, handoffDigest: delivery.handoffDigest, attest: true,
+      });
+      expect(registered.status, registered.text).toBe(200);
+      await sweepPublishedAnalysisDelivery(db);
+      const pending = (await db.select().from(analysisExecutions).where(eq(analysisExecutions.id, analysisId)))[0].publication!;
+      if (pending.deliveryStart?.state !== "pending") throw new Error("Expected a pending analysis delivery start");
+      expect(pending.deliveryStart.message).toContain("项目模板授权");
+      expect(await db.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.companyId, companyId))).toHaveLength(0);
+      const blockers = await request(app()).get(base + "/pending-actions?scope=company");
+      expect(blockers.status, blockers.text).toBe(200);
+      expect(blockers.body.analysisStartBlockers).toEqual([expect.objectContaining({ taskId: analysisId, reason: pending.deliveryStart.message })]);
+      const nonAdmin = await request(app("member")).get(base + "/pending-actions?scope=company");
+      expect(nonAdmin.status).toBe(403);
+
+      definition.analysisPublicationRepairGrant = { environmentReference };
+      const organizationGrant = await request(app()).post(`/companies/${companyId}/delivery-templates`).send({
+        expectedRevision: 0, definition,
+      });
+      expect(organizationGrant.status, organizationGrant.text).toBe(400);
+      const authorized = await request(app()).post(`/companies/${companyId}/delivery-templates`).send({
+        projectId, expectedRevision: 1, definition,
+      });
+      expect(authorized.status, authorized.text).toBe(201);
+      await db.update(analysisExecutions).set({ publication: {
+        ...pending, deliveryStart: { ...pending.deliveryStart, nextAttemptAt: 0 },
+      } }).where(eq(analysisExecutions.id, analysisId));
+      await Promise.all([sweepPublishedAnalysisDelivery(db), sweepPublishedAnalysisDelivery(db)]);
+      const [started] = await db.select().from(analysisExecutions).where(eq(analysisExecutions.id, analysisId));
+      expect(started.publication?.deliveryStart, JSON.stringify(started.publication?.deliveryStart)).toMatchObject({ state: "started" });
+      const workflows = await db.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.companyId, companyId));
+      expect(workflows).toHaveLength(1);
+      const [created] = workflows;
+      id = created.id;
+      expect(created.config).toMatchObject({ automaticRepairAuthorized: true, environmentReference, template: { revision: 2 } });
+      expect(created.stages[0]).toMatchObject({ stage: "analysis", state: "done" });
+      expect((await request(app()).get(base + "/pending-actions?scope=company")).body.analysisStartBlockers).toEqual([]);
+      const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, id)));
+      expect(audit).toContainEqual(expect.objectContaining({
+        action: "delivery.workflow.started", details: expect.objectContaining({ automaticRepairAuthorization: "project_template" }),
+      }));
+    } else {
+      const input = { snapshotId, environmentReference };
+      const preview = await request(app()).post(base + "/plan").send(input);
+      expect(preview.status, preview.text).toBe(200);
+      expect(preview.body.ready, JSON.stringify(preview.body.blockers)).toBe(true);
+      expect(preview.body.nodes).toHaveLength(rows.length);
+      for (const node of preview.body.nodes.filter((n: any) => n.mode === "seat")) expect(node.seatId).toBe(seats.get(accounts.get(node.jiraKey)!)!.id);
+      const created = await request(app()).post(base + "/automatic-start").send({
+        requestId: randomUUID(), plan: input, expectedDigest: preview.body.digest,
+        authorized: true, automaticRepairAuthorized: !!options.repair,
+      });
+      expect(created.status, created.text).toBe(201);
+      id = created.body.id;
+    }
     const flow = async () => (await db.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.id, id)))[0]!;
+    const initialTaskCount = options.repair
+      ? (await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, companyId))).length
+      : 0;
     const tick = async () => {
       await reconcileDeliveryWorkflow(db, id);
       return flow();
@@ -543,7 +619,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       expect(f.stages.every(s => s.state === "done")).toBe(true);
       expect((await inbox()).map((a: any) => a.kind)).toEqual(["accept"]);
       const r = await request(app()).post(base + `/${id}/accept`).send({
-        fingerprint,
+        fingerprint: f.config.entryScope?.acceptanceDigest ?? fingerprint,
         reference: "https://formal.example/simulation/accepted",
         note: "MOCK 正式验收通过"
       });
@@ -556,10 +632,10 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       const tasks = await db.select().from(issues).where(eq(issues.companyId, companyId));
       expect(tasks.filter(t => f.stages.some(s => s.taskId === t.id)).every(t => t.status === "done")).toBe(true);
       if (options.repair) {
-        expect(tasks).toHaveLength(rows.length);
-        expect(f.stages).toHaveLength(rows.length);
+        expect(tasks).toHaveLength(initialTaskCount);
+        expect(f.stages).toHaveLength(rows.length + Number(!!options.fromAnalysisPublication));
       }
-      const [template] = await db.select().from(deliveryWorkflowTemplates).where(eq(deliveryWorkflowTemplates.projectId, projectId));
+      const [template] = await db.select().from(deliveryWorkflowTemplates).where(eq(deliveryWorkflowTemplates.id, f.config.template!.id));
       expect(template.definition).toEqual(definition);
       const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "delivery.workflow.accepted")));
       expect(audit).toHaveLength(1);
@@ -569,6 +645,9 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
         dispatchCount: dispatches.length,
         jiraWrites: jiraSpecs.length
       });
+      finishReport();
+    }
+    function finishReport() {
       report.status = "passed";
       report.elapsedMs = Math.round(performance.now() - started);
     }
@@ -591,6 +670,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       complete,
       human,
       finish,
+      finishReport,
       accept,
       seats,
       dispatches,
@@ -638,6 +718,31 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
     await f.finish();
     await f.accept();
   }, 30000);
+  it("renews the original permit during Jira outages and stops on verified reassignment", async () => {
+    const f = await fixture("unavailable-assignee");
+    await f.tick();
+    const stage = (await f.flow()).stages[0];
+    const seat = [...f.seats.values()].find(s => s.id === stage.seatId)!;
+    const identity = { companyId: f.companyId, runId: stage.runId!, agentId: seat.id, machineId: seat.machineId, lease: seat.lease };
+    const service = seatPermitService(db);
+    const previous = external.assignments.getMockImplementation()!;
+    try {
+      for (const upstreamStatus of [401, 403, 404, 429, 503, undefined]) {
+        const error = new JiraAssigneeReadError(origin, 503, "lookup failed", upstreamStatus);
+        external.assignments.mockRejectedValue(error);
+        await expect(assertDeliveryRun(db, f.companyId, seat.id, stage.runId!, "initial")).rejects.toBe(error);
+        expect(await service.renew(identity)).toMatchObject({alive: true});
+        expect((await f.callback(stage, "context")).status).toBe(200);
+      }
+      external.assignments.mockResolvedValue(new Map([[stage.jiraKey, {origin, account:"another-owner", displayName:"other"}]]));
+      expect(await service.renew(identity)).toMatchObject({alive: false, reason: "execution_configuration_changed"});
+      expect(f.dispatches).toHaveLength(1);
+    } finally {
+      external.assignments.mockImplementation(previous);
+    }
+    f.event("permit-stopped-after-verified-reassignment");
+    f.finishReport();
+  });
   it("preserves a live run and its answered question across a connection loss without duplicate dispatch", async () => {
     const f = await fixture("offline-live-run");
     await f.tick();
@@ -660,11 +765,19 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       answer: "按原流水号幂等重试"
     });
     expect(answer.status, answer.text).toBe(200);
+    expect((await f.flow()).stages[0]).toMatchObject({ state: "waiting", message: "已保存答复，等待原席位领取" });
     expect(await f.inbox()).toEqual([]);
     await presence(f, true);
     await f.tick();
-    expect((await f.callback(original, "question", question)).body.answer).toBe("按原流水号幂等重试");
+    expect((await f.callback(original, "question", { ...question, awaitReceipt: true })).body.answer).toBe("按原流水号幂等重试");
+    expect((await f.flow()).stages[0].state).toBe("waiting");
+    expect((await f.callback(original, "question", { ...question, received: true, digest: hash("obsolete") })).status).toBe(409);
+    for (let attempt = 0; attempt < 2; attempt++)
+      expect((await f.callback(original, "question", { ...question, received: true })).status).toBe(200);
     const continued = (await f.flow()).stages[0];
+    expect(continued.state).toBe("running");
+    expect(continued.question?.receivedByRunId).toBe(original.runId);
+    expect(continued.waitingSince).toBeUndefined();
     expect(continued.runId).toBe(original.runId);
     expect(continued.dispatchId).toBe(original.dispatchId);
     await f.complete(continued);
@@ -676,9 +789,13 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
     const f = await fixture("offline-terminated-run");
     await f.tick();
     const original = (await f.flow()).stages[0];
+    const question = { text: "继续 P5？", digest: hash("P5") };
+    expect((await f.callback(original, "question", question)).status).toBe(200);
+    expect((await request(f.app()).post(f.base + "/" + f.id + "/answer").send({taskId:original.taskId, digest:question.digest, answer:"A"})).status).toBe(200);
     await presence(f, false);
     await db.update(heartbeatRuns).set({
-      status: "failed"
+      status: "failed",
+      finishedAt: new Date(),
     }).where(eq(heartbeatRuns.id, original.runId!));
     await f.tick();
     expect((await f.flow()).stages[0].state).toBe("interrupted");
@@ -694,6 +811,12 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
     await db.update(seatExecutionPermits).set({
       treeStopVerifiedAt: new Date()
     }).where(eq(seatExecutionPermits.runId, original.runId!));
+    // A previous client retry cleared the presentation message. This legacy row
+    // still holds the original authenticated answer and has no receipt field.
+    const legacy = await f.flow();
+    legacy.stages[0].message = null;
+    delete legacy.stages[0].question!.receivedByRunId;
+    await db.update(deliveryWorkflows).set({stages:legacy.stages}).where(eq(deliveryWorkflows.id,f.id));
     const restored = await retry();
     expect(restored.status, restored.text).toBe(200);
     await f.tick();
@@ -704,6 +827,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
     expect(resumed.runId).not.toBe(original.runId);
     expect(resumed.dispatchId).not.toBe(original.dispatchId);
     expect(resumed.resumeCount).toBe(1);
+    expect((await f.callback(resumed, "question", {...question, awaitReceipt:true})).body.answer).toBe("A");
     const stale = await f.callback(original, "context");
     expect([404, 409]).toContain(stale.status);
     f.event("terminated-run-recovered-with-new-grant");
@@ -833,6 +957,131 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
     expect((await f.flow()).stages.filter(s => s.executionMode === "human")).toHaveLength(0);
     await f.accept();
   }, 30000);
+  it("gates coding on confirmation of the current seat review, including after rework", async () => {
+    const f = await fixture("seat-result-confirmation", { agentReviews: true, designConfirmation: true });
+    const design = (await f.tick()).stages.find(stage => stage.jiraKey === "SIM-1")!;
+    await f.complete(design);
+    await f.tick();
+    const review = (await f.tick()).stages.find(stage => stage.jiraKey === "SIM-2")!;
+    expect(review).toMatchObject({ seatReviewConfirmation: true, reviewerUserId: "local-board" });
+    await f.complete(review);
+    const waiting = await f.tick();
+    const reviewed = waiting.stages.find(stage => stage.taskId === review.taskId)!;
+    expect(reviewed.state).toBe("review");
+    expect(waiting.stages.filter(stage => stage.stage === "coding").every(stage => !stage.runId)).toBe(true);
+    expect(await f.inbox()).toContainEqual(expect.objectContaining({
+      taskId: review.taskId, kind: "review", actionLabel: "确认席位评审结果",
+    }));
+    const endpoint = f.base + `/${f.id}/review`;
+    const reject = { taskId: review.taskId, digest: reviewed.receiptDigest, decision: "reject", note: "请补齐超时重试设计" };
+    expect((await request(f.app()).post(endpoint).send(reject)).status).toBe(200);
+    await f.tick();
+    const reopened = (await f.tick()).stages.find(stage => stage.taskId === design.taskId)!;
+    expect(reopened.runId).not.toBe(design.runId);
+    expect(reopened.seatId).toBe(design.seatId);
+    await f.complete(reopened);
+    await f.tick();
+    const rereview = (await f.tick()).stages.find(stage => stage.taskId === review.taskId)!;
+    await f.complete(rereview);
+    const current = (await f.tick()).stages.find(stage => stage.taskId === review.taskId)!;
+    const approve = { ...reject, decision: "approve", note: "已确认当前席位评审结果" };
+    expect((await request(f.app()).post(endpoint).send(approve)).status).toBe(409);
+    expect((await request(f.app()).post(endpoint).send({ ...approve, digest: current.receiptDigest })).status).toBe(200);
+    await f.tick();
+    const coding = (await f.tick()).stages.filter(stage => stage.stage === "coding" && !stage.intent);
+    expect(coding.every(stage => !!stage.runId)).toBe(true);
+    await f.finish();
+    await f.accept();
+  }, 30000);
+  it("returns live coding to an already approved original design and waits for the new approval", async () => {
+    const f = await fixture("coding-design-rework", { agentReviews: true, designConfirmation: true });
+    async function stage(key: string) {
+      return (await f.flow()).stages.find(node => node.jiraKey === key)!;
+    }
+    async function confirm() {
+      const review = await stage("SIM-2");
+      const approved = await request(f.app()).post(f.base + `/${f.id}/review`).send({
+        taskId: review.taskId, digest: review.receiptDigest, decision: "approve", note: "确认当前设计评审",
+      });
+      expect(approved.status, approved.text).toBe(200);
+    }
+    await f.tick();
+    const originalDesign = await stage("SIM-1");
+    await f.complete(originalDesign);
+    await f.tick();
+    await f.tick();
+    await f.complete(await stage("SIM-2"));
+    await f.tick();
+    await confirm();
+    const originalReview = await stage("SIM-2");
+    await f.tick();
+    await f.tick();
+    const coding = await stage("SIM-3");
+    const parallelCoding = await stage("SIM-4");
+    expect(coding.runId).toBeTruthy();
+    expect(parallelCoding.runId).toBeTruthy();
+    const { designReworkTargets } = await f.context(coding);
+    expect(designReworkTargets).toEqual([{
+      designTaskId: originalDesign.taskId, jiraKey: "SIM-1",
+      designDigest: (await stage("SIM-1")).receiptDigest,
+    }]);
+    const input = {
+      designTaskId: originalDesign.taskId, designDigest: designReworkTargets[0].designDigest,
+      inputDigest: coding.inputDigest, note: "现有设计遗漏重复付款回滚，请补齐幂等和回滚边界",
+    };
+    const wrong = await f.callback(coding, "design-rework", { request: { ...input, designDigest: "0".repeat(64) } });
+    expect(wrong.status).toBe(409);
+    const accepted = await f.callback(coding, "design-rework", { request: input });
+    expect(accepted.status, accepted.text).toBe(200);
+    expect((await stage("SIM-3")).pendingDesignRework?.designTaskId).toBe(originalDesign.taskId);
+    expect((await f.callback(coding, "design-rework", { request: input })).status).toBe(409);
+    expect((await f.callback(parallelCoding, "context")).status).toBe(409);
+
+    external.cancel.mockImplementation(async (runId: string) => {
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, runId));
+    });
+    try {
+      await f.tick();
+      expect(external.cancel).toHaveBeenCalledWith(coding.runId, "Delivery paused for upstream design rework", { suppressImmediateRecovery: true });
+      expect(external.cancel).toHaveBeenCalledWith(parallelCoding.runId, "Delivery paused for upstream design rework", { suppressImmediateRecovery: true });
+      await f.tick();
+      expect((await stage("SIM-1")).runId).toBe(originalDesign.runId);
+      for (const runId of [coding.runId!, parallelCoding.runId!])
+        await db.update(seatExecutionPermits).set({ treeStopVerifiedAt: new Date() }).where(eq(seatExecutionPermits.runId, runId));
+      await f.tick();
+      expect((await stage("SIM-3")).pendingDesignRework).toBeUndefined();
+      const reopened = await stage("SIM-1");
+      expect(reopened).toMatchObject({ taskId: originalDesign.taskId, seatId: originalDesign.seatId });
+      expect(reopened.reworkHistory?.[0]).toMatchObject({ kind: "upstream_design", designTaskId: originalDesign.taskId, rejection: { note: input.note } });
+      expect((await stage("SIM-2")).reworkHistory?.[0].previous.review?.decision).toBe("approve");
+      expect((await stage("SIM-2")).review).toBeNull();
+      expect((await stage("SIM-3")).runId).toBeNull();
+
+      await f.tick();
+      await f.complete(await stage("SIM-1"));
+      await f.tick();
+      await f.tick();
+      await f.complete(await stage("SIM-2"));
+      await f.tick();
+      expect((await stage("SIM-3")).runId).toBeNull();
+      expect((await request(f.app()).post(f.base + `/${f.id}/review`).send({
+        taskId: originalReview.taskId, digest: originalReview.receiptDigest, decision: "approve", note: "旧轮确认请求",
+      })).status).toBe(409);
+      await confirm();
+      await f.tick();
+      await f.tick();
+      const resumed = await stage("SIM-3");
+      expect(resumed).toMatchObject({ taskId: coding.taskId, seatId: coding.seatId });
+      expect(resumed.runId).toBeTruthy();
+      expect(resumed.runId).not.toBe(coding.runId);
+      expect((await f.context(resumed)).stage.reworkHistory[0].rejection.note).toBe(input.note);
+      await f.finish();
+      await f.accept();
+    } finally {
+      external.cancel.mockReset();
+    }
+  }, 30000);
   it.each(["automatic_rework", "pause"] as const)("handles normal code review rejection with %s and preserves the original coding seats", async policy => {
     const f = await fixture("code-review-" + policy, {
       codingRejection: policy
@@ -893,7 +1142,8 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
   }, 30000);
   it("passes QA defects to the original development/review/QA seats and accepts only the repaired build", async () => {
     const f = await fixture("qa-repair", {
-      repair: true
+      repair: true,
+      fromAnalysisPublication: true,
     });
     // Drive the complete normal prefix, stopping at the real QA callback.
     for (let i = 0; i < 30; i++) {
@@ -952,7 +1202,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       }
     });
     await f.tick();
-    expect((await f.flow()).state).toBe("blocked");
+    expect((await f.flow()).stages.find(s => s.taskId === qa.taskId)?.branchBlocked).toBe(true);
     const invalidReplacement = await request(f.app()).post(f.base + `/${f.id}/repair`).send({
       expectedReceiptDigest: (await f.flow()).stages.find(s => s.taskId === qa.taskId)!.receiptDigest,
       defectKey: "NEW-1",
@@ -964,6 +1214,17 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
     });
     expect(invalidReplacement.status, invalidReplacement.text).toBe(409);
     expect(invalidReplacement.body.error).toContain("复用");
+    const blocked = await f.flow();
+    const failed = blocked.stages.find(stage => stage.taskId === qa.taskId)!;
+    const otherTest = { ...failed, taskId: randomUUID(), jiraKey: "SIM-999", seatId: f.seats.get("qa-review")!.id };
+    const stages = [...blocked.stages, otherTest];
+    await db.update(deliveryWorkflows).set({ stages }).where(eq(deliveryWorkflows.id, f.id));
+    await expect(startDeliveryRepair(db, f.companyId, "local-board", f.id, {
+      expectedReceiptDigest: failed.receiptDigest!, defectKey: "SIM-3", reviewKey: "SIM-5", retestKey: failed.jiraKey!,
+      developmentSeatId: f.seats.get("dev-a")!.id, reviewSeatId: f.seats.get("reviewer")!.id, qaSeatId: failed.seatId,
+    }, true)).rejects.toThrow("原回归测试席位未获自动返工授权");
+    expect((await f.flow()).stages).toEqual(stages);
+    await db.update(deliveryWorkflows).set({ stages: blocked.stages }).where(eq(deliveryWorkflows.id, f.id));
     for (let i = 0; i < 7; i++) await f.tick();
     let flow = await f.flow();
     expect(flow.state, flow.message ?? "").toBe("active");

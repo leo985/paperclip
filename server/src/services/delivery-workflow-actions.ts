@@ -1,8 +1,9 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { deliveryWorkflows, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { analysisExecutions, deliveryWorkflows, type Db } from "@paperclipai/db";
 import {
   deliveryRecordLabel,
   deliveryReviewDigest,
+  seatReviewResultPassed,
   type DeliveryWorkflowAction,
   type DeliveryWorkflowInbox,
 } from "@paperclipai/shared";
@@ -66,8 +67,13 @@ export function deliveryWorkflowActions(flow: Flow): DeliveryWorkflowAction[] {
   // A rejected result is being withdrawn/reworked: old-version decisions must disappear.
   const rejected = flow.stages.filter(stage => stage.review?.decision === "reject");
   if (!flow.config?.entryScope && rejected.length) return actions;
-  for (const stage of flow.stages.filter(candidate => candidate.branchBlocked))
-    add("recovery", flow.createdBy, stage.message ?? "主工单节点已暂停，请核对恢复条件", "核对节点恢复条件", stage);
+  for (const stage of flow.stages.filter(candidate => candidate.branchBlocked)) {
+    if (stage.automaticRepair?.status === "blocked") {
+      add("recovery", flow.createdBy, stage.automaticRepair.message ?? "自动返工受阻，请核对测试报告", "核对自动返工", stage);
+    } else {
+      add("recovery", flow.createdBy, stage.message ?? "主工单节点已暂停，请核对恢复条件", "核对节点恢复条件", stage);
+    }
+  }
   for (const stage of readyDeliveryStages(flow.stages)) {
     if (rejected.some(candidate => !candidate.branchBlocked && candidate.parentKey === stage.parentKey)) continue;
     // Analysis uses its existing publication/question inbox, avoiding duplicate actions.
@@ -86,6 +92,11 @@ export function deliveryWorkflowActions(flow: Flow): DeliveryWorkflowAction[] {
       continue;
     }
     if (stage.state !== "review" || stage.review || !deliveryReviewDigest(stage)) continue;
+    if (stage.seatReviewConfirmation) {
+      if (seatReviewResultPassed(stage))
+        add("review", stage.reviewerUserId, "席位已提交当前版本评审结果，等待人工确认", "确认席位评审结果", stage);
+      continue;
+    }
     if (stage.historicalVerification) {
       add("review", stage.reviewerUserId, stage.message ?? "核对正式来源的交付结果", "核验历史交付", stage);
       continue;
@@ -115,14 +126,40 @@ export async function readDeliveryWorkflowInbox(
   const flows = await db.select().from(deliveryWorkflows).where(and(
     eq(deliveryWorkflows.companyId, companyId),
     inArray(deliveryWorkflows.state, ["active", "blocked", "acceptance"]),
+    companyScope ? undefined : or(
+      sql`${deliveryWorkflows.stages} @> ${JSON.stringify([{ ownerUserId: userId }])}::jsonb`,
+      sql`${deliveryWorkflows.stages} @> ${JSON.stringify([{ reviewerUserId: userId }])}::jsonb`,
+      manager ? eq(deliveryWorkflows.createdBy, userId) : undefined,
+    ),
   ));
-  const visible = flows.filter(flow => companyScope || deliveryWorkflowParticipant(flow, userId) || (manager && flow.createdBy === userId));
+  const analysisStartBlockers = companyScope && manager ? await db.select({
+    taskId: analysisExecutions.id,
+    projectId: analysisExecutions.projectId,
+    title: analysisExecutions.title,
+    reason: sql<string>`${analysisExecutions.publication}->'deliveryStart'->>'message'`,
+    createdAt: sql<string>`${analysisExecutions.publication}->>'verifiedAt'`,
+  }).from(analysisExecutions).where(and(
+    eq(analysisExecutions.companyId, companyId),
+    eq(analysisExecutions.state, "published"),
+    sql`(${analysisExecutions.publication}->'deliveryStart'->>'state' in ('pending', 'needs_admin')
+      or (${analysisExecutions.publication}->'deliveryStart'->>'state' = 'stopped' and
+          ${analysisExecutions.publication}->'deliveryStart'->>'message' in
+          ('发布人的交付管理权限已失效，请由管理员启动', '缺少当前条目的正式分析交付依据', '当前条目没有待席位自动执行的设计单')))`,
+    sql`${analysisExecutions.publication}->'deliveryStart'->>'message' is not null`,
+    sql`not exists (
+      select 1 from analysis_executions newer
+      where newer.company_id = ${analysisExecutions.companyId} and newer.project_id = ${analysisExecutions.projectId}
+        and newer.demand_no = ${analysisExecutions.demandNo}
+        and (newer.created_at, newer.revision, newer.id) > (${analysisExecutions.createdAt}, ${analysisExecutions.revision}, ${analysisExecutions.id})
+    )`,
+  )).orderBy(desc(analysisExecutions.createdAt), desc(analysisExecutions.id)) : undefined;
   return {
-    managedTaskIds: visible.flatMap(flow => flow.stages.map(stage => stage.taskId)),
-    actions: visible.flatMap(deliveryWorkflowActions).filter(action =>
+    managedTaskIds: flows.flatMap(flow => flow.stages.map(stage => stage.taskId)),
+    actions: flows.flatMap(deliveryWorkflowActions).filter(action =>
       (companyScope || action.ownerUserId === userId) &&
       (manager || !["accept", "recovery"].includes(action.kind)),
     ),
+    ...(analysisStartBlockers ? { analysisStartBlockers } : {}),
   };
 }
 

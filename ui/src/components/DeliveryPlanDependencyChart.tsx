@@ -54,14 +54,14 @@ function executionStatus(stage: NonNullable<ReturnType<PlanExecutionStages["get"
 }
 
 function placeNodes(nodes: PlanNode[], afterParentKey?: string) {
-  const taskKeys = new Set(nodes.map(node => node.jiraKey ?? "analysis"));
+  const taskKeys = new Set(nodes.map(node => node.extensionNodeKey ?? node.jiraKey ?? "analysis"));
   const externalKeys = new Set(nodes.flatMap(node => node.dependsOn.filter(key => !taskKeys.has(key))));
   if (afterParentKey) externalKeys.add(afterParentKey);
   const columns = new Map<string, number>();
   const external = [...externalKeys].map<{ key: string; dependencies: string[]; task: null }>(key =>
     ({ key, dependencies: [], task: null }));
   const tasks = nodes.map(task => ({
-    key: task.jiraKey ?? "analysis",
+    key: task.extensionNodeKey ?? task.jiraKey ?? "analysis",
     task,
     dependencies: afterParentKey && !task.dependsOn.some(key => taskKeys.has(key))
       ? [...new Set([...task.dependsOn, afterParentKey])]
@@ -95,7 +95,10 @@ export function DeliveryPlanDependencyChart({
   const columns = Math.max(...placed.map(node => node.column)) + 1;
   const selected = selectedKey ? byKey.get(selectedKey) : undefined;
   const successors = selected ? placed.filter(node => node.dependencies.includes(selected.key)) : [];
-  const label = (key: string) => key === "analysis" ? "需求分析" : key;
+  const label = (key: string) => {
+    const task = byKey.get(key)?.task;
+    return task?.extensionNodeKey ? task.title : key === "analysis" ? "需求分析" : key;
+  };
 
   return (
     <figure className="space-y-2">
@@ -153,7 +156,7 @@ export function DeliveryPlanDependencyChart({
             const status = runningStage ? executionStatus(runningStage, workflowState)
               : task || rawStatus ? planStatus(task, rawStatus, !!date?.done && !date.cancelled) : null;
             const type = task
-              ? issue?.type || DELIVERY_STAGE_LABELS[task.stage]
+              ? task.extensionNodeKey ? "独立办理" : issue?.type || DELIVERY_STAGE_LABELS[task.stage]
               : key === "analysis" ? "条目共享环节" : "前置主工单";
             const dateLabel = date?.deadlineSource === "main" ? "主单排期"
               : date?.deadlineSource === "demand" ? "条目期望" : "期望结束";
@@ -168,7 +171,7 @@ export function DeliveryPlanDependencyChart({
                 onClick={() => setSelectedKey(selected?.key === key ? null : key)}
               >
                 <span className="flex w-full items-baseline gap-1">
-                  <span className={key === "analysis" ? "shrink-0 font-medium" : "shrink-0 font-mono font-medium"}>{label(key)}</span>
+                  <span className={task?.extensionNodeKey ? "truncate font-medium" : key === "analysis" ? "shrink-0 font-medium" : "shrink-0 font-mono font-medium"}>{label(key)}</span>
                   <span className="truncate text-muted-foreground">{type}</span>
                 </span>
                 {status && (

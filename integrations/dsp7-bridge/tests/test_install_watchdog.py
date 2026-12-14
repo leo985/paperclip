@@ -34,6 +34,39 @@ class InstallWatchdogTests(unittest.TestCase):
         self.stack.enter_context(patch.object(Path, 'home', return_value=self.home))
         self.stack.enter_context(patch.object(installer, 'config_path', return_value=self.config))
 
+    def doctor_settings(self, config=None):
+        (self.directory / 'settings.json').write_text(json.dumps({
+            'config': str(config or self.config), 'bridge': str(self.root)}))
+
+    def test_online_doctor_repairs_then_reports_last_repair(self):
+        from seat_control import online_doctor
+        self.doctor_settings()
+        bridge = SimpleNamespace(config_path=self.config, cfg={'database': str(self.home / 'db')})
+        state = {}
+        self.assertIn('已修复', online_doctor(bridge, state)['message'])
+        for source, dest in [('seat_watchdog.py', 'watchdog.py'), ('seat_remote_upgrade.py', 'remote_upgrade.py')]:
+            self.assertEqual((self.directory / dest).read_bytes(), (self.root / source).read_bytes())
+        result = online_doctor(bridge, state)
+        self.assertEqual(result['status'], 'pass')
+        self.assertIn('最近修复', result['message'])
+
+    def test_online_doctor_preserves_conflicts_and_respects_offline(self):
+        inspect = lambda: installer.inspect_and_repair_helpers(self.config, self.root, self.home)[0]
+        self.doctor_settings(self.home / 'another.json')
+        self.assertEqual(inspect(), 'manual')
+        self.doctor_settings()
+        (self.home / 'seat-offline.json').touch()
+        self.assertEqual(inspect(), 'waiting')
+        (self.home / 'seat-offline.json').unlink()
+        target = self.directory / 'remote_upgrade.py'
+        target.write_text('existing')
+        self.assertEqual(inspect(), 'manual')
+        self.assertEqual(target.read_text(), 'existing')
+        target.unlink()
+        target.symlink_to(self.home / 'missing')
+        self.assertEqual(inspect(), 'manual')
+        self.assertFalse((self.directory / 'watchdog.py').exists())
+
     def test_service_install_includes_watchdog_after_watcher_verification(self):
         events = []
         with patch.object(sys, 'platform', 'win32'), patch.dict(os.environ, PAPERCLIP_SEAT_WATCHDOG_RECOVERY='0'), \

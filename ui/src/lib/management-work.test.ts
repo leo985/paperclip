@@ -11,7 +11,7 @@ function seat(overrides: Partial<RegisteredSeat> = {}): RegisteredSeat {
     agentId: "seat-1", name: "研发电脑", online: true, isMine: true, usable: true,
     owner: { id: "user-1", name: "研发负责人", email: "dev@example.com" },
     runtime: { revision: 1 } as RegisteredSeat["runtime"],
-    dispatch: { enabled: true, projectId: "project-1", workspaceId: "workspace-1", jiraPatConfigured: true, readyStatuses: ["开发中"], issueTypes: ["编码"] } as RegisteredSeat["dispatch"],
+    dispatch: { enabled: true, projectId: "project-1", jiraPatConfigured: true, readyStatuses: ["开发中"], issueTypes: ["编码"] } as RegisteredSeat["dispatch"],
     presence: { state: "idle", activeTaskId: null, checks: [], alerts: [], tasks: [{ taskId: issue.id, jiraKey: "DEV-1", status: "in_progress", mode: "formal", ready: true, automatic: true, stoppedRunId: "old-run" }] } as unknown as RegisteredSeat["presence"],
     ...overrides,
   } as RegisteredSeat;
@@ -75,6 +75,8 @@ describe("shared management conclusions", () => {
     const value = seat({ dispatch: null });
     expect(seatReadiness(value).ready).toBe(false); expect(seatReadiness(value).reasons).toContain("平台接单规则未启用");
     expect(seatReadiness(seat()).ready).toBe(true);
+    const noProject = seat({ dispatch: { ...seat().dispatch!, projectId: "" } });
+    expect(seatReadiness(noProject).reasons).toContain("请在接单设置中选择平台项目");
     const paused = seat(); paused.presence = { ...paused.presence!, acceptingWork: false };
     expect(seatReadiness(paused).ready).toBe(false);
   });

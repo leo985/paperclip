@@ -66,6 +66,10 @@ describe("isSecretSensitiveHttpRequest", () => {
     }
     expect(isSecretSensitiveHttpRequest("POST", "/api/agents/s/analysis-runs/r/context")).toBe(false);
   });
+  it("protects the credentials submitted to the member password reset route", () => {
+    expect(isSecretSensitiveHttpRequest("POST", "/api/companies/company/members/member/reset-password")).toBe(true);
+  });
+
   it("protects seat Qingzhou credentials on configuration and login-check failures", () => {
     for (const method of ["GET", "PUT", "POST", "DELETE"]) {
       expect(isSecretSensitiveHttpRequest(method, "/api/companies/c/dsp7-seats/s/qingzhou-account")).toBe(true);

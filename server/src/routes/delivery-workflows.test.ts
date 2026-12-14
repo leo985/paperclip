@@ -1,5 +1,6 @@
+import { pluginRegistryService } from "../services/plugin-registry.js";
 import { deliveryChainAdmission } from "../services/delivery-chain-admission.js";
-import { prepareDeliveryRework } from "../services/delivery-rework.js";
+import { deliveryReworkScope, prepareDeliveryRework, reopenDeliveryStages } from "../services/delivery-rework.js";
 import { deliveryTemplateRoutes } from "./delivery-templates.js";
 import { randomUUID, createHash } from "node:crypto";
 import express from "express";
@@ -8,14 +9,18 @@ import { afterAll, beforeAll, describe, it, expect, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   createDb,
+  activityLog,
   companies,
   projects,
   agents,
   deliverySnapshots,
   deliveryWorkflows,
+  plugins,
+  deliveryExtensionRuns,
   deliveryWorkflowTemplates,
   analysisExecutions,
   heartbeatRuns,
+  issueRecoveryActions,
   seatExecutionPermits,
   issues,
   type Db,
@@ -52,6 +57,10 @@ vi.mock("../services/delivery-repair-jira.js",async original=>({
   }),
 }));
 import { deliveryWorkflowRoutes } from "./delivery-workflows.js";
+import { sweepDeliveryExtensions } from "../services/delivery-extension-runs.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { seatOccupancy } from "../services/seat-concurrency.js";
+import { seatRunControl } from "../services/seat-run-control.js";
 import {
   reconcileDeliveryWorkflow,
   assertDeliveryRun,
@@ -396,10 +405,11 @@ const support = await getEmbeddedPostgresTestSupport();
             .send(config)
         ).status,
       ).toBe(403);
-      const created = await request(app()).post(base).send(config);
+      const withoutEnvironment = { ...config, environmentReference: "" };
+      const created = await request(app()).post(base).send(withoutEnvironment);
       expect(created.status, JSON.stringify(created.body)).toBe(201);
       const id = created.body.id;
-      const again = await request(app()).post(base).send(config);
+      const again = await request(app()).post(base).send(withoutEnvironment);
       expect(again.status, JSON.stringify(again.body)).toBe(201);
       expect(again.body.id).toBe(id);
       expect((await flow(id)).stages).toHaveLength(5);
@@ -529,14 +539,25 @@ const support = await getEmbeddedPostgresTestSupport();
                 })
             ).status,
           ).toBe(200);
+          const question = {
+            ...machine,
+            text: "确认本次设计范围？",
+            digest: "d".repeat(64),
+          };
+          const lookup = await request(app(true))
+            .post(cb + "/question")
+            .send({ ...question, awaitReceipt: true });
+          expect(lookup.body.answer).toBe("按当前需求");
+          const awaiting = (await flow(id)).stages.find((stage) => stage.taskId === s.taskId)!;
+          expect(awaiting.state).toBe("waiting");
+          expect(awaiting.question?.receivedByRunId).toBeNull();
           const q = await request(app(true))
             .post(cb + "/question")
-            .send({
-              ...machine,
-              text: "确认本次设计范围？",
-              digest: "d".repeat(64),
-            });
+            .send({ ...question, received: true });
           expect(q.body.answer).toBe("按当前需求");
+          const resumed = (await flow(id)).stages.find((stage) => stage.taskId === s.taskId)!;
+          expect(resumed.state).toBe("running");
+          expect(resumed.question?.receivedByRunId).toBe(s.runId);
         }
         const receipt: DeliveryStageReceipt = {
           protocolVersion: 1,
@@ -891,7 +912,7 @@ const support = await getEmbeddedPostgresTestSupport();
         .update(deliveryWorkflows)
         .set({ stages: original.stages })
         .where(eq(deliveryWorkflows.id, id));
-      for (let attempt = 1; attempt <= 3; attempt++) {
+      for (let attempt = 1; attempt <= 10; attempt++) {
         const response = await request(app())
           .post(base + "/" + id + "/retry")
           .send({});
@@ -916,8 +937,163 @@ const support = await getEmbeddedPostgresTestSupport();
             .send({})
         ).status,
       ).toBe(409);
-      expect((await flow(id)).stages[1].resumeCount).toBe(3);
+      expect((await flow(id)).stages[1].resumeCount).toBe(10);
       expect(wakes.call.mock.calls.length).toBe(before);
+    });
+    it("only recovers a failed preparation without a stop proof when no execution could have started", async () => {
+      const { id, nextSnapshot } = await freshCase(21);
+      const original = await flow(id);
+      const stage = original.stages[1];
+      const runId = randomUUID();
+      stage.state = "interrupted";
+      stage.runId = runId;
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId: c, agentId: stage.seatId, status: "failed", errorCode: "setup_failed",
+        executionStage: "preparing", finishedAt: new Date(), processPid: 321,
+        contextSnapshot: { issueId: stage.taskId, deliveryWorkflowId: id, deliveryDispatchId: stage.dispatchId },
+      });
+      await db.update(deliveryWorkflows).set({ stages: original.stages }).where(eq(deliveryWorkflows.id, id));
+      const retry = () => request(app()).post(base + "/" + id + "/retry").send({ taskId: stage.taskId });
+      const taskContext = () => request(app()).get(base + "/for-task/" + stage.taskId).expect(200);
+      const workflowList = () => request(app()).get(base + "?snapshotId=" + nextSnapshot).expect(200);
+      expect((await taskContext()).body).toMatchObject({ canRecover: true, stage: { recoveryStatus: "awaiting_stop" } });
+      expect((await retry()).status).toBe(409);
+      await db.update(heartbeatRuns).set({ processPid: null }).where(eq(heartbeatRuns.id, runId));
+      await db.insert(seatExecutionPermits).values({
+        companyId: c, agentId: stage.seatId, taskId: stage.taskId, runId, machineId: mid,
+        leaseHash: "retry-proof-fixture", expiresAt: new Date(),
+      });
+      expect((await retry()).status).toBe(409);
+      expect((await flow(id)).stages[1].runId).toBe(runId);
+      expect((await workflowList()).body[0].stages[1].recoveryStatus).toBe("awaiting_stop");
+      await db.update(seatExecutionPermits).set({ treeStopVerifiedAt: new Date() }).where(eq(seatExecutionPermits.runId, runId));
+      expect((await taskContext()).body.stage.recoveryStatus).toBe("ready");
+      expect((await workflowList()).body[0].stages[1].recoveryStatus).toBe("ready");
+      await db.delete(seatExecutionPermits).where(eq(seatExecutionPermits.runId, runId));
+      const response = await retry();
+      expect(response.status, response.text).toBe(200);
+      expect((await flow(id)).stages[1]).toMatchObject({ state: "pending", runId: null, resumeCount: 1 });
+    });
+    it("accepts an audited offline stop confirmation for the exact interrupted run before a separate retry", async () => {
+      const { id } = await freshCase(25);
+      const original = await flow(id);
+      const stage = original.stages[1];
+      const runId = randomUUID();
+      stage.state = "interrupted";
+      stage.runId = runId;
+      const contextSnapshot = { issueId: stage.taskId, deliveryWorkflowId: id, deliveryDispatchId: stage.dispatchId };
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId: c, agentId: stage.seatId, status: "timed_out", finishedAt: new Date(), contextSnapshot,
+      });
+      await db.insert(seatExecutionPermits).values({
+        companyId: c, agentId: stage.seatId, taskId: stage.taskId, runId, machineId: mid,
+        leaseHash: "manual-stop-fixture", expiresAt: new Date(),
+      });
+      await db.update(deliveryWorkflows).set({ stages: original.stages }).where(eq(deliveryWorkflows.id, id));
+      const [seat] = await db.select().from(agents).where(eq(agents.id, stage.seatId));
+      const offlineSeat = { ...seat, adapterConfig: { ...seat.adapterConfig, dsp7SeatPresence: {} } };
+      await db.update(agents).set({ adapterConfig: offlineSeat.adapterConfig }).where(eq(agents.id, stage.seatId));
+      try {
+        const url = base + "/" + id + "/confirm-stop";
+        const data = { taskId: stage.taskId, runId, confirmed: true };
+        const projection = () => request(app()).get(base + "/for-task/" + stage.taskId).expect(200);
+        const retry = () => request(app()).post(base + "/" + id + "/retry").send({ taskId: stage.taskId });
+        expect((await projection()).body.stage).toMatchObject({ recoveryStatus: "awaiting_stop", recoveryManualStopRunId: runId });
+        expect((await seatOccupancy(db, offlineSeat)).taskIds).toContain(stage.taskId);
+        await retry().expect(409);
+        await request(app(false, "local-board", c, false)).post(url).send(data).expect(403);
+        await request(app()).post(url).send({ ...data, confirmed: false }).expect(400);
+        await request(app()).post(url).send({ ...data, runId: randomUUID() }).expect(409);
+        const activeRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id: activeRunId, companyId: c, agentId: stage.seatId, status: "running", contextSnapshot,
+        });
+        await request(app()).post(url).send(data).expect(409);
+        await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, activeRunId));
+        const before = wakes.call.mock.calls.length;
+        await request(app()).post(url).send(data).expect(200);
+        await request(app()).post(url).send(data).expect(200);
+        expect(wakes.call.mock.calls.length).toBe(before);
+        expect((await flow(id)).stages[1]).toMatchObject({ state: "interrupted", runId });
+        expect((await projection()).body.stage).toMatchObject({ recoveryStatus: "ready", recoveryManuallyConfirmedRunId: runId });
+        expect((await seatOccupancy(db, offlineSeat)).taskIds).not.toContain(stage.taskId);
+        const [permit] = await db.select().from(seatExecutionPermits).where(eq(seatExecutionPermits.runId, runId));
+        expect(permit.revokedAt).toBeInstanceOf(Date);
+        expect(permit.treeStopVerifiedAt).toBeNull();
+        expect(permit.processExitObservedAt).toBeNull();
+        expect((await seatRunControl(db, c, runId)).stopStatus).toBe("manually_confirmed");
+        const events = await db.select().from(activityLog).where(eq(activityLog.runId, runId));
+        expect(events).toMatchObject([{
+          action: "delivery.stage.stop_confirmed", actorId: "local-board", agentId: stage.seatId,
+          details: { workflowId: id, taskId: stage.taskId, dispatchId: stage.dispatchId, actionOutcome: "unknown" },
+        }]);
+        await retry().expect(200);
+        expect((await flow(id)).stages[1]).toMatchObject({ state: "pending", runId: null, resumeCount: 1 });
+        await request(app()).post(url).send(data).expect(409);
+      } finally {
+        await db.update(agents).set({ adapterConfig: seat.adapterConfig }).where(eq(agents.id, stage.seatId));
+      }
+    });
+    it("reconciles a blocked delivery retry on its original node without spending another attempt", async () => {
+      const { id, nextSnapshot } = await freshCase(31);
+      const original = await flow(id);
+      original.stages[0].state = "done";
+      const stage = original.stages[1];
+      const runId = randomUUID();
+      const previousDispatchId = stage.dispatchId;
+      stage.state = "queued";
+      stage.runId = null;
+      stage.resumeCount = 3;
+      stage.dispatchId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId: c, agentId: stage.seatId, status: "cancelled", finishedAt: new Date(),
+        contextSnapshot: { issueId: stage.taskId, deliveryWorkflowId: id, deliveryDispatchId: previousDispatchId },
+      });
+      const [action] = await db.insert(issueRecoveryActions).values({
+        companyId: c, sourceIssueId: stage.taskId, kind: "execution_recovery", status: "resolved",
+        cause: "legacy_execution_requires_reconciliation", fingerprint: runId, nextAction: "核验旧运行",
+        evidence: { runId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } },
+      }).returning();
+      await db.insert(seatExecutionPermits).values({
+        companyId: c, agentId: stage.seatId, taskId: stage.taskId, runId, machineId: mid,
+        leaseHash: "delivery-reconciliation-proof", expiresAt: new Date(),
+      });
+      await db.update(deliveryWorkflows).set({ stages: original.stages }).where(eq(deliveryWorkflows.id, id));
+      const retry = (oldRun: string) => request(app()).post(base + "/" + id + "/retry").send({
+        taskId: stage.taskId, reconciliation: { runId: oldRun, outcomeEvidence: "已检查 Jira 变更历史、附件和代码仓库，旧运行没有产生业务写入。" },
+      });
+      const context = () => request(app()).get(base + "/for-task/" + stage.taskId).expect(200);
+      expect((await context()).body.stage.recoveryStatus).toBe("reconciliation_required");
+      expect((await context()).body.stage.recoveryReconciliationRunId).toBeUndefined();
+      await retry(runId).expect(409);
+      await db.update(seatExecutionPermits).set({ treeStopVerifiedAt: new Date() }).where(eq(seatExecutionPermits.runId, runId));
+      const list = await request(app()).get(base + "?snapshotId=" + nextSnapshot).expect(200);
+      expect(list.body[0].stages[1]).toMatchObject({ recoveryStatus: "reconciliation_required", recoveryReconciliationRunId: runId });
+      await retry(randomUUID()).expect(409);
+      const before = wakes.call.mock.calls.length;
+      await reconcileDeliveryWorkflow(db, id);
+      expect(wakes.call.mock.calls.length).toBe(before);
+      const result = await retry(runId);
+      expect(result.status, result.text).toBe(200);
+      const recovered = (await flow(id)).stages[1];
+      expect(recovered).toMatchObject({ taskId: stage.taskId, seatId: stage.seatId, state: "pending", runId: null, resumeCount: 3 });
+      expect(recovered.dispatchId).toBe(stage.dispatchId);
+      const [resolved] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+      expect(resolved.evidence).toMatchObject({
+        continuationDelivery: "delegated",
+        continuationDeliveryOwner: { kind: "delivery_workflow", workflowId: id, dispatchId: recovered.dispatchId },
+        executionReconciliation: { runId, actionOutcome: "not_performed" },
+      });
+      await retry(runId).expect(409);
+      expect((await flow(id)).stages[1].resumeCount).toBe(3);
+      await reconcileDeliveryWorkflow(db, id);
+      const resumed = await flow(id);
+      expect(resumed.stages[1].runId, resumed.message ?? undefined).toBeTruthy();
+      expect(wakes.call).toHaveBeenLastCalledWith(stage.seatId, expect.objectContaining({
+        contextSnapshot: expect.objectContaining({ deliveryWorkflowId: id, deliveryDispatchId: recovered.dispatchId }),
+      }));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, resumed.stages[1].runId!));
     });
     it("preserves offline queues and blocks automatic advancement when a newer source fingerprint arrives", async () => {
       const { id, nextPlan } = await freshCase(2),
@@ -1404,7 +1580,206 @@ const support = await getEmbeddedPostgresTestSupport();
       }
       await reconcileDeliveryWorkflow(db,id);expect((await flow(id)).state).toBe("acceptance");expect(wakes.call.mock.calls.length).toBe(before);
     },30000);
-    it("executes a fully human chain without Harness seats and binds manual handoffs and test results",async()=>{
+    it("pins a project plugin, persists and retries its check and revalidates the signature after revocation", async () => {
+      const projectId = randomUUID(), snap = randomUUID();
+      await db.insert(projects).values({ id: projectId, companyId: c, name: "Extension pilot" });
+      const digest = "sha256:" + "c".repeat(64);
+      const manifest = {
+        id: "example.delivery-pilot", version: "1.0.0", apiVersion: 1 as const,
+        displayName: "Pilot", description: "Check a tested artifact", author: "Paperclip",
+        categories: ["automation" as const], capabilities: ["delivery.checks.provide" as const],
+        entrypoints: { worker: "dist/worker.js" },
+        deliveryExtensions: [{ key: "scan", kind: "check" as const, protocolVersion: 1 as const,
+          anchors: ["beforeAcceptance"] as ["beforeAcceptance"], inputContract: "build-artifact/v1" as const, configSchema: {type: "object"} }],
+      };
+      const [pilotPlugin] = await db.insert(plugins).values({ pluginKey: manifest.id, packageName: "test-delivery-plugin", version: manifest.version,
+        apiVersion: 1, manifestJson: manifest, status: "ready", deliveryArtifactDigest: digest }).returning();
+      const templates = `/companies/${c}/delivery-templates`;
+      const grant = { pluginId: manifest.id, contributionKey: "scan", projectId, enabled: true, digest, expectedRevision: 0 };
+      const definition = structuredClone(DEFAULT_DELIVERY_TEMPLATE);
+      Object.values(definition.stages).forEach(stage => {stage.enabled = false;});
+      definition.stages["functional-test"] = { enabled: true, entryChecks: ["title"], workExecution: "human",
+        workExecutorUserId: "local-board", start: "automatic", review: "none" };
+      definition.extensions = [{ bindingId: "release", pluginId: manifest.id, contributionKey: "scan", kind: "check",
+        anchor: "beforeAcceptance", scope: "workflow", config: {} }];
+      const publish = () => request(app()).post(templates).send({ projectId, expectedRevision: 0, definition });
+      await publish().expect(409);
+      await request(app(false, "reader", c, false)).post(templates + "/extension-grants").send(grant).expect(403);
+      await request(app()).post(templates + "/extension-grants").send(grant).expect(200);
+      await request(app()).post(templates + "/extension-grants").send(grant).expect(409);
+      definition.stages.design.enabled = true;
+      definition.stages["functional-test"].enabled = false;
+      await publish().expect(409);
+      definition.stages.design.enabled = false;
+      definition.stages["functional-test"].enabled = true;
+      const published = await publish().expect(201);
+      expect(published.body.definition.extensions[0].pin).toEqual({ version: manifest.version, digest });
+      await db.update(plugins).set({status: "disabled"}).where(eq(plugins.id, pilotPlugin.id));
+      const offline = await request(app()).get(templates + "/extensions").query({projectId}).expect(200);
+      expect(offline.body).toContainEqual(expect.objectContaining({pluginId: manifest.id, enabled: true, available: false}));
+      await db.update(plugins).set({status: "ready"}).where(eq(plugins.id, pilotPlugin.id));
+      const source = { ...plan, demandNo: "EXT-100", items: [{ ...plan.items[0], key: "EXT-1", type: "功能测试", parentKey: "EXT-100" }] };
+      await db.insert(deliverySnapshots).values({ id: snap, companyId: c, projectId, sourceOrigin: "https://proj.fingard.com:1888",
+        demandNo: source.demandNo, fingerprint, collectedAt: new Date(), createdByUserId: "local-board", plan: source });
+      const startPayload = { ...config, requestId: randomUUID(), snapshotId: snap,
+        analysisSeatId: "", developmentSeatId: "", qaSeatId: "", testExecutionKey: "EXT-1" };
+      const started = await request(app()).post(base).send(startPayload);
+      expect(started.status, started.text).toBe(201);
+      const id = started.body.id;
+      await reconcileDeliveryWorkflow(db, id);
+      const [stage] = (await flow(id)).stages;
+      await request(app()).post(base + "/" + id + "/review").send({
+        taskId: stage.taskId, digest: stage.inputDigest, decision: "approve", reference: "https://jira.example/browse/EXT-1",
+        note: "核验被测版本", manualDelivery: { version: "release-2", artifactReferences: ["https://ci.example/build/2"],
+          testResults: {total: 1, passed: 1, failed: 0, blocked: 0, skipped: 0} },
+      }).expect(200);
+      const accept = (hash: string) => request(app()).post(base + "/" + id + "/accept").send({note: "正式验收", fingerprint: hash});
+      await Promise.all([reconcileDeliveryWorkflow(db, id), reconcileDeliveryWorkflow(db, id)]);
+      await accept(fingerprint).expect(409);
+      const url = base + "/" + id + "/extensions";
+      const queued = await request(app()).get(url).expect(200);
+      expect(queued.body).toHaveLength(1);
+      const run = queued.body[0];
+      expect(run).toMatchObject({ state: "queued", version: "release-2" });
+      const result = (passed: boolean, version = "release-2") => ({ status: passed ? "passed" : "failed", observedVersion: version,
+        summary: "scan", evidence: [{source: "ci", objectId: "report", version: "report-r1", artifactVersion: version, observedAt: new Date().toISOString()}] });
+      const call = vi.fn().mockResolvedValueOnce(result(false)).mockResolvedValue(result(true));
+      const manager = { getWorker: () => ({status: "running", deliveryArtifactDigest: digest, call}) } as unknown as PluginWorkerManager;
+      await Promise.all([sweepDeliveryExtensions(db, manager), sweepDeliveryExtensions(db, manager)]);
+      expect(call).toHaveBeenCalledTimes(1);
+      const retry = {expectedInputDigest: run.inputDigest, requestId: randomUUID(), reason: "重新核对报告"};
+      await request(app()).post(url + "/" + run.id + "/retry").send(retry).expect(200);
+      await request(app()).post(url + "/" + run.id + "/retry").send(retry).expect(200);
+      await sweepDeliveryExtensions(db, manager);
+      await reconcileDeliveryWorkflow(db, id);
+      const ready = await flow(id);
+      expect(ready.state).toBe("acceptance");
+      const signature = ready.config.extensionAcceptanceDigest!;
+      const replay = await request(app()).post(base).send(startPayload).expect(201);
+      expect(replay.body.id).toBe(id);
+      await request(app()).post(base).send({ ...startPayload, testExecutionKey: "EXT-2" }).expect(409);
+      // An older host writes an acceptance with no extension signature.
+      await expect(db.update(deliveryWorkflows).set({state: "completed", acceptance: {
+        by: "local-board", at: new Date().toISOString(), reference: "#delivery-workflow", note: "legacy",
+      }}).where(eq(deliveryWorkflows.id, id))).rejects.toThrow();
+      await accept(fingerprint).expect(409);
+      await request(app()).post(templates + "/extension-grants").send({ ...grant, enabled: false, expectedRevision: 1 }).expect(200);
+      await accept(signature).expect(409);
+      await reconcileDeliveryWorkflow(db, id);
+      expect((await flow(id)).state).toBe("active");
+      await request(app()).post(templates + "/extension-grants").send({ ...grant, expectedRevision: 2 }).expect(200);
+      await reconcileDeliveryWorkflow(db, id);
+      await sweepDeliveryExtensions(db, manager);
+      await reconcileDeliveryWorkflow(db, id);
+      const renewed = (await flow(id)).config.extensionAcceptanceDigest!;
+      expect(renewed).not.toBe(signature);
+      await accept(signature).expect(409);
+      const reworked = await flow(id);
+      reworked.stages[0].manualDelivery!.version = "release-3";
+      await db.update(deliveryWorkflows).set({stages: reworked.stages}).where(eq(deliveryWorkflows.id, id));
+      await accept(renewed).expect(409);
+      await reconcileDeliveryWorkflow(db, id);
+      await reconcileDeliveryWorkflow(db, id);
+      let release!: () => void;
+      let entered!: () => void;
+      const inFlight = new Promise<void>(resolve => { entered = resolve; });
+      const finish = new Promise<void>(resolve => { release = resolve; });
+      call.mockImplementationOnce(async () => {
+        entered();
+        await finish;
+        return result(true, "release-3");
+      });
+      const sweep = sweepDeliveryExtensions(db, manager);
+      await inFlight;
+      try {
+        reworked.stages[0].manualDelivery!.version = "release-4";
+        await db.update(deliveryWorkflows).set({stages: reworked.stages}).where(eq(deliveryWorkflows.id, id));
+      } finally { release(); }
+      await sweep;
+      const changed = await request(app()).get(url).expect(200);
+      expect(changed.body.find((r: {version: string}) => r.version === "release-3").state).toBe("superseded");
+      await reconcileDeliveryWorkflow(db, id);
+      call.mockResolvedValueOnce(result(true, "release-4"));
+      await sweepDeliveryExtensions(db, manager);
+      await reconcileDeliveryWorkflow(db, id);
+      const previousProof = (await flow(id)).config.extensionAcceptanceDigest!;
+      await pluginRegistryService(db).upsertConfig(pilotPlugin.id, c, { companyId: c, configJson: { account: "production" } });
+      await accept(previousProof).expect(409);
+      await reconcileDeliveryWorkflow(db, id);
+      await reconcileDeliveryWorkflow(db, id);
+      call.mockResolvedValueOnce(result(true, "release-4"));
+      await sweepDeliveryExtensions(db, manager);
+      await reconcileDeliveryWorkflow(db, id);
+      await accept((await flow(id)).config.extensionAcceptanceDigest!).expect(200);
+      const history = await db.select().from(deliveryExtensionRuns).where(eq(deliveryExtensionRuns.workflowId, id));
+      expect(history).toHaveLength(7);
+      const audit = await db.select().from(activityLog).where(eq(activityLog.entityId, id));
+      const transitions = audit.filter(row => row.details?.runId === run.id);
+      for (const state of ["running", "failed", "superseded"]) {
+        expect(transitions.filter(row => row.action === "delivery.extension." + state))
+          .toMatchObject([{ details: { state } }]);
+      }
+      expect(history).toContainEqual(expect.objectContaining({ state: "superseded", message: "授权或插件版本不可用" }));
+    }, 30000);
+
+    it.each([false, true])("allows signing with missing optional evidence (provider ready: %s) and exposes eligible retries", async (providerReady) => {
+      const projectId = randomUUID();
+      await db.insert(projects).values({ id: projectId, companyId: c, name: "Optional reports" });
+      const demandNo = "EVID-100";
+      const [snapshot] = await db.insert(deliverySnapshots).values({ companyId: c, projectId, sourceOrigin: "https://proj.fingard.com:1888",
+        demandNo, fingerprint, collectedAt: new Date(), createdByUserId: "local-board", plan: { ...plan, demandNo } }).returning();
+      const definition = structuredClone(DEFAULT_DELIVERY_TEMPLATE);
+      definition.extensions = [{ bindingId: "report", pluginId: "example.retired-reporter", contributionKey: "report",
+        kind: "evidence", anchor: "beforeAcceptance", scope: "workflow", config: {},
+        pin: { version: "1.0.0", digest: "sha256:" + "d".repeat(64) } }];
+      const binding = definition.extensions[0];
+      if (providerReady) {
+        const manifest = { id: binding.pluginId, version: "1.0.0", apiVersion: 1 as const, displayName: "Reports",
+          description: "Optional CI reports", author: "Paperclip", categories: ["automation" as const],
+          capabilities: ["delivery.evidence.provide" as const], entrypoints: { worker: "worker.js" },
+          deliveryExtensions: [{ key: "report", kind: "evidence" as const, protocolVersion: 1 as const,
+            anchors: ["beforeAcceptance"] as ["beforeAcceptance"], inputContract: "build-artifact/v1" as const, configSchema: { type: "object" } }] };
+        await db.insert(plugins).values({ pluginKey: manifest.id, packageName: "optional-report", version: manifest.version,
+          apiVersion: 1, manifestJson: manifest, status: "ready", deliveryArtifactDigest: binding.pin!.digest });
+        await request(app()).post(`/companies/${c}/delivery-templates/extension-grants`).send({ pluginId: manifest.id,
+          contributionKey: "report", projectId, enabled: true, digest: binding.pin!.digest, expectedRevision: 0 }).expect(200);
+      }
+      const [instance] = await db.insert(deliveryWorkflows).values({ companyId: c, projectId, snapshotId: snapshot.id,
+        demandNo, fingerprint, requestId: randomUUID(), createdBy: "local-board", state: "active",
+        stages: [{ stage: "functional-test", executionMode: "human", state: "done", taskId: randomUUID(), seatId: "",
+          ownerUserId: "local-board", jiraKey: "T-4", dispatchId: randomUUID(), inputDigest: fingerprint, runId: null,
+          capabilityId: null, registryRevision: null, receipt: null, receiptDigest: null, review: null, message: null,
+          manualDelivery: { version: "r1", artifactReferences: ["https://ci.example/build/r1"] } }],
+        config: { ...config, snapshotId: snapshot.id, template: { id: randomUUID(), scope: "project", revision: 1, definition } },
+      }).returning();
+      await reconcileDeliveryWorkflow(db, instance.id);
+      const endpoint = base + "/" + instance.id;
+      if (providerReady) {
+        const call = vi.fn().mockResolvedValue({ status: "unavailable", summary: "尚未归档" });
+        const manager = { getWorker: () => ({ status: "running", deliveryArtifactDigest: binding.pin!.digest, call }) } as unknown as PluginWorkerManager;
+        await sweepDeliveryExtensions(db, manager);
+      }
+      const records = await request(app()).get(endpoint + "/extensions").expect(200);
+      expect(records.body).toEqual([expect.objectContaining({ bindingId: "report", state: providerReady ? "unavailable" : "blocked" })]);
+      await request(app()).post(endpoint + "/accept").send({ fingerprint, note: "已核对证据缺失原因" }).expect(200);
+      expect((await flow(instance.id)).state).toBe("completed");
+      const { body: [reported] } = await request(app()).get(endpoint + "/extensions").expect(200);
+      expect(reported.canRetry).toBe(providerReady);
+      if (providerReady) {
+        await request(app()).post(`${endpoint}/extensions/${reported.id}/retry`).send({ expectedInputDigest: reported.inputDigest,
+          reason: "报告已归档", requestId: randomUUID() }).expect(200);
+        await db.update(deliveryExtensionRuns).set({ deadlineAt: new Date(0) })
+          .where(eq(deliveryExtensionRuns.workflowId, instance.id));
+        await sweepDeliveryExtensions(db, { getWorker: vi.fn() } as unknown as PluginWorkerManager);
+        const audit = await db.select().from(activityLog).where(eq(activityLog.entityId, instance.id));
+        expect(audit.find(row => row.action === "delivery.extension.error")?.details)
+          .toMatchObject({ generation: 2, state: "error" });
+      } else {
+        expect(reported.message).toBe("授权或插件版本不可用");
+      }
+    });
+
+    it.each([false, true])("executes a fully human chain with independent review enabled=%s", async includeIndependent => {
       const projectId=randomUUID(),snap=randomUUID();await db.insert(projects).values({id:projectId,companyId:c,name:"Manual delivery"});
       const definition=structuredClone(DEFAULT_DELIVERY_TEMPLATE);
       for(const kind of ["design","coding","test-cases","functional-test"] as const) {
@@ -1413,13 +1788,20 @@ const support = await getEmbeddedPostgresTestSupport();
         if(kind!=="design")definition.stages[kind].taskSequence="work_only";
       }
       definition.stages.design.reviewExecution="human";definition.stages.design.reviewExecutorUserId="local-board";
+      if (includeIndependent) definition.independentNodes = [{
+        nodeKey: "compliance", title: "合规复核", mode: "human", afterStage: "design", beforeStage: "coding",
+        assigneeUserId: "local-board",
+      }];
       expect((await request(app()).post(`/companies/${c}/delivery-templates`).send({projectId,expectedRevision:0,definition})).status).toBe(201);
       const source={...plan,demandNo:"MANUAL-1",items:["系统设计","设计评审","编码","测试用例设计","功能测试"].map((type,i)=>({...plan.items[0],key:`MAN-${i+1}`,type,parentKey:"MAN-100"}))};
       await db.insert(deliverySnapshots).values({id:snap,companyId:c,projectId,sourceOrigin:"https://proj.fingard.com:1888",demandNo:source.demandNo,fingerprint,collectedAt:new Date(),createdByUserId:"local-board",plan:source});
       const input={...config,requestId:randomUUID(),snapshotId:snap,analysisSeatId:"",developmentSeatId:"",qaSeatId:"",designKey:"MAN-1",codingKey:"MAN-3",testCasesKey:"MAN-4",testExecutionKey:"MAN-5",reviewTasks:[{stage:"design",jiraKey:"MAN-2",workKeys:["MAN-1"]}]};
       const created=await request(app()).post(base).send(input);expect(created.status,JSON.stringify(created.body)).toBe(201);
       const id=created.body.id,before=wakes.call.mock.calls.length;
-      for(let index=0;index<5;index++) {
+      const total = includeIndependent ? 6 : 5;
+      let designReworked = false;
+      expect((await flow(id)).stages).toHaveLength(total);
+      for(let index=0;index<total;index++) {
         await reconcileDeliveryWorkflow(db,id);const f=await flow(id),stage=f.stages[index];
         expect(stage.executionMode).toBe("human");expect(stage.state).toBe("review");expect(stage.runId).toBeNull();expect(stage.receipt).toBeNull();
         const inbox=await request(app()).get(base+"/pending-actions");
@@ -1427,8 +1809,31 @@ const support = await getEmbeddedPostgresTestSupport();
         const actions=inbox.body.actions.filter((a:any)=>a.workflowId===id);
         expect(actions).toHaveLength(1);expect(actions[0].taskId).toBe(stage.taskId);
         expect(actions[0].kind).toBe(stage.reviewWorkKeys?"review":"work");
-        const payload={taskId:stage.taskId,digest:stage.inputDigest,decision:"approve",reference:`https://jira.example/browse/${stage.jiraKey}`,note:"人工核对当前交付版本与正式材料"};
-        const evidence={version:"release-manual-1",artifactReferences:["https://jira.example/secure/attachment/1/report.md"],...(stage.stage==="functional-test"?{testResults:{total:2,passed:2,failed:0,blocked:0,skipped:0}}:{})};
+        let payload = { taskId: stage.taskId, digest: stage.inputDigest, decision: "approve",
+          ...(stage.jiraKey ? { reference: `https://jira.example/browse/${stage.jiraKey}` } : {}),
+          note: "人工核对当前交付版本与正式材料" };
+        if (stage.independentNode) {
+          expect(stage).toMatchObject({ nodeType: "extension", jiraKey: null,
+            dependsOn: f.stages.slice(0, 2).map(node => node.taskId) });
+          const coding = f.stages.find(node => node.jiraKey === "MAN-3")!;
+          expect(coding.state).toBe("pending");
+          expect(coding.dependsOn).toContain(stage.taskId);
+          expect(coding.dependsOn).toContain(f.stages[1].taskId);
+          const [issue] = await db.select().from(issues).where(eq(issues.id, stage.taskId));
+          expect(issue).toMatchObject({ assigneeUserId: "local-board", assigneeAgentId: null });
+          await request(app()).post(base + `/${id}/review`).send({ ...payload, decision: "reject" }).expect(200);
+          expect((await flow(id)).state).toBe("blocked");
+          await request(app()).post(base + `/${id}/rework`).send({ taskId: stage.taskId, digest: stage.inputDigest }).expect(200);
+          await reconcileDeliveryWorkflow(db, id);
+          expect((await flow(id)).stages[index].state).toBe("pending");
+          await reconcileDeliveryWorkflow(db, id);
+          const reopened = (await flow(id)).stages[index];
+          expect(reopened).toMatchObject({ taskId: stage.taskId, state: "review" });
+          expect(reopened.inputDigest).not.toBe(payload.digest);
+          await request(app()).post(base + `/${id}/review`).send(payload).expect(409);
+          payload = { ...payload, digest: reopened.inputDigest };
+        }
+        const evidence={version:designReworked ? "release-manual-2" : "release-manual-1",artifactReferences:["https://jira.example/secure/attachment/1/report.md"],...(stage.stage==="functional-test"?{testResults:{total:2,passed:2,failed:0,blocked:0,skipped:0}}:{})};
         if(!stage.reviewWorkKeys) {
           expect((await request(app()).post(base+`/${id}/review`).send(payload)).status).toBe(400);
           expect((await request(app(false,"other",c,false)).post(base+`/${id}/review`).send({...payload,manualDelivery:evidence})).status).toBe(403);
@@ -1437,8 +1842,36 @@ const support = await getEmbeddedPostgresTestSupport();
         const done=await request(app()).post(base+`/${id}/review`).send({...payload,...(!stage.reviewWorkKeys?{manualDelivery:evidence}:{})});expect(done.status,JSON.stringify(done.body)).toBe(200);
         const after=await request(app()).get(base+"/pending-actions");
         expect(after.body.actions.some((a:any)=>a.taskId===stage.taskId)).toBe(false);
+        if (stage.independentNode && !designReworked) {
+          await db.transaction(async tx => {
+            const [current] = await tx.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.id, id)).for("update");
+            const design = current.stages[0];
+            const affected = deliveryReworkScope(current.stages, design);
+            expect(affected.map(node => node.taskId)).toContain(stage.taskId);
+            expect(await reopenDeliveryStages(tx as unknown as Db, current, affected, design.taskId, {
+              decision: "reject", by: "local-board", digest: design.inputDigest, at: new Date().toISOString(),
+              note: "设计输入变化，重新核对合规结论", reference: "https://jira.example/browse/MAN-1",
+            }, "upstream_design", design.taskId)).toBe(true);
+            await tx.update(deliveryWorkflows).set({ stages: current.stages }).where(eq(deliveryWorkflows.id, id));
+          });
+          const reset = (await flow(id)).stages[index];
+          expect(reset).toMatchObject({ state: "pending", review: null });
+          expect(reset.reworkHistory?.at(-1)?.previous.manualDelivery?.version).toBe(evidence.version);
+          await request(app()).post(base + `/${id}/review`).send({ ...payload, manualDelivery: evidence }).expect(409);
+          designReworked = true;
+          index = -1;
+        }
       }
-      await reconcileDeliveryWorkflow(db,id);expect((await flow(id)).state).toBe("acceptance");expect(wakes.call.mock.calls.length).toBe(before);
+      await reconcileDeliveryWorkflow(db, id);
+      const ready = await flow(id);
+      expect(ready.state).toBe("acceptance");
+      expect(wakes.call.mock.calls.length).toBe(before);
+      if (includeIndependent) {
+        await request(app()).post(base + `/${id}/accept`).send({ fingerprint, note: "正式验收" }).expect(409);
+        await request(app()).post(base + `/${id}/accept`).send({
+          fingerprint: ready.config.extensionAcceptanceDigest, note: "正式验收",
+        }).expect(200);
+      }
     },30000);
     it("activates real human review tickets before coding and launches independent code reviews only after bound work", async()=>{
       const projectId=randomUUID(),snap=randomUUID(),worker=randomUUID(),reviewer=randomUUID();
@@ -1472,7 +1905,34 @@ const support = await getEmbeddedPostgresTestSupport();
       expect((await request(app(false,"other",c,false)).post(base+`/${id}/review`).send(bound)).status).toBe(403);
       expect((await request(app()).post(base+`/${id}/review`).send({...bound,digest:"0".repeat(64)})).status).toBe(409);
       expect((await request(app()).post(base+`/${id}/review`).send({...bound,reference:"https://jira.example/browse/SEQ-99"})).status).toBe(409);
-      expect((await request(app()).post(base+`/${id}/review`).send(bound)).status).toBe(200);
+      const {reference: _formalLink, ...withoutLink}=bound;
+      const lookup=vi.spyOn(await import("../services/delivery-jira-review-sync.js"),"seatReviewOptions");
+      try {
+        const picks={people:[{account:"example", label:"示例"}]};
+        lookup.mockResolvedValueOnce(picks);
+        const path=base+`/${id}/review-options`;
+        const query={taskId:human.taskId,q:"示例"};
+        expect((await request(app(false,"other",c,false)).get(path).query(query)).status).toBe(404);
+        expect((await request(app(false,"other",c,true)).get(path).query(query)).status).toBe(403);
+        expect(lookup).not.toHaveBeenCalled();
+        const response=await request(app()).get(path).query(query);
+        expect(response.status).toBe(200);expect(response.body).toEqual(picks);
+        expect(response.headers["cache-control"]).toBe("no-store");
+        expect((await flow(id)).stages[1].state).toBe("review");
+      } finally {lookup.mockRestore();}
+      const fromSeat={...withoutLink,jiraReview:{}};
+      const sync=vi.spyOn(await import("../services/delivery-jira-review-sync.js"),"syncDeliveryJiraReview");
+      try {
+        sync.mockRejectedValueOnce(new Error("Jira unavailable")).mockResolvedValueOnce(conclusion.reference);
+        expect((await request(app(false,"other",c,false)).post(base+`/${id}/review`).send(fromSeat)).status).toBe(403);
+        expect(sync).not.toHaveBeenCalled();
+        expect((await request(app()).post(base+`/${id}/review`).send(fromSeat)).status).toBeGreaterThanOrEqual(400);
+        expect((await flow(id)).stages[1].state).toBe("review");
+        expect((await request(app()).post(base+`/${id}/review`).send(fromSeat)).status).toBe(200);
+        expect((await request(app()).post(base+`/${id}/review`).send(fromSeat)).status).toBe(200);
+        expect(sync).toHaveBeenCalledTimes(2);
+      } finally {sync.mockRestore();}
+
       expect((await flow(id)).stages[1].state).toBe("done");await reconcileDeliveryWorkflow(db,id);f=await flow(id);
       expect(f.stages[2].runId).toBeTruthy();expect(f.stages[3].runId).toBeNull();
       // Stale approvals cannot be applied again after downstream work has started.

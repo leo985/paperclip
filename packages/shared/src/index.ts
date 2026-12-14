@@ -1598,6 +1598,7 @@ export type {
   PluginDatabaseDeclaration,
   PluginApiRouteCompanyResolution,
   PluginApiRouteDeclaration,
+  PluginDeliveryExtensionDeclaration,
   PluginObjectReferenceRefreshPolicy,
   PluginObjectReferenceProviderDeclaration,
   PaperclipPluginManifestV1,
@@ -2332,6 +2333,7 @@ export {
   authSessionSchema,
   updateCurrentUserProfileSchema,
   updateCompanyMemberSchema,
+  resetCompanyMemberPasswordSchema,
   updateCompanyMemberWithPermissionsSchema,
   archiveCompanyMemberSchema,
   updateMemberPermissionsSchema,
@@ -2794,6 +2796,8 @@ export * from "./personnel-federation.js";
 export * from "./seat-notifications.js";
 export * from "./seat-launch-options.js";
 export * from "./delivery-templates.js";
+export * from "./delivery-extensions.js";
+export * from "./organization-extensions.js";
 
 export * from "./seat-upgrades.js";
 
@@ -2801,3 +2805,4 @@ export * from "./seat-concurrency.js";
 export * from "./seat-qingzhou.js";
 
 export { DELIVERY_CHAIN_ADMISSION_LABELS } from "./delivery-connections.js";
+export * from "./seat-run-diagnosis.js";

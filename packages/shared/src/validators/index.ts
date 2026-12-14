@@ -759,6 +759,7 @@ export {
   authSessionSchema,
   updateCurrentUserProfileSchema,
   updateCompanyMemberSchema,
+  resetCompanyMemberPasswordSchema,
   updateCompanyMemberWithPermissionsSchema,
   archiveCompanyMemberSchema,
   updateMemberPermissionsSchema,

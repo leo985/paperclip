@@ -26,16 +26,33 @@ describe('delivery Jira assignee seat binding',()=>{
  });
  it('reads complete current identities with the company project connection without returning credentials',async()=>{
   const db={select:()=>({from:()=>({where:async()=>[{jiraBaseUrl:assignment.origin,jiraSecretId:'secret'}]})})} as unknown as Db;
-  const fetcher=vi.fn(async(_url:unknown)=>Response.json({startAt:0,total:1,issues:[{key:'DEV-1',fields:{assignee:{name:'user123',displayName:'张三'}}}]}));vi.stubGlobal('fetch',fetcher);
+  const fetcher=vi.fn(async(_url:unknown)=>Response.json({key:'DEV-1',fields:{assignee:{name:'user123',displayName:'张三'}}}));vi.stubGlobal('fetch',fetcher);
   const result=await readDeliveryJiraAssignments(db,'company','project',['DEV-1']);expect(result.get('DEV-1')).toEqual(assignment);
-  const url=new URL(String(fetcher.mock.calls[0]?.[0]));expect(url.searchParams.get('jql')).toContain('DEV-1');
+  const url=new URL(String(fetcher.mock.calls[0]?.[0]));expect(url.pathname).toBe('/rest/api/2/issue/DEV-1');expect(url.searchParams.get('fields')).toBe('assignee');
+ });
+ it('requires a complete batch for multi-issue planning', async()=>{
+  const db={select:()=>({from:()=>({where:async()=>[{jiraBaseUrl:assignment.origin,jiraSecretId:'secret'}]})})} as unknown as Db;
+  const issues=['DEV-2','DEV-1'].map(key=>({key,fields:{assignee:{accountId:'user123'}}}));
+  const fetcher=vi.fn(async(_url:URL)=>Response.json({startAt:0,total:2,issues}));vi.stubGlobal('fetch',fetcher);
+  const keys=['DEV-1','DEV-2'];
+  expect((await readDeliveryJiraAssignments(db,'company','project',keys)).size).toBe(2);
+  expect(fetcher.mock.calls[0][0].pathname).toBe('/rest/api/2/search');
+  issues[0]=issues[1];
+  await expect(readDeliveryJiraAssignments(db,'company','project',keys)).rejects.toMatchObject({status:503});
+ });
+ it('distinguishes unavailable Jira checks from denied access', async()=>{
+  const db={select:()=>({from:()=>({where:async()=>[{jiraBaseUrl:assignment.origin,jiraSecretId:'secret'}]})})} as unknown as Db;
+  for (const [status, expected] of [[429,503],[502,503],[403,409]]) {
+   vi.stubGlobal('fetch',async()=>new Response(null,{status}));
+   await expect(readDeliveryJiraAssignments(db,'company','project',['DEV-1'])).rejects.toMatchObject({status:expected});
+  }
  });
  it('fails closed on incomplete or unrelated Jira records and retains unassigned identity as unmatched',async()=>{
   const db={select:()=>({from:()=>({where:async()=>[{jiraBaseUrl:assignment.origin,jiraSecretId:'secret'}]})})} as unknown as Db;
-  for(const page of [{startAt:0,total:0,issues:[]},{startAt:0,total:1,issues:[{key:'OTHER-1',fields:{assignee:null}}]}]){
-   vi.stubGlobal('fetch',async()=>Response.json(page));await expect(readDeliveryJiraAssignments(db,'company','project',['DEV-1'])).rejects.toThrow('未完整返回');
+  for(const page of [{}, {key:'OTHER-1',fields:{assignee:null}}, {key:'DEV-1',fields:{}}, {key:'DEV-1',fields:{assignee:{displayName:'张三'}}}]){
+   vi.stubGlobal('fetch',async()=>Response.json(page));await expect(readDeliveryJiraAssignments(db,'company','project',['DEV-1'])).rejects.toMatchObject({status:503});
   }
-  vi.stubGlobal('fetch',async()=>Response.json({startAt:0,total:1,issues:[{key:'DEV-1',fields:{assignee:null}}]}));
+  vi.stubGlobal('fetch',async()=>Response.json({key:'DEV-1',fields:{assignee:null}}));
   const result=await readDeliveryJiraAssignments(db,'company','project',['DEV-1']);expect(deliverySeatMatchesAssignee(seat(),'project',result.get('DEV-1')!)).toBe(false);
  });
 });
@@ -46,4 +63,11 @@ it('keeps an offline assignee seat selectable using its registered capabilities'
  const candidates=deliverySeatCandidates([offline],'project',assignment,'development','coding');
  expect(candidates.map(s=>s.id)).toEqual([offline.id]);
  expect(chooseDeliverySeat(candidates,undefined,'DEV-1')).toBe(offline.id);
+});
+
+it('requires a matching Jira assignee for the existing requirements review', () => {
+ const reviewer = seat('reviewer', {testRoles: ['requirements-review']});
+ const candidates = (account: string) => deliverySeatCandidates([reviewer],'project',{...assignment,account},'analysis','requirements-review');
+ expect(candidates('original-developer')).toEqual([]);
+ expect(candidates('user123')).toEqual([reviewer]);
 });

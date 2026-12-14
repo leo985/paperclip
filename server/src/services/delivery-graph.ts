@@ -2,6 +2,16 @@ import type { DeliveryStageRecord } from "@paperclipai/shared";
 export const isHistoricalDelivery = (stage: DeliveryStageRecord) =>
   !!(stage.priorCompletion || stage.historicalVerification || stage.deferredPriorCompletion);
 
+export function deliveryDependentClosure(stages: DeliveryStageRecord[], roots: Set<string>) {
+  return stages.filter(stage => roots.has(stage.taskId) ||
+    [...deliveryAncestors(stages, stage.taskId)].some(id => roots.has(id)));
+}
+
+export function pendingDesignReworkTaskIds(stages: DeliveryStageRecord[]) {
+  const roots = new Set(stages.flatMap(stage => stage.pendingDesignRework ? [stage.pendingDesignRework.designTaskId] : []));
+  return new Set(roots.size ? deliveryDependentClosure(stages, roots).map(stage => stage.taskId) : []);
+}
+
 /** Legacy rows without graph metadata keep their original sequential semantics. */
 export function readyDeliveryStages(
   stages: DeliveryStageRecord[],
@@ -9,9 +19,10 @@ export function readyDeliveryStages(
   const done = new Set(
     stages.filter((s) => s.state === "done").map((s) => s.taskId),
   );
+  const waitingForRework = pendingDesignReworkTaskIds(stages);
   return stages.filter(
     (s, index) =>
-      s.state !== "done" && !s.branchBlocked &&
+      s.state !== "done" && !s.branchBlocked && !waitingForRework.has(s.taskId) &&
       (s.dependsOn ?? stages.slice(0, index).map((x) => x.taskId)).every((id) =>
         done.has(id),
       ),

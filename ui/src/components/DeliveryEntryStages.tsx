@@ -1,3 +1,4 @@
+import { DeliveryEntryStageStatus } from "./DeliveryEntryStageStatus";
 import { DeliveryEntryMainIssues, deliveryMainIssueId } from "./DeliveryEntryMainIssues";
 import type { DeliverySnapshot, DeliveryWorkflow } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
@@ -9,7 +10,8 @@ const analysisStates: Record<string,string> = {draft:"未派发",queued:"排队�
 const flowStates: Record<string,string> = {pending:"等待前置交付",queued:"等待席位领取",running:"执行中",waiting:"等待人工决定",review:"交付待核验",done:"交付已核验",interrupted:"中断待处理"};
 type StageRow = ReturnType<typeof deliveryEntryStageRows>[number];
 
-export function DeliveryEntryStages({ snapshot, stages, workflow, canManage, selectedStage, onSelectStage }: {
+export function DeliveryEntryStages({ onViewPlan, snapshot, stages, workflow, canManage, selectedStage, onSelectStage }: {
+  onViewPlan?: (button: HTMLButtonElement) => void;
   snapshot: DeliverySnapshot;
   stages: StageRow[];
   workflow?: DeliveryWorkflow;
@@ -22,20 +24,20 @@ export function DeliveryEntryStages({ snapshot, stages, workflow, canManage, sel
   const others = snapshot.plan.items.filter(item => item.parentKey && !sourceEntryStage(item.type));
   return <section className="min-w-0 space-y-4" aria-label="条目阶段交付总览">
     <DeliveryEntryMainIssues snapshot={snapshot}/>
-    <header className="space-y-1"><div className="flex flex-wrap items-center gap-2"><h2 className="font-semibold">条目交付阶段</h2>{aiDeliveryRunning&&<StatusBadge status="running" label="AI交付链运行中"/>}</div><p className="text-sm text-muted-foreground">阶段完成以 Jira 来源工单状态为准；需求分析无子工单时展示轻舟分析与评审记录。</p></header>
+    <header className="space-y-1"><div className="flex flex-wrap items-center gap-2"><h2 className="font-semibold">条目交付阶段</h2>{aiDeliveryRunning&&<StatusBadge status="running" label="AI交付链运行中"/>}</div><p className="text-sm text-muted-foreground">交付链的执行和核验进度随流程更新。来源工单状态和数量取自 Jira 快照。</p></header>
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" role="group" aria-label="选择条目交付阶段">{stages.map((stage,index) => <button type="button" key={stage.id} aria-pressed={current?.id === stage.id} onClick={() => onSelectStage(stage.id)} className={`min-w-0 space-y-2 rounded-lg border p-4 text-left focus-visible:outline focus-visible:outline-primary ${current?.id===stage.id?"border-primary bg-accent":"border-border hover:bg-accent"}`}>
-      <p className="font-semibold">{index+1}. {stage.label}</p><StatusBadge status={stage.statusTone} label={stage.sourceStatus?stage.statusLabel:`平台：${stage.statusLabel}`}/>
-      {stage.hasPlatformRecords&&<p className="text-xs text-muted-foreground">{stage.id==="analysis"?"平台分析":"平台交付"}：{stage.executionLabel}</p>}
-      <p className="text-xs text-muted-foreground">{stage.id==="analysis"&&!stage.rows.length?"条目级分析与评审":`${stage.rows.length} 张工单`}{stage.sourceCount?` · 来源已完成 ${stage.sourceCompleted}/${stage.sourceCount}`:""}{stage.analyses.length?` · ${stage.analyses.length} 个分析修订`:""}</p>
+      <p className="font-semibold">{index+1}. {stage.label}</p><DeliveryEntryStageStatus stage={stage} state={workflow?.state}/>
+      <p className="text-xs text-muted-foreground">{stage.id==="analysis"&&!stage.rows.length?"条目级分析与评审":`${stage.rows.length} 张工单`}{stage.sourceCount?` · Jira 快照：来源已完成 ${stage.sourceCompleted}/${stage.sourceCount}`:""}{stage.analyses.length?` · ${stage.analyses.length} 个分析修订`:""}</p>
       {stage.hasPlatformRecords?<p className="text-xs">平台记录：核验交付 {stage.verified} · 执行 {stage.running} · 待处理 {stage.attention}</p>:<p className="text-xs text-muted-foreground">完成依据：{stage.sourceCount?"Jira 工单状态":stage.id==="analysis"?"轻舟分析与评审记录":"暂无来源工单"}</p>}
     </button>)}</div>
-    {current && <DeliveryEntryStagePanel snapshot={snapshot} current={current} workflow={workflow} canManage={canManage} />}
+    {current && <DeliveryEntryStagePanel onViewPlan={onViewPlan} snapshot={snapshot} current={current} workflow={workflow} canManage={canManage} />}
     {others.length>0&&<details className="text-sm"><summary className="cursor-pointer">其他未归类子工单（{others.length}）</summary><ul className="mt-2 space-y-2">{others.map(item=><li key={item.key}>{item.key} · {item.type} · {item.title} · {item.status||"状态未提供"}</li>)}</ul></details>}
     <p className="text-sm text-muted-foreground">正式验收：{workflow?.state==="completed"?"已登记正式验收":workflow?.state==="acceptance"?"待主需求负责人按正式流程验收":"尚未登记正式验收"}{workflow?.acceptance&&<> · <a className="underline" href={workflow.acceptance.reference} target="_blank" rel="noreferrer">查看结论</a></>}</p>
   </section>;
 }
 
-function DeliveryEntryStagePanel({ snapshot, current, workflow, canManage }: {
+function DeliveryEntryStagePanel({ onViewPlan, snapshot, current, workflow, canManage }: {
+  onViewPlan?: (button: HTMLButtonElement) => void;
   snapshot: DeliverySnapshot;
   current: StageRow;
   workflow?: DeliveryWorkflow;
@@ -59,7 +61,7 @@ function DeliveryEntryStagePanel({ snapshot, current, workflow, canManage }: {
         <td className="p-3"><p>{row.item.status||"当前来源未提供"}</p><p className="text-xs text-muted-foreground">{row.item.assignee||"未提供负责人"}</p></td>
         <td className="space-y-2 p-3">{row.tasks.map(task=><div key={task.id}><Link className="underline" to={`/issues/${task.id}`}>{task.title}</Link><p className="text-xs text-muted-foreground">任务：{deliveryTaskStates[task.status]??task.status} · 运行：{task.runStatus?deliveryRunStates[task.runStatus]??task.runStatus:"未采集关联运行"}</p></div>)}{row.records.map(record=><div key={record.taskId}><p>{flowStates[record.state]}</p>{record.message&&<p className="text-xs text-muted-foreground">{record.message}</p>}<Link className="text-xs underline" to={`/seats?seat=${record.seatId}`}>查看执行席位</Link></div>)}{!row.tasks.length&&!row.records.length&&<span className="text-muted-foreground">尚未接入平台执行</span>}</td>
         <td className="p-3">{row.completed&&<p>已完成（Jira）</p>}{row.records.length?row.records.map(record=><div key={record.taskId} className="space-y-1"><p>{record.state==="done"?"平台交付已核验":record.receipt?"已上报平台交付，待核验":"尚无平台核验交付"}</p>{record.receipt&&<a className="text-xs underline" href={record.receipt.jiraReference} target="_blank" rel="noreferrer">交付证据 · {record.receipt.artifacts.length} 个产物</a>}{record.review&&<a className="block text-xs underline" href={record.review.reference} target="_blank" rel="noreferrer">正式评审结论 · {record.review.decision==="approve"?"通过":"退回"}</a>}</div>):!row.completed&&<span className="text-xs text-muted-foreground">以 Jira 来源状态为准</span>}</td>
-        <td className="p-3"><div className="flex flex-col gap-2">{[...new Set([...row.tasks.map(t=>t.id),...row.records.map(r=>r.taskId)])].map((id,index)=><Link key={id} className="underline" to={`/issues/${id}`}>执行过程与对话{row.tasks.length>1?`（${index+1}）`:""}</Link>)}{!row.tasks.length&&!row.records.length&&(row.ended?<span className="text-xs text-muted-foreground">查看来源历史</span>:<Button variant="outline" asChild><Link aria-label={`打开工单交付计划 ${row.item.key}`} to={"/delivery?"+new URLSearchParams({projectId:snapshot.projectId,snapshotId:snapshot.id,tab:"work"})+"#delivery-workflow"}>{workflow?"查看交付链节点":"交付计划"}</Link></Button>)}</div></td>
+        <td className="p-3"><div className="flex flex-col gap-2">{[...new Set([...row.tasks.map(t=>t.id),...row.records.map(r=>r.taskId)])].map((id,index)=><Link key={id} className="underline" to={`/issues/${id}`}>执行过程与对话{row.tasks.length>1?`（${index+1}）`:""}</Link>)}{!row.tasks.length&&!row.records.length&&(row.ended?<span className="text-xs text-muted-foreground">查看来源历史</span>:onViewPlan ? <Button variant="outline" aria-haspopup="dialog" aria-label={`打开工单交付计划 ${row.item.key}`} onClick={e => onViewPlan(e.currentTarget)}>交付计划</Button> : <Button variant="outline" asChild><Link aria-label={`打开工单交付计划 ${row.item.key}`} to={"/delivery?"+new URLSearchParams({projectId:snapshot.projectId,snapshotId:snapshot.id,tab:"work"})+"#delivery-workflow"}>{workflow?"查看交付链节点":"交付计划"}</Link></Button>)}</div></td>
       </tr>)}</tbody></table></div>:<p className="text-sm text-muted-foreground">{current.id==="analysis"?"当前来源未关联需求分析子工单。":`当前来源未关联${current.label}工单。`}</p>}
       <p className="text-xs text-muted-foreground">条目统一通过交付链启动；子工单按节点依赖派发或生成负责人待办，查看计划不会启动执行。</p>
       {current.id==="testing"&&<p className="text-xs text-muted-foreground">测试阶段包含用例编写、人工用例评审和功能测试；各子工单保留独立身份，按前置交付与评审结论推进。</p>}

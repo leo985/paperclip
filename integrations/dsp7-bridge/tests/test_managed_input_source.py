@@ -5,7 +5,9 @@ import sys
 import tempfile
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from managed_sessions import Collector, register_local, sha
+from types import SimpleNamespace
+from unittest.mock import patch
+from managed_sessions import Collector, drain, register_local, sha
 
 class InputSourceTests(unittest.TestCase):
     def setUp(self):
@@ -15,6 +17,32 @@ class InputSourceTests(unittest.TestCase):
         register_local(cfg,self.run,'task',root,root/'state.json',root,root/'config.json')
         self.collector = Collector(cfg,self.run); self.addCleanup(self.collector.db.close)
         self.offset = 0
+
+    def test_terminal_output_commits_before_optional_startup_files_exist(self):
+        collector = self.collector
+        collector.setmeta('startup_metadata_v1', True)
+        (collector.folder/'terminal.log').write_text('正在检查工作目录\n', encoding='utf-8')
+        for malformed in (False, True):
+            if malformed:
+                (collector.folder/'startup-observation.json').write_text('{')
+            collector.setmeta('last_runtime_pulse', 0)
+            collector.scan()
+        events = [json.loads(row[0]) for row in collector.db.execute("SELECT event FROM outbox")]
+        self.assertEqual(sum(e['payload'].get('data') == '正在检查工作目录\n' for e in events), 1)
+        observations = [e['payload'] for e in events if e['eventType'] == 'observation']
+        self.assertEqual(len(observations), 2)
+        self.assertTrue(all('startupReason' not in o and 'launchOptions' not in o for o in observations))
+
+    def test_drain_collects_live_session_after_watcher_exits(self):
+        collector = self.collector
+        (collector.folder/'terminal.log').write_text('still running\n')
+        with patch.object(Collector, 'upload') as upload:
+            drain(SimpleNamespace(cfg=collector.cfg))
+            drain(SimpleNamespace(cfg=collector.cfg))
+        self.assertEqual(upload.call_count, 2)
+        self.assertFalse(collector.row()['ended'])
+        events = [json.loads(row[0]) for row in collector.db.execute("SELECT event FROM outbox")]
+        self.assertEqual(sum(e['payload'].get('data') == 'still running\n' for e in events), 1)
 
     def parse(self, record):
         self.offset += 1
@@ -46,6 +74,12 @@ class InputSourceTests(unittest.TestCase):
         self.assertEqual(events[-1]['toolCallId'],'q1')
         parts = [e['data'] for e in events if 'data' in e]
         self.assertIn('继续',''.join(parts)); self.assertNotIn('private-value',''.join(parts))
+
+    def test_custom_title_is_metadata_but_unknown_records_report_a_gap(self):
+        events = self.parse({'type':'custom-title','customTitle':'会话标题','sessionId':self.run})
+        self.assertEqual(events, [])
+        events = self.parse({'type':'future-unknown-kind'})
+        self.assertEqual(events[-1]['reason'], '未支持的来源记录类型：future-unknown-kind')
 
     def test_nonquestion_results_and_compaction_do_not_become_manual(self):
         events = self.parse({'type':'user','isCompactSummary':True,'message':{'content':'summary'}})

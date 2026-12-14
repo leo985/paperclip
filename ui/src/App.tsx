@@ -1,3 +1,4 @@
+import { useSidebar } from "./context/SidebarContext";
 import { useManagementAccess } from "@/hooks/useManagementAccess";
 import { canEnterAppsConnect } from "./pages/apps/app-connect-policy";
 import { AGENT_FILTER_TABS } from "./lib/agent-filter-tabs";
@@ -117,6 +118,7 @@ const DecisionQueuePage = routeWithSuspense(lazy(() => import("./pages/DecisionQ
 const BoardChat = routeWithSuspense(lazy(() => import("./pages/BoardChat").then(m => ({ default: m.BoardChat }))));
 const CompanyAccess = routeWithSuspense(lazy(() => import("./pages/CompanyAccess").then(m => ({ default: m.CompanyAccess }))));
 const CompanyAccessLegacyRoute = routeWithSuspense(lazy(() => import("./pages/CompanyAccess").then(m => ({ default: m.CompanyAccessLegacyRoute }))));
+const OrganizationExtensions = routeWithSuspense(lazy(() => import("./pages/OrganizationExtensions").then(m => ({ default: m.OrganizationExtensions }))));
 const DeliveryTemplates = routeWithSuspense(lazy(() => import("./pages/DeliveryTemplates").then(m => ({ default: m.DeliveryTemplates }))));
 const PersonnelFederation = routeWithSuspense(lazy(() => import("./pages/PersonnelFederation").then(m => ({ default: m.PersonnelFederation }))));
 const AdvancedToolsRoute = routeWithSuspense(lazy(() => import("./pages/tools/AdvancedToolsRoute").then(m => ({ default: m.AdvancedToolsRoute }))));
@@ -172,14 +174,27 @@ function ProductionSurface({ children }: { children: ReactNode }) {
   return <Suspense fallback={<PaperclipLoading />}>{children}</Suspense>;
 }
 
+const MobileWorkbench = routeWithSuspense(lazy(() => import("./pages/MobileWorkbench").then(m => ({ default: m.MobileWorkbench }))));
+
 const OrganizationSetup = routeWithSuspense(lazy(() => import("./pages/OrganizationSetup").then(m => ({ default: m.OrganizationSetup }))));
+
+
+function WorkbenchLanding({ prefix }: { prefix?: string }) {
+  const { isMobile } = useSidebar();
+  const home = isMobile ? "m" : "dashboard";
+  const { search, hash } = useLocation();
+  return <Navigate to={`${prefix ? "/" + prefix + "/" : ""}${home}${search}${hash}`} replace />;
+}
 
 function boardRoutes(streamlinedUiEnabled: boolean) {
   return (
     <>
-      <Route index element={<Navigate to="dashboard" replace />} />
+      <Route index element={<WorkbenchLanding />} />
+      <Route path="m" element={<MobileWorkbench />} />
       <Route path="dashboard" element={<Dashboard />} />
       <Route path="management" element={<ManagementCenter />} />
+      <Route path="extensions" element={<OrganizationExtensions />} />
+      <Route path="extensions/:kind/:id" element={<OrganizationExtensions />} />
       <Route path="setup" element={<OrganizationSetup />} />
       <Route path="delivery" element={<DeliveryIntake />} />
       <Route path="delivery-chain" element={<DeliveryTemplates />} />
@@ -631,7 +646,7 @@ function CompanyRootRedirect() {
     return <NoCompaniesStartPage />;
   }
 
-  return <Navigate to={`/${targetCompany.issuePrefix}/dashboard`} replace />;
+  return <WorkbenchLanding prefix={targetCompany.issuePrefix} />;
 }
 
 function StatusCardsLegacyRedirect() {
@@ -733,8 +748,10 @@ export function App() {
           <Route path="instance" element={<LegacySettingsRedirect />} />
           <Route path="instance/settings" element={<LegacySettingsRedirect />} />
           <Route path="instance/settings/*" element={<LegacySettingsRedirect />} />
+          <Route path="m" caseSensitive element={<UnprefixedBoardRedirect />} />
           <Route path="help" element={<UnprefixedBoardRedirect />} />
           <Route path="management" element={<UnprefixedBoardRedirect />} />
+          <Route path="extensions/*" element={<UnprefixedBoardRedirect />} />
           <Route path="delivery" element={<UnprefixedBoardRedirect />} />
           <Route path="delivery-dashboard" element={<UnprefixedBoardRedirect />} />
           <Route path="jira-intake" element={<UnprefixedBoardRedirect />} />

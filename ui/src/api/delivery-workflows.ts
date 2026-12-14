@@ -1,6 +1,7 @@
 import { api } from "./client";
 import type {
   DeliveryWorkflow,
+  DeliveryExtensionRunView,
   DeliveryWorkflowInbox,
   DeliveryWorkflowTaskContext,
   DeliveryAutomaticPlan,
@@ -21,6 +22,9 @@ export interface WorkflowSeat {
   jiraKeys?: string[];
 }
 export const deliveryWorkflowApi = {
+  extensions: (c: string, id: string) => api.get<DeliveryExtensionRunView[]>(base(c) + `/${id}/extensions`),
+  retryExtension: (c: string, id: string, run: string, input: { expectedInputDigest: string; requestId: string; reason: string }) =>
+    api.post(base(c) + `/${id}/extensions/${run}/retry`, input),
   pendingActions: (c:string,scope:"mine"|"company"="mine") => api.get<DeliveryWorkflowInbox>(base(c)+"/pending-actions?scope="+scope),
   forTask: (c:string,taskId:string) => api.get<DeliveryWorkflowTaskContext|null>(base(c)+"/for-task/"+encodeURIComponent(taskId)),
   plan: (c:string, input:DeliveryAutomaticPlanInput) => api.post<DeliveryAutomaticPlan>(base(c)+"/plan",input),
@@ -44,8 +48,10 @@ export const deliveryWorkflowApi = {
   answer: (c: string, id: string, input: unknown) =>
     api.post(base(c) + `/${id}/answer`, input),
   cancel: (c: string, id: string) => api.post(base(c) + `/${id}/cancel`, {}),
-  retry: (c: string, id: string, taskId: string) =>
-    api.post(base(c) + `/${id}/retry`, { taskId }),
+  confirmStop: (c: string, id: string, taskId: string, runId: string) =>
+    api.post<{ received: true }>(base(c) + "/" + id + "/confirm-stop", { taskId, runId, confirmed: true }),
+  retry: (c: string, id: string, taskId: string, reconciliation?: { runId: string; outcomeEvidence: string }) =>
+    api.post(base(c) + `/${id}/retry`, { taskId, reconciliation }),
   confirmStart: (c: string, id: string, input: unknown) =>
     api.post(base(c) + `/${id}/confirm-start`, input),
   retryAutomaticRepair: (c:string,id:string,expectedReceiptDigest:string) => api.post(base(c)+`/${id}/automatic-repair/recheck`,{expectedReceiptDigest}),

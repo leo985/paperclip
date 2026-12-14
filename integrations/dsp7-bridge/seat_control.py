@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
-from pilot import Bridge, BridgeError, atomic_json, now, read_json, ACTIVE, processes_for_run
+from pilot import Bridge, BridgeError, TransientApiError, atomic_json, now, read_json, ACTIVE, processes_for_run
 from seats import identity, runtime_profile, seat_api, verify_runtime
 from seat_lifecycle import offline_requested
 
@@ -79,26 +79,35 @@ def dingtalk_notice(b,policy,jira_key,key,message,task_id,dispatch_authorized=Fa
 def inspect_configuration(b):
     stored=b.cfg.get('seat_runtime') or {};checks=[]
     def add(key,label,status,message):checks.append({'id':key,'label':label,'status':status,'message':message})
+    stage = ('configuration', '本机运行配置', '请核对 Claude 可执行文件、配置文件和已登记的 Harness 根目录。')
     try:
         profile=runtime_profile(b,stored.get('claudeCommand') or 'claude',stored.get('claudeSettingsFile'),stored.get('environmentId'))
-        add('claude','Claude 可执行文件','pass',profile['claudeVersion'])
-        add('settings','本机 Claude 配置','pass','JSON 可读，内容不上传' if profile['claudeSettingsFile'] else '沿用本机默认配置，未验证模型认证')
+        if profile.get('runtimeKind')=='deepseek':
+            add('deepseek','DeepSeek Harness SDK','pass',profile['sdkVersion'])
+            add('settings','本机 DeepSeek 配置','pass','已校验私有模型配置')
+        else:
+            add('claude','Claude 可执行文件','pass',profile['claudeVersion'])
+            add('settings','本机 Claude 配置','pass','JSON 可读，内容不上传' if profile['claudeSettingsFile'] else '沿用本机默认配置，未验证模型认证')
         add('harness','Harness 根目录','pass','Harness CLI 存在')
+        stage = ('seat_identity', '服务端登记校验', '本机与服务端登记核验未通过，请检查设备身份、网络和原席位授权。')
         if not stored or any(stored.get(k)!=v for k,v in profile.items()):
             add('registration','登记一致性','fail','版本、路径或设置已变化，请刷新登记')
         else:
             verify_runtime(b);add('registration','登记一致性','pass','本机、服务端版本和执行环境一致')
-        add('transport','接入桥到服务器','pass','本席位凭证与服务器通信正常；SSH 以实际启动为准')
+            add('transport','接入桥到服务器','pass','本席位凭证与服务器通信正常；SSH 以实际启动为准')
+        stage = ('dispatch_rule', '接单规则读取', '获取接单规则失败，请核对网络和本席位访问权限。')
         from jira_dispatch import rule_for
         dispatch=rule_for(b)
         if dispatch and dispatch.get('jiraPatConfigured'):
+            stage = ('jira', 'Jira 连接校验', 'Jira 当前用户查询失败，请核对 Jira 连通性和该席位已配置的 PAT。')
             b.jira().request('GET','/rest/api/2/myself')
             add('jira','Jira 配置','pass','网页 PAT 可用；配置内容不回显')
         elif dispatch and dispatch.get('enabled'):
             add('jira','Jira 配置','fail','自动执行规则缺少 Jira PAT')
     except (BridgeError,OSError,ValueError,subprocess.SubprocessError):
         # Never forward exception text containing config values, HTTP responses or keys.
-        add('configuration','本机配置检查','fail','可执行文件、配置或服务端登记校验失败，请在本机运行 harness seat check 查看原因')
+        key, label, message = stage
+        add(key, label, 'fail', message)
     from harness_launch import ROOT_MODE, launch_mode, inspect_harness
     try:
         mode=launch_mode(b.cfg)
@@ -239,7 +248,7 @@ def collect(b,checks,folder):
                 stopped_run=latest['id'] if stopped else None
                 action=str((task.get('unblockDescriptor') or {}).get('action') or '')
                 owned_interruption=task['status']=='blocked' and action.startswith('执行已中断') and ('运行编号：'+latest['id']) in action
-                if owned_interruption or (p['enabled'] and (task['status']=='in_progress' or (task['status']=='blocked' and not task.get('unblockDescriptor') and not cur))):
+                if p['status']!='dispatch_block_pending' and (owned_interruption or (p['enabled'] and (task['status']=='in_progress' or (task['status']=='blocked' and not task.get('unblockDescriptor') and not cur)))):
                     message=(('执行已中断：已记录用户停止指令，不自动重试；可在网页明确恢复执行。' if stop_requested or (latest.get('resultJson') or {}).get('dsp7StopIntent') or (latest.get('resultJson') or {}).get('cancelledByActorType')=='user' else ('执行已中断：本机旧进程已停止；平台将核验一次自动重试条件，不满足或已用尽时需明确恢复。' if latest['status']!='cancelled' and (latest.get('contextSnapshot') or {}).get('dsp7SeatAutoRetryV1') is True else '执行已中断：本机会话已结束，需在网页明确恢复执行。')) if stopped else '执行已中断：正在核验本机旧进程是否停止，确认前不能恢复执行。')
                     target=message+' 运行编号：'+latest['id']
                     reported=task['status']=='blocked' and action==target
@@ -259,7 +268,7 @@ def collect(b,checks,folder):
                             b.update(p['jira_key'],enabled=0,status='interrupted',last_error=message)
                         task['status']='blocked';p=b.pilot(p['jira_key'])
             if running and info.get('terminal_connected') is False:
-                alerts.append({'id':p['jira_key']+':terminal_disconnected','taskId':p['task_id'],'jiraKey':p['jira_key'],'level':'warning','message':'本机终端已断开；60 秒内可重连，等待审批时保留会话。','elapsedMinutes':0})
+                alerts.append({'id':p['jira_key']+':terminal_disconnected','taskId':p['task_id'],'jiraKey':p['jira_key'],'level':'warning','message':('Windows 终端通道已断开，接入桥正在监督原任务。' if info.get('terminal_io_end',{}).get('child_alive') and info.get('status')=='running' else '本机终端已断开；60 秒内可重连，等待审批时保留会话。'),'elapsedMinutes':0})
         ready=not running and not p['enabled'] and task['status'] in ('backlog','todo') and not p.get('last_error')
         tasks.append({'taskId':p['task_id'],'jiraKey':p['jira_key'],'status':task['status'],'mode':'replay' if p['details'].get('mode')=='replay' else 'formal','ready':ready,'automatic':bool(p['details'].get('platform_dispatch')),**({'stoppedRunId':stopped_run} if stopped_run else {}),**({'stopRequestedRunId':stop_requested} if stop_requested else {})})
         live_runs=[r for r in running if r['status']=='running']
@@ -343,7 +352,7 @@ def collect(b,checks,folder):
         representative=next((run for run in active_runs if run['state']=='waiting_decision'),active_runs[0])
         active=representative['taskId'];run_id=representative['runId']
         if state not in ('config_error','error'):state=representative['state']
-    return {'activeRuns':active_runs,'acceptingWork':not offline_requested(b),'bridgeVersion':bridge_version(),'capabilities':['seat-concurrency-v1','seat-admin-upgrade-v1','seat-launch-options-v1','managed-session-v1','harness-repository-management-v1','full-visible-text','phase-gate-v1','jira-workload-v1','seat-rule-intake-v1','platform-dispatch-v1','execution-recovery-v1','native-wait-v1','seat-auto-retry-v1','command-longpoll-v1','analysis-execution-v1','delivery-flow-v1','delivery-work-review-v1','delivery-executor-v1','delivery-rework-v1','delivery-auto-repair-v1','delivery-reuse-repair-v1']+(['harness-root-launch-v1'] if b.cfg.get('claude_launch_mode','harness-root-v1')=='harness-root-v1' else ['harness-source-launch-compat-v1']),'checkedAt':now(),'revision':(b.cfg.get('seat_runtime') or {}).get('revision'),'state':state,'activeTaskId':active,'runId':run_id,'checks':checks,'alerts':alerts[:20],'tasks':tasks,'autoPermit':auto},registered
+    return {'activeRuns':active_runs,'acceptingWork':not offline_requested(b),'bridgeVersion':bridge_version(),'capabilities':['diagnostic-sources-v1','failed-run-diagnosis-v1','seat-ai-doctor-v1','seat-concurrency-v1','seat-admin-upgrade-v1','seat-launch-options-v1','managed-session-v1','harness-repository-management-v1','full-visible-text','phase-gate-v1','jira-workload-v1','seat-rule-intake-v1','platform-dispatch-v1','execution-recovery-v1','native-wait-v1','seat-auto-retry-v1','command-longpoll-v1','analysis-execution-v1','delivery-flow-v1','requirements-coverage-v1','delivery-work-review-v1','delivery-executor-v1','delivery-rework-v1','delivery-auto-repair-v1','delivery-reuse-repair-v1']+(['mac-diagnostic-sources-v1'] if sys.platform=='darwin' else [])+(['harness-root-launch-v1'] if b.cfg.get('claude_launch_mode','harness-root-v1')=='harness-root-v1' else ['harness-source-launch-compat-v1']),'checkedAt':now(),'revision':(b.cfg.get('seat_runtime') or {}).get('revision'),'state':state,'activeTaskId':active,'runId':run_id,'checks':checks,'alerts':alerts[:20],'tasks':tasks,'autoPermit':auto},registered
 
 def refresh_registration(b,checks,state,stamp=None):
     """Recover runtime drift, with bounded retries and a fresh post-save check."""
@@ -379,11 +388,97 @@ def refresh_registration(b,checks,state,stamp=None):
     return checks
 
 
+def online_doctor(b, state):
+    from install_watchdog import inspect_and_repair_helpers
+    condition, detail = inspect_and_repair_helpers(Path(b.config_path), Path(__file__).resolve().parent,
+                                                   Path(b.cfg['database']).parent)
+    if condition == 'repaired':
+        state['lastHelperRepair'] = {'at': now(), 'message': detail}
+    elif condition == 'healthy' and isinstance(state.get('lastHelperRepair'), dict):
+        repair = state['lastHelperRepair']
+        if isinstance(repair.get('at'), str) and isinstance(repair.get('message'), str):
+            detail += ' 最近修复（' + repair['at'] + '）' + repair['message']
+    label = {'healthy': '检查通过', 'repaired': '已修复', 'waiting': '等待重试', 'manual': '需要人工处理'}[condition]
+    return {'id': 'client_doctor', 'label': '在线自动诊断', 'status': 'pass' if condition in ('healthy', 'repaired') else 'warn',
+            'message': (label + ' · ' + detail)[:500]}
+
+
+def diagnostic_action(b, action):
+    from heartbeat_health import folder, load, STAGES
+    if action == 'inspect_service':
+        from service_status import status
+        service = status()
+        result = {key: service[key] for key in ('registered', 'matches', 'enabled', 'running')
+                  if key in service and (service[key] is None or isinstance(service[key], bool))}
+        if type(service.get('lastResult')) is int:
+            result['lastResult'] = service['lastResult']
+        return {'outcome': 'observed' if service.get('enabled') is not None else 'unavailable', **result}
+    if action == 'inspect_heartbeat':
+        health = load(folder(b) / 'heartbeat-last-failure.json')
+        result = {'outcome': 'observed' if health else 'unavailable'}
+        if health.get('stage') in STAGES:
+            result['stage'] = health['stage']
+        if type(health.get('httpStatus')) is int and 100 <= health['httpStatus'] <= 599:
+            result['httpStatus'] = health['httpStatus']
+        if health.get('at'):
+            result['failureAt'] = dt.datetime.fromisoformat(health['at']).isoformat()
+        return result
+    if action == 'inspect_configuration':
+        allowed = {'configuration','seat_identity','registration','jira','dispatch_rule','harness_launch','autostart'}
+        failed = [c['id'] if c['id'] in allowed else 'other' for c in inspect_configuration(b) if c['status'] != 'pass']
+        return {'outcome': 'observed', 'failedChecks': failed[:12]}
+    if action == 'refresh_registration':
+        from seats import auto_refresh_runtime, RuntimeRefreshDeferred
+        failures = {c['id'] for c in inspect_configuration(b) if c['status'] == 'fail'}
+        if not failures:
+            return {'outcome': 'healthy'}
+        if failures != {'registration'}:
+            return {'outcome': 'manual'}
+        try:
+            auto_refresh_runtime(b)
+        except RuntimeRefreshDeferred as error:
+            return {'outcome': 'waiting' if error.reason == 'busy' else 'manual'}
+        return {'outcome': 'manual' if any(c['status'] == 'fail' for c in inspect_configuration(b)) else 'repaired'}
+    if action == 'repair_helpers':
+        from install_watchdog import inspect_and_repair_helpers
+        condition, _ = inspect_and_repair_helpers(Path(b.config_path), Path(__file__).resolve().parent, folder(b).parent)
+        return {'outcome': condition}
+    return {'outcome': 'unavailable'}
+
+
+def handle_diagnostic_order(b, order, folder):
+    if not isinstance(order, dict) or order.get('action') not in (
+            'query_source', 'inspect_service', 'inspect_heartbeat', 'inspect_configuration', 'repair_helpers', 'refresh_registration'):
+        return
+    from heartbeat_health import load
+    try:
+        request_id = str(uuid.UUID(order['id']))
+        path = folder / 'ai-doctor-receipt.json'
+        receipt_data = load(path)
+        if receipt_data.get('id') != request_id:
+            try:
+                if order['action'] == 'query_source':
+                    from diagnostic_sources import query_source
+                    result = query_source(folder.parent, order.get('query'))
+                else:
+                    result = diagnostic_action(b, order['action'])
+            except (KeyError, TypeError, ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+                result = {'outcome': 'unavailable'}
+            receipt_data = {'id': request_id, 'result': result}
+            atomic_json(path, receipt_data)
+        seat_api(b).request('POST', '/agents/' + b.cfg['agent_id'] + '/dsp7-seat-doctor-result',
+                            {**identity(b), **receipt_data}, timeout=5)
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+        # Retry the saved result when this same order is offered again.
+        return
+
+
 def tick(b):
     b._seat_heartbeat_stage='configuration'
     folder=setup(b);path=folder/'state.json';old=read_json(path) if path.is_file() else {}
     if time.time()-old.get('checkedEpoch',0)>=60:
         checks=inspect_configuration(b);old.update(checks=checks,checkedEpoch=time.time())
+        old['clientDoctor'] = online_doctor(b, old)
         atomic_json(path,old)
     checks=[c for c in (old.get('checks') or []) if c['id'] not in ('dingtalk','dingtalk_current')]
     checks=refresh_registration(b,checks,old)
@@ -400,7 +495,20 @@ def tick(b):
     presence['repositories']=old.get('repositories',[])
     b._seat_heartbeat_stage='heartbeat_request'
     heartbeat_started=now()
-    api=seat_api(b);response=api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-heartbeat',{**identity(b),**presence})
+    api=seat_api(b)
+    def publish_presence():
+        # Keep advisory diagnostics outside dispatch checks and within older servers' wire limit.
+        reported = presence['checks']
+        if old.get('clientDoctor'):
+            reported = [old['clientDoctor'], *reported]
+        if len(reported) > 12:
+            failures = [c for c in reported if c['id'].startswith('task_state:')]
+            if failures:
+                reported = [c for c in reported if not c['id'].startswith('task_state:')]
+                reported.append({**failures[0], 'message': f"共 {len(failures)} 项工单状态解析失败。" + failures[0]['message']})
+        return api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-heartbeat',
+                           {**identity(b), **presence, 'checks': reported})
+    response=publish_presence()
     b.cfg['_dispatch_rule']=response.get('dispatch')
     old.update(policy=response['policy'],dispatch=response.get('dispatch'),lastHeartbeat=now(),
                workProgressV1=response.get('workProgressV1') is True);atomic_json(path,old)
@@ -411,19 +519,24 @@ def tick(b):
     if checks!=presence['checks']:
         presence['checks']=checks;presence['checkedAt']=now()
         if all(c['status']!='fail' for c in checks) and presence['state']=='config_error':presence['state']='idle'
-        api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-heartbeat',{**identity(b),**presence})
+        publish_presence()
     # Publish liveness first; optional repository inspection must not postpone it.
     b._seat_heartbeat_stage='harness_registration'
     from harness_auto_registration import refresh_when_idle
     refresh_when_idle(b, presence, old)
     atomic_json(path,old)
     if presence['checks']!=checks:
-        api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-heartbeat',{**identity(b),**presence})
+        publish_presence()
     # Native authorized jobs (including analysis without a Jira pilot) are
     # received by the regular watcher. The server grants each exact run lease.
     if not offline_requested(b) and all(c['status']!='fail' for c in checks):
         from outbound import poll
         poll(b)
+    elif b.cfg.get('execution_transport')=='outbound':
+        # Existing proof is bound to the original lease. Reporting it must not
+        # depend on eligibility to launch the next task.
+        from outbound import flush_exit_receipts
+        flush_exit_receipts(b)
     # Proactive scheduling only for registered, ready, explicitly allowlisted jobs.
     policy=response['policy']
     from jira_dispatch import authorized
@@ -440,6 +553,11 @@ def tick(b):
                 process_commands(b,{**response,'commands':[created]})
             except BridgeError:pass
             break
+    if response.get('runDiagnosisOrder'):
+        from run_diagnosis import handle_order
+        handle_order(b, response['runDiagnosisOrder'], folder)
+    if response.get('doctorOrder') and not offline_requested(b):
+        handle_diagnostic_order(b, response['doctorOrder'], folder)
     return presence
 
 def process_commands(b,response,reconcile_before=None):
@@ -512,20 +630,36 @@ def accept(b,command_id,automatic=False,deny=False):
         if not row or row['status']!='awaiting_local':raise BridgeError('请求不存在、已领取或取消')
         command=json.loads(row['payload'])
         mapped=b.db.execute('SELECT jira_key FROM pilots WHERE task_id=?',(command['taskId'],)).fetchone()
-        if not mapped:raise BridgeError('本机任务登记已变化')
+        if not mapped:
+            receipt(b,command,'failed','本机任务登记已变化，请核对后重新派单')
+            return
         p=b.pilot(mapped['jira_key'])
         if deny:receipt(b,command,'denied','研发人员已在本机拒绝启动');return
+        if command['revision']!=(b.cfg.get('seat_runtime') or {}).get('revision'):
+            receipt(b,command,'failed','本机登记版本已变化，请重新选择席位')
+            return
         from jira_dispatch import rule_for
         if (rule_for(b) or {}).get('intakePaused'):
             receipt(b,command,'denied','席位已暂停接单，恢复后重新请求；当前运行继续');return
-        if automatic:
-            agent=seat_api(b).request('GET','/agents/'+b.cfg['agent_id']);policy=(agent.get('adapterConfig') or {}).get('dsp7SeatPolicy') or DEFAULT_POLICY
-            from jira_dispatch import authorized,verify
-            rule=(agent.get('adapterConfig') or {}).get('dsp7JiraDispatch')
-            if p['details'].get('platform_dispatch'):verify(b,p['task_id'],start=True)
-            elif authorized(b,p,rule):verify(b,p['task_id'],start=True)
-            elif policy['mode']!='auto' or p['jira_key'] not in policy['jiraKeys'] or not permit(b,p['jira_key']):raise BridgeError('本机自动授权失效，请手动核对请求')
-        else:
+        # This command is pinned to its original revision. Fail before claiming
+        # or spawning it when the enrolled runtime no longer matches.
+        try:
+            verify_runtime(b)
+            if automatic:
+                agent=seat_api(b).request('GET','/agents/'+b.cfg['agent_id']);policy=(agent.get('adapterConfig') or {}).get('dsp7SeatPolicy') or DEFAULT_POLICY
+                from jira_dispatch import authorized,verify
+                rule=(agent.get('adapterConfig') or {}).get('dsp7JiraDispatch')
+                if p['details'].get('platform_dispatch'):verify(b,p['task_id'],start=True)
+                elif authorized(b,p,rule):verify(b,p['task_id'],start=True)
+                elif policy['mode']!='auto' or p['jira_key'] not in policy['jiraKeys'] or not permit(b,p['jira_key']):raise BridgeError('本机自动授权失效，请手动核对请求')
+        except TransientApiError:
+            raise
+        except BridgeError as error:
+            if 'HTTP 5' in str(error) or 'HTTP 429' in str(error):
+                raise
+            receipt(b,command,'failed','启动前登记或授权核验失败，请核对后重新派单')
+            return
+        if not automatic:
             print('网页请求执行 '+p['jira_key']+'。请确认没有其他 Claude／人员正在执行此工单。',flush=True)
             if input('输入 yes 启动；其他输入拒绝：').strip().lower()!='yes':receipt(b,command,'denied','研发人员已在本机拒绝启动');return
         # Recheck receipt on server immediately before wake. Website cancellation

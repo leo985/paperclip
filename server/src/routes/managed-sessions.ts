@@ -1,8 +1,8 @@
-import { analysisExecutions } from "@paperclipai/db";
+import { analysisExecutions, deliveryWorkflows } from "@paperclipai/db";
 import { Router, type Request } from "express";
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { activityLog, agents, heartbeatRuns, issues, managedSessions, managedBindings, managedStreams, managedEvents, managedContents, managedParts, managedQuality, managedTaskFacts, managedJiraWorkloads, type Db } from "@paperclipai/db";
-import { MANAGED_BATCH_BYTES, MANAGED_PART_BYTES, managedBatchSchema, managedRegisterSchema, managedControlSchema, managedIdentitySchema, managedPartSchema, managedManifestSchema, managedMetadataSchemas } from "@paperclipai/shared";
+import { isLegacyClaudeTitleCoverage, MANAGED_BATCH_BYTES, MANAGED_PART_BYTES, managedBatchSchema, managedRegisterSchema, managedControlSchema, managedIdentitySchema, managedPartSchema, managedManifestSchema, managedMetadataSchemas } from "@paperclipai/shared";
 import { z } from "zod";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { isSeatManager, seatOwnerId } from "./dsp7-seat-owners.js";
@@ -11,6 +11,13 @@ import { containsCredential, contentBody, digest, purgeSessionBodies, timelineFo
 import { managedReportRoutes } from "./managed-session-reports.js";
 
 const uuid=(v:unknown)=>{const parsed=z.string().uuid().safeParse(v);if(!parsed.success)throw badRequest("无效的会话或任务编号");return parsed.data;};
+const managedMessageQuery = z.object({
+  after: z.coerce.number().int().nonnegative().optional(),
+  before: z.coerce.number().int().positive().optional(),
+  limit: z.coerce.number().int().optional(),
+  order: z.enum(["latest"]).optional(),
+  view: z.enum(["conversation", "terminal"]).optional(),
+});
 export function managedSessionRoutes(db:Db) {
   const router=Router();
   // Emergency write gate leaves existing private reads and the domain executor intact.
@@ -83,8 +90,33 @@ export function managedSessionRoutes(db:Db) {
       const [run]=await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id,data.runId),eq(heartbeatRuns.agentId,agent.id),eq(heartbeatRuns.companyId,agent.companyId)));
       const [task]=await tx.select().from(issues).where(and(eq(issues.id,data.taskId),eq(issues.companyId,agent.companyId)));
       const context=run?.contextSnapshot as Record<string,unknown>|null;
-      const [analysis]=task?await tx.select({id:analysisExecutions.id}).from(analysisExecutions).where(and(eq(analysisExecutions.id,task.id),eq(analysisExecutions.companyId,agent.companyId),eq(analysisExecutions.seatId,agent.id),eq(analysisExecutions.activeRunId,run?.id??"00000000-0000-0000-0000-000000000000"))):[];
-      if(!run||!task||(context?.issueId!==task.id&&context?.taskId!==task.id)||task.assigneeAgentId!==agent.id||(!analysis&&!task.description?.includes("DSP7-PILOT:")))throw forbidden("采集必须绑定本席位已登记的真实运行和工单");
+      const scopeError = "采集必须绑定本席位已登记的真实运行和工单";
+      if (!run || !task || (context?.issueId !== task.id && context?.taskId !== task.id) || task.assigneeAgentId !== agent.id)
+        throw forbidden(scopeError);
+
+      if (context?.deliveryWorkflowId !== undefined) {
+        const workflowId = z.string().uuid().safeParse(context.deliveryWorkflowId);
+        if (!workflowId.success || !task.projectId || context.issueId !== task.id ||
+            typeof context.deliveryDispatchId !== "string" || task.status === "cancelled") throw forbidden(scopeError);
+        const [flow] = await tx.select({ stages: deliveryWorkflows.stages }).from(deliveryWorkflows).where(and(
+          eq(deliveryWorkflows.id, workflowId.data),
+          eq(deliveryWorkflows.companyId, agent.companyId),
+          eq(deliveryWorkflows.projectId, task.projectId),
+        ));
+        const stage = flow?.stages.find(stage => stage.taskId === task.id && stage.runId === run.id &&
+          stage.dispatchId === context.deliveryDispatchId && stage.seatId === agent.id &&
+          stage.ownerUserId === seatOwnerId(agent.adapterConfig.dsp7Seat as Record<string, unknown>) &&
+          stage.executionMode !== "human");
+        if (!stage) throw forbidden(scopeError);
+      } else if (!task.description?.includes("DSP7-PILOT:")) {
+        const [analysis] = await tx.select({ id: analysisExecutions.id }).from(analysisExecutions).where(and(
+          eq(analysisExecutions.id, task.id),
+          eq(analysisExecutions.companyId, agent.companyId),
+          eq(analysisExecutions.seatId, agent.id),
+          eq(analysisExecutions.activeRunId, run.id),
+        ));
+        if (!analysis) throw forbidden(scopeError);
+      }
       const [existing]=await tx.select().from(managedSessions).where(and(eq(managedSessions.seatId,agent.id),eq(managedSessions.machineId,data.machine_id),eq(managedSessions.nativeSessionId,data.nativeSessionId)));
       if(existing){
         if(existing.taskId!==task.id||existing.ownerUserId!==seatOwnerId(agent.adapterConfig.dsp7Seat as Record<string,unknown>)||existing.deletedAt||existing.runId!==run.id)throw conflict("禁止跨任务、负责人或未声明轮次复用会话");
@@ -149,7 +181,7 @@ export function managedSessionRoutes(db:Db) {
           await tx.update(managedContents).set({complete}).where(eq(managedContents.id,content.id));
           if(manifest.unavailableReason||manifest.sourceTruncated)coverage="known_gap";
         }
-        if(event.eventType==="coverage")coverage="known_gap";
+        if(event.eventType==="coverage"&&!isLegacyClaudeTitleCoverage(event))coverage="known_gap";
         if(event.eventType==="phase"){
           if(!["started","passed","failed","reopened","skipped","observed"].includes(String(event.payload.status)))throw badRequest("阶段事件状态无效");
           if(["passed","skipped"].includes(String(event.payload.status))&&(!event.payload.evidence||!event.payload.gateVersion))throw badRequest("阶段完成或跳过必须提供门禁版本与证据");
@@ -188,10 +220,21 @@ export function managedSessionRoutes(db:Db) {
   });
   router.get("/companies/:companyId/managed-sessions/:sessionId/messages",async(req,res)=>{
     const session=await readable(req);noCache(res);if(session.deletedAt){res.json({items:[],next:null});return;}
-    const after=Number(req.query.after)||0;
-    const limit=Math.min(50,Math.max(1,Number(req.query.limit)||30));
-    const rows=await db.select().from(managedContents).where(and(eq(managedContents.sessionId,session.id),after?gt(managedContents.position,after):undefined)).orderBy(asc(managedContents.position)).limit(limit+1);
-    // Database position is stable under revisions; new messages append after the cursor.
+    const parsed = managedMessageQuery.safeParse(req.query);
+    if (!parsed.success) throw badRequest("会话记录查询参数无效");
+    const { after, before, limit: requestedLimit = 30, order, view } = parsed.data;
+    const latest = order === "latest";
+    if ((latest && after !== undefined) || (!latest && before !== undefined))
+      throw badRequest("会话记录游标与排序方式不匹配");
+    const limit = Math.min(50, Math.max(1, requestedLimit));
+    const kind = sql`${managedContents.manifest}->>'kind'`;
+    const rows = await db.select().from(managedContents).where(and(
+      eq(managedContents.sessionId, session.id),
+      latest ? (before ? lt(managedContents.position, before) : undefined) :
+        (after ? gt(managedContents.position, after) : undefined),
+      view === "conversation" ? sql`${kind} is distinct from 'terminal'` :
+        view === "terminal" ? sql`${kind} = 'terminal'` : undefined,
+    )).orderBy(latest ? desc(managedContents.position) : asc(managedContents.position)).limit(limit + 1);
     res.json({items:rows.slice(0,limit),next:rows.length>limit?rows[limit-1]!.position:null});
   });
   router.get("/companies/:companyId/managed-sessions/:sessionId/messages/:contentId",async(req,res)=>{

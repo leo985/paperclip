@@ -21,17 +21,43 @@ def organization_config(server, company_id):
 
 
 def configurations():
-    return [p for p in [default_config(), *sorted(default_config().parent.glob('organizations/*/*/config.json'))] if p.is_file()]
+    base = default_config().parent
+    paths = [default_config(), *sorted(base.glob('organizations/*/*/config.json')),
+             *sorted(base.glob('organizations/*/*/deepseek/config.json'))]
+    return [path for path in paths if path.is_file()]
 
 
-def select_config(server, company_id, explicit=None):
-    for path in ([Path(explicit)] if explicit else configurations()):
-        if path.is_file():
-            cfg = json.loads(path.read_text())
-            if cfg.get('paperclip_url', '').rstrip('/') == server.rstrip('/') and cfg.get('company_id') == company_id:
+def readable_profiles(paths=None, errors=None):
+    for path in configurations() if paths is None else paths:
+        try:
+            cfg = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(cfg, dict) or not all(isinstance(cfg.get(k), str) and cfg[k]
+                    for k in ('agent_id', 'company_id', 'paperclip_url')):
+                raise ValueError('missing seat identity')
+        except (OSError, ValueError):
+            if errors is not None:
+                errors.append(str(path))
+            continue
+        yield path, cfg
+
+
+def select_config(server, company_id, explicit=None, runtime_kind='claude'):
+    if runtime_kind not in ('claude', 'deepseek'):
+        raise ValueError('未知的席位运行器')
+    errors = []
+    paths = [Path(explicit)] if explicit and Path(explicit).exists() else ([] if explicit else None)
+    for path, cfg in readable_profiles(paths, errors):
+        if cfg['paperclip_url'].rstrip('/') == server.rstrip('/') and cfg['company_id'] == company_id:
+            if cfg.get('runtime_kind', 'claude') == runtime_kind:
                 return path
             if explicit:
-                raise RuntimeError('指定配置属于其他组织或网站，不能覆盖；请取消 --config 后重试')
+                raise RuntimeError('指定配置属于其他运行器，不能覆盖')
+        elif explicit:
+            raise RuntimeError('指定配置属于其他组织或网站，不能覆盖；请取消 --config 后重试')
+    if explicit and errors:
+        raise RuntimeError('指定的席位配置损坏：' + errors[0])
+    if runtime_kind == 'deepseek' and not explicit:
+        return organization_config(server, company_id).parent / 'deepseek' / 'config.json'
     return Path(explicit) if explicit else (default_config() if not default_config().exists() else organization_config(server, company_id))
 
 
@@ -55,6 +81,14 @@ def windows_watch_arguments(bridge):
     return arguments
 
 
+def windows_task_root():
+    return config_path().parent / 'windows-login'
+
+
+def windows_task_arguments():
+    return '-I "' + str(windows_task_root() / 'launcher.py') + '"'
+
+
 def activate(path):
     os.environ['DSP7_BRIDGE_CONFIG'] = str(Path(path).expanduser().resolve())
 
@@ -72,10 +106,11 @@ def route_cli(argv):
                 if index+1 < len(argv): selector = ('agent', argv[index+1])
     if selector:
         matches = []
-        for path in configurations():
-            cfg = json.loads(path.read_text())
+        for path, cfg in readable_profiles():
             values = (cfg.get('company_id'), cfg.get('company_name')) if selector[0] == 'company' else (cfg.get('agent_id'),)
-            if selector[1] in values: matches.append(path)
+            if selector[1] in values: matches.append((path, cfg))
+        if selector[0] == 'company' and len(matches) > 1:
+            matches = [(path, cfg) for path, cfg in matches if cfg.get('runtime_kind', 'claude') == 'claude']
         if len(matches) != 1: raise RuntimeError('未找到唯一的本机组织席位，请核对组织名称或席位编号')
-        activate(matches[0])
+        activate(matches[0][0])
     return argv

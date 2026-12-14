@@ -66,5 +66,5 @@ it.each([
 it("fails without usable project main identities", async () => {
   await expect(
     readAutomaticDeliverySource({} as any, "c", "p", { ...plan, mains: [] }),
-  ).rejects.toThrow("有效主工单");
+  ).rejects.toThrow("请先完成需求分析");
 });

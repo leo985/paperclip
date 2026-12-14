@@ -13,7 +13,7 @@ export function useManagementOverview(companyId: string, fixedScope?: Management
   const [params] = useSearchParams();
   const { scope, setScope } = useManagementScope(companyId, fixedScope);
   const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: authApi.getSession });
-  const collection = useManagementIssues(companyId);
+  const collection = useManagementIssues(companyId, undefined, [], { scope, projectId: params.get("projectId"), userId: session.data?.user.id });
   const seats = useQuery({ queryKey: ["dsp7-registered-seats", companyId], queryFn: () => dsp7SeatsApi.list(companyId), enabled: !!companyId, refetchInterval: 10000, retry: false });
   const live = useQuery({ queryKey: queryKeys.liveRuns(companyId), queryFn: () => heartbeatsApi.liveRunsForCompany(companyId), enabled: !!companyId, refetchInterval: 10000, retry: false });
   const users = useQuery({ queryKey: queryKeys.access.companyUserDirectory(companyId), queryFn: () => accessApi.listUserDirectory(companyId), enabled: !!companyId });

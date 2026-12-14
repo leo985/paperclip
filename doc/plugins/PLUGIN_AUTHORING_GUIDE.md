@@ -1,5 +1,7 @@
 # Plugin Authoring Guide
 
+[中文平台扩展开发指引](./PLATFORM_EXTENSION_GUIDE.zh-CN.md)涵盖扩展入口选型、系统插件开发以及交付链验收插件接入。
+
 This guide describes the current, implemented way to create a Paperclip plugin in this repo.
 
 It is intentionally narrower than [PLUGIN_SPEC.md](./PLUGIN_SPEC.md). The spec includes future ideas; this guide only covers the alpha surface that exists now.
@@ -617,3 +619,32 @@ pnpm build
 
 For image-supplied plugins and the persistent shell lifecycle, see
 [Distribution plugins](DISTRIBUTION-PLUGINS.md).
+
+## Delivery evidence and checks before acceptance (DSP7)
+
+Declare a contribution in `deliveryExtensions` with protocol version 1, anchor `beforeAcceptance`, and input contract `build-artifact/v1`. Evidence uses `delivery.evidence.provide`. A required check uses `delivery.checks.provide`. Implement `onEvaluateDeliveryExtension(input)` and return a versioned result. The host uses verified functional-test receipts, manual deliveries or registered prior deliveries. It rechecks the input, organization authorization and package digest when the operator signs.
+
+The [build report sample](./examples/delivery-build-report/worker.mjs) reads an HTTP endpoint declared in the binding configuration. Its [manifest](./examples/delivery-build-report/manifest.mjs) exposes both contribution kinds. The endpoint accepts `issue` and `version` query parameters. A successful response contains `issue`, `version`, `status` (`passed` or `failed`), a stable report `id`, independent `reportVersion`, ISO timestamp `observedAt`, and an HTTP(S) report `url`. HTTP 202/404 means that the service has not archived a report yet. Check calls can return `pending` and are polled with the original operation ID. Keep that ID stable across technical retries; providers that submit work must support idempotent submission or lookup by this ID.
+
+Install a clean built package from disk or the instance's registry. The host hashes the package directory at activation and verifies it on restart. Ship ordinary files in this directory; symlinks, checkout metadata and development dependencies belong outside the deployed artifact. Delivery workers can read only the verified package directory. Bundle the SDK and runtime dependencies before installation; host `node_modules`, runtime transpilers and external files are not available. For this sample, from a built workspace:
+
+```sh
+out=$(mktemp -d)
+sample=doc/plugins/examples/delivery-build-report
+cp "$sample/manifest.mjs" "$sample/package.json" "$out/"
+NODE_PATH="$PWD/server/node_modules" pnpm exec esbuild "$sample/worker.mjs" --bundle --platform=node --format=esm --target=node22 --banner:js='import {createRequire as __makeRequire} from "node:module";const require=__makeRequire(import.meta.url);' --outfile="$out/worker.mjs"
+pnpm paperclipai plugin install "$out"
+```
+
+Each returned evidence item must supply its own `version` (the report revision) and `artifactVersion` (the checked build). An old report without the build association is retained for audit but cannot authorize a new signature. Changing organization plugin configuration invalidates its current proofs. Jira material fingerprints are not build versions. Existing instances pinned to incompatible workers require an explicitly approved replacement workflow; never backfill a proof by guessing the build.
+
+In **交付链 → 验收前插件扩展**, choose the organization or project, grant the contribution, add it to the template, set its JSON parameters and publish. A project grant overrides the organization grant for that project. The optional connection reference must resolve to an active shared connection in the current organization. The SDK receives its reference; credentials remain governed by the existing connection and secret APIs. Use a read-only trusted report service for the sample. Plugin upgrades require approval of the new digest and publication of a matching template. Existing workflows keep the pinned version.
+
+For rollback to a host predating this feature, first query active workflows whose template contains required checks. Drain them or retain a compatible scheduler and signer. Keep the signature constraint from migration 0311 in place while these records exist.
+
+```sql
+SELECT company_id, project_id, id, state
+FROM delivery_workflows
+WHERE state NOT IN ('completed', 'cancelled')
+  AND config #> '{template,definition,extensions}' @> '[{"kind":"check"}]'::jsonb;
+```

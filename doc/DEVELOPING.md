@@ -1685,3 +1685,11 @@ scripts/deploy-intranet.py
 发布其他改动时，复制 `scripts/intranet-release/delivery-lookup-detail.json` 并更新清单，通过 `scripts/deploy-intranet.py <清单路径>` 执行。后端清单可指定单个 HTTP handler，也可指定完整服务或共享模块。前端以现网入口可达的资源为基线，清单通过稳定文本定位资源，再指定替换的组件或精确片段。词条或组件定位匹配数量发生变化时，脚本会停止，以便核对现网文件并更新清单。
 
 脚本在远端私有目录保存候选文件、校验清单及发布回执。预检校验候选脚本和后端模块加载，无线上安装和重启。正式发布核对基线，备份被替换文件。后端变更还会检查正在执行的 heartbeat 并备份数据库，再重启服务。脚本校验页面及更新资源的 HTTP 响应和 SHA-256。验证失败时恢复被替换文件并校验回滚。远端发布进程独立于终端连接；断线后从脚本打印的目录查看 `job.json`、`deployment.log` 及 `release.json` 或 `rollback.json`。数据库迁移、依赖安装和席位客户端分发应按各自发布流程处理。
+
+多个发布并发时，远端工作进程最多等待发布锁 20 分钟。拿到锁后会再次检查线上基线。显式发布 Bridge 时，安装前复核两个安装脚本、ZIP 和清单的基线，安装后通过 HTTP 校验这四个文件，包括本次未替换的文件。命令行显示当前阶段，`job.json` 的 `phaseStartedAt` 记录各阶段开始时间。服务重启后最多等待 240 秒通过健康检查。
+
+内网后端发布优先使用与数据库主版本一致的 `pg_dump` 和 `psql`。可以通过 `PAPERCLIP_PG_DUMP_PATH`、`PAPERCLIP_PSQL_PATH` 指定，或将配套客户端放在部署账号的 `~/.local/share/paperclip/postgres-client/<主版本>/bin/` 下。发布回执记录备份引擎和可用于恢复的 `psql` 路径。原生工具直接生成 gzip 压缩的完整 SQL 快照，切换前仍检查压缩文件完整性。缺少配套客户端时沿用原备份引擎。
+
+## 交付链验收前插件
+
+插件开发、安装和模板配置见[开发指引](plugins/PLUGIN_AUTHORING_GUIDE.md)。使用 `pnpm exec vitest run server/src/__tests__/delivery-build-report-worker.test.ts server/src/routes/delivery-workflows.test.ts ui/src/pages/DeliveryTemplates.test.tsx` 验证示例 Worker、数据库验收门禁和模板界面。

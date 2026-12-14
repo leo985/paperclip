@@ -70,7 +70,7 @@ describe("seat owner identity for group mentions", () => {
     expect(f.query().sql).toContain('"personnel_people"."user_id"');
     expect(f.query().sql).not.toContain('"personnel_people"."company_id"');
   });
-  it.each([{ people: [] }, { people: [owner, { externalId: "another-user", name: owner.name }] }])("rejects absent or ambiguous identity instead of guessing by name", async ({ people }) => {
-    await expect(resolveSeatGroupOwner(fixture(people).db, agent, "corp")).rejects.toThrow("未唯一关联");
+  it.each([{ people: [] }, { people: [owner, { externalId: "another-user", name: owner.name }] }])("omits the mention when identity is absent or ambiguous", async ({ people }) => {
+    await expect(resolveSeatGroupOwner(fixture(people).db, agent, "corp")).resolves.toBeNull();
   });
 });

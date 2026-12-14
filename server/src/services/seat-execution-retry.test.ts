@@ -8,7 +8,7 @@ import { retryStoppedSeatExecution } from "./seat-execution-retry.js";
 import { recordSeatStopIntent, recordBoardSeatStopIntent } from "./seat-execution-stop.js";
 import { platformAuthorization, platformDispatchRecord } from "../routes/dsp7-jira-dispatch.js";
 import { heartbeatService } from "./heartbeat.js";
-import { executeOutbound, pendingOutbound } from "./dsp7-outbound.js";
+import { claimOutbound, executeOutbound, outboundSkills, pendingOutbound, receiveOutbound } from "./dsp7-outbound.js";
 import type { AdapterExecutionContext } from "../adapters/types.js";
 
 // Optional isolated database supplied by the regression runner; never use an
@@ -109,4 +109,29 @@ it("a generic retry wake cannot succeed without a local startup intent", async (
   const agentId = randomUUID();
   const result = await executeOutbound({ runId: randomUUID(), agent: { id: agentId }, context: { wakeReason: "transient_failure_retry" } } as unknown as AdapterExecutionContext);
   assert.equal(result.exitCode, 1); assert.equal(result.errorCode, "dsp7_local_start_required"); assert.equal(pendingOutbound(agentId), undefined);
+});
+
+it("routes outbound work without sending platform MCP servers or skills to the seat", async () => {
+  const agentId = randomUUID();
+  const runId = randomUUID();
+  const taskId = randomUUID();
+  const result = executeOutbound({
+    runId,
+    agent: {id:agentId,companyId:randomUUID(),adapterType:"claude_local"},
+    authToken:"test-run",
+    config:{paperclipRuntimeSkills:[{source:"/unused-platform-skill"}]},
+    context:{issueId:taskId,wakeReason:"本地研发人员主动启动交互会话；工单"},
+    runtimeMcp:{getServers:() => { throw new Error("platform MCP must not be inspected"); }},
+  } as unknown as AdapterExecutionContext);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const job = pendingOutbound(agentId);
+  assert.ok(job);
+  const packet = await claimOutbound(job);
+  await receiveOutbound(job,{sequence:1,result:{exitCode:0,signal:null,timedOut:false}});
+  assert.equal((await result).exitCode,0);
+  assert.ok("taskId" in packet);
+  assert.equal(packet.taskId,taskId);
+  assert.equal("skills" in packet,false);
+  assert.equal("mcp" in packet,false);
+  assert.equal((await outboundSkills({ agentId, companyId:randomUUID(), adapterType:"claude_local", config:{} })).supported,false);
 });

@@ -45,13 +45,13 @@ class JiraAssigneePolicyTest(unittest.TestCase):
             b.update.assert_not_called()
 
     def test_platform_queue_authority_does_not_depend_on_assignee(self):
-        b = Mock(); b.cfg = {'_platform_dispatches': {'task': 'grant'}}
+        b = Mock(); b.platform_dispatches = {'task': 'grant'}
         p = {'task_id': 'task', 'details': {'platform_dispatch': True, 'assignee': 'chenjj1708', 'project_id': 'project', 'source_workspace_id': 'workspace'}}
         self.assertTrue(authorized(b, p, self.rule))
         self.assertFalse(authorized(b, p, {**self.rule, 'enabled': False}))
         self.assertTrue(authorized(b, p, {**self.rule, 'workspaceId': 'other'}))
         self.assertFalse(authorized(b, p, {**self.rule, 'projectId': 'other'}))
-        b.cfg['_platform_dispatches'] = {}
+        b.platform_dispatches = {}
         self.assertFalse(authorized(b, p, self.rule))
 
 

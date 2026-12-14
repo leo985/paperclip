@@ -1,3 +1,4 @@
+import { deliveryExtensionBindingSchema, deliveryExtensionKeySchema } from "./delivery-extensions.js";
 import { z } from "zod";
 export const DELIVERY_ENTRY_CHECKS = {
   title: "条目标题已填写",
@@ -32,6 +33,13 @@ export const deliveryTemplateStageSchema = z
     reviewExecutorUserId: z.string().min(1).max(200).optional(),
     taskSequence: z.enum(["work_only", "work_then_review"]).optional(),
     reviewSeatId: z.string().uuid().optional(),
+    seatReviewConfirmation: z.discriminatedUnion("mode", [
+      z.object({ mode: z.literal("none") }).strict(),
+      z.object({ mode: z.literal("seat_owner") }).strict(),
+      z.object({ mode: z.literal("specified_user"), userId: z.string().min(1).max(200) }).strict(),
+    ]).optional(),
+    reuseDesignReview: z.literal(true).optional(),
+    requirementsReviewSeatId: z.string().uuid().optional(),
     rejectionHandling: z.enum(["automatic_rework", "pause"]).optional(),
   })
   .strict()
@@ -58,9 +66,24 @@ export const deliveryAutomaticRepairSchema = z.object({
   }).strict().refine(r=>r.developmentSeatId!==r.reviewSeatId,"修复与独立评审必须使用不同席位")).min(1).max(50),
 }).strict().refine(value=>new Set(value.routes.map(r=>r.module)).size===value.routes.length,"模块路由不能重复");
 export type DeliveryAutomaticRepairPolicy = z.infer<typeof deliveryAutomaticRepairSchema>;
+export const deliveryIndependentNodeSchema = z.object({
+  nodeKey: deliveryExtensionKeySchema,
+  title: z.string().trim().min(1).max(100),
+  mode: z.literal("human"),
+  afterStage: z.literal("design"),
+  beforeStage: z.literal("coding"),
+  assigneeUserId: z.string().trim().min(1).max(200),
+}).strict();
+export type DeliveryIndependentNode = z.infer<typeof deliveryIndependentNodeSchema>;
+
 export const deliveryTemplateDefinitionSchema = z
   .object({
     inheritOrganization: z.boolean().optional(),
+    independentNodes: z.array(deliveryIndependentNodeSchema).max(10)
+      .refine(nodes => new Set(nodes.map(node => node.nodeKey)).size === nodes.length, "独立办理节点标识重复").optional(),
+    extensions: z.array(deliveryExtensionBindingSchema.extend({
+      pin: z.object({ version: z.string().min(1), digest: z.string().regex(/^sha256:[a-f0-9]{64}$/) }).strict().optional(),
+    })).max(20).refine(items => new Set(items.map(item => item.bindingId)).size === items.length, "扩展绑定标识重复").optional(),
     name: z.string().trim().min(1).max(100),
     stages: z
       .object({
@@ -72,13 +95,39 @@ export const deliveryTemplateDefinitionSchema = z
       })
       .strict(),
     automaticRepair: deliveryAutomaticRepairSchema.optional(),
+    startAfterAnalysisPublication: z.literal(true).optional(),
+    analysisPublicationRepairGrant: z.object({
+      environmentReference: z.string().trim().url().max(2000).refine(value => {
+        try {
+          const url = new URL(value);
+          return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
+        } catch { return false; }
+      }, "请使用不含凭据的测试环境 HTTP(S) 链接"),
+    }).strict().optional(),
     codingExecution: z.enum(["parallel", "serial"]),
     waitingNotifications: z.boolean(),
   })
   .strict()
   .superRefine((value, ctx) => {
+    if (value.independentNodes?.length && (!value.stages.design.enabled || !value.stages.coding.enabled)) {
+      ctx.addIssue({ code: "custom", path: ["independentNodes"], message: "独立办理节点需要启用设计和编码阶段" });
+    }
+    for (const stage of stages) {
+      if (value.stages[stage].reuseDesignReview && !value.stages[stage].requirementsReviewSeatId)
+        ctx.addIssue({code:"custom", message:"复用设计评审单时须选择需求评审席位"});
+      if (value.stages[stage].requirementsReviewSeatId &&
+        (stage !== "design" || !value.stages.analysis.enabled || !value.stages.design.enabled || value.stages.design.taskSequence !== "work_then_review"))
+        ctx.addIssue({code: "custom", message: "需求符合性评审需要同时启用需求分析及设计工作单 → 设计评审单"});
+    }
+    if (!value.inheritOrganization && value.startAfterAnalysisPublication &&
+      (!value.stages.analysis.enabled || !value.stages.design.enabled ||
+        value.stages.design.start !== "automatic" || value.stages.design.workExecution === "human"))
+      ctx.addIssue({ code: "custom", message: "分析发布后自动启动交付链需要启用分析和设计，并配置设计由席位自动执行" });
     if (value.automaticRepair && (!value.stages["functional-test"].enabled || value.stages["functional-test"].workExecution === "human"))
       ctx.addIssue({code:"custom",message:"自动修复需要启用 Agent 功能测试"});
+    if (value.analysisPublicationRepairGrant &&
+      (value.inheritOrganization || !value.startAfterAnalysisPublication || !value.automaticRepair))
+      ctx.addIssue({ code: "custom", message: "发布后自动返工授权需要项目同时启用分析发布后自动启动和测试失败自动修复" });
     if (!stages.some((stage) => value.stages[stage].enabled))
       ctx.addIssue({ code: "custom", message: "至少启用一个交付阶段" });
     for (const stage of ["analysis", "functional-test"] as const)
@@ -127,6 +176,8 @@ export const publishDeliveryTemplateSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
+    if (value.definition.analysisPublicationRepairGrant && !value.projectId)
+      ctx.addIssue({ code: "custom", message: "请在具体项目的模板中授权发布后自动返工" });
     const first = stages.find(stage => value.definition.stages[stage].enabled);
     if (!value.definition.inheritOrganization && first && !value.definition.stages[first].entryChecks?.length)
       ctx.addIssue({code:"custom",message:"请为交付链开始节点至少选择一项准入检查条件"});
@@ -142,7 +193,10 @@ export const DELIVERY_REVIEW_LABELS = { design: "设计评审单", coding: "代�
 export type DeliveryReviewStage = keyof typeof DELIVERY_REVIEW_LABELS;
 export function deliverySequenceLabel(stage: keyof typeof DELIVERY_WORK_LABELS, policy: DeliveryTemplateDefinition["stages"]["design"]) {
   const review = DELIVERY_REVIEW_LABELS[stage as DeliveryReviewStage];
-  return DELIVERY_WORK_LABELS[stage] + (policy.workExecution ? (policy.workExecution === "human" ? "（人工）" : "（Agent）") : "") + (policy.taskSequence === "work_then_review" && review ? " → " + review + (deliveryReviewExecution(stage, policy) === "agent" ? "（独立席位执行）" : "（负责人评审）") : "");
+  const bySeat = deliveryReviewExecution(stage, policy) === "agent" || !!policy.reuseDesignReview;
+  const confirmation = policy.seatReviewConfirmation;
+  const suffix = (bySeat || policy.requirementsReviewSeatId) && confirmation && confirmation.mode !== "none" ? " → 人工确认评审结果" : "";
+  return DELIVERY_WORK_LABELS[stage] + (policy.workExecution ? (policy.workExecution === "human" ? "（人工）" : "（Agent）") : "") + (policy.taskSequence === "work_then_review" && review ? " → " + review + (bySeat ? "（独立席位执行）" : "（负责人评审）") + suffix : "");
 }
 export function matchesDeliveryWorkType(stage: string, review: boolean, type: string) {
   const isReview = /评审|审查/.test(type);

@@ -324,7 +324,7 @@ const support = await getEmbeddedPostgresTestSupport();
           e.id,
           `analysis:${runId}:fixture`,
         ),
-      ).not.toBeNull();
+      ).toMatchObject({ decisionId: d.id });
       expect(
         await analysisWaitScope(db, cid, sid, e.id, "analysis:old-run:fixture"),
       ).toBeNull();
@@ -341,16 +341,16 @@ const support = await getEmbeddedPostgresTestSupport();
             })
         ).status,
       ).toBe(409);
-      expect(
-        (
-          await request(app())
-            .post(url + `/${e.id}/decisions/${d.id}/answer`)
-            .send({
-              answer: "Allowed only in isolation",
-              contentDigest: d.contentDigest,
-            })
-        ).status,
-      ).toBe(200);
+      const replies = await Promise.all(["手机答复", "桌面答复"].map(answer =>
+        request(app()).post(url + `/${e.id}/decisions/${d.id}/answer`).send({ answer, contentDigest: d.contentDigest }),
+      ));
+      expect(replies.map(reply => reply.status).sort()).toEqual([200, 409]);
+      const saved = await request(app()).get(url + `/by-task/${e.id}`).query({ decisionId: d.id });
+      expect(saved.body.analysis.decisions[0]).toMatchObject({
+        id: d.id, status: "answered", answeredBy: "local-board",
+        answer: replies[0].status === 200 ? "手机答复" : "桌面答复",
+      });
+      expect(await analysisWaitScope(db, cid, sid, e.id, `analysis:${runId}:fixture`)).toBeNull();
       expect(
         (
           await request(app("", "", true))
@@ -433,6 +433,10 @@ const support = await getEmbeddedPostgresTestSupport();
       expect((await request(app()).post(url + `/${e.id}/decisions/${rd.id}/answer`)
         .send({ answer: "approve", contentDigest: rd.contentDigest })).status).toBe(409);
       const documents = ["intake.md", "requirements.json", "analysis.md"].map(path => ({path,content:"review text",sha256:createHash("sha256").update("review text").digest("hex")}));
+      for (const file of delivery.artifacts) {
+        const reviewed = documents.find(doc => doc.path === file.path);
+        if (reviewed) file.sha256 = reviewed.sha256;
+      }
       expect((await request(app("", "", true)).post(cb + "/observe").send({...body,snapshot:{...snapshot,phase:"P3",completedPhases:["P0","P1","P2"],reviewMaterials:{runId,inputDigest:delivery.inputDigest,capturedAt:new Date().toISOString(),documents,evidenceSha256:"a".repeat(64),evidence:[]}},waiting:true})).status).toBe(200);
       expect(
         (
@@ -480,6 +484,7 @@ const support = await getEmbeddedPostgresTestSupport();
       ).toBe(409);
       const detail = await request(app()).get(url + `/${e.id}`);
       expect(detail.body.execution.state).toBe("local_completed");
+      expect(detail.body.execution.snapshot.reviewMaterials.documents).toEqual(documents);
       expect(detail.body.execution.publication).toBeNull();
       expect((await request(app("","",true)).post(cb+"/delivery").send({...body,delivery})).status).toBe(200);
       expect(detail.body.execution.qingzhouWriteback).toMatchObject({status:"failed",error:expect.stringContaining("未上传分析正文")});

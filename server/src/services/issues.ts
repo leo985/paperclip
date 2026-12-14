@@ -1763,6 +1763,8 @@ export interface IssueFilters {
   originId?: string;
   includeRoutineExecutions?: boolean;
   excludeRoutineExecutions?: boolean;
+  managementView?: boolean;
+  metadataOnly?: boolean;
   includePluginOperations?: boolean;
   includeBlockedBy?: boolean;
   includeBlockedInboxAttention?: boolean;
@@ -3004,7 +3006,7 @@ function shouldIncludePluginOperationIssues(filters: IssueFilters | undefined) {
     filters?.originKind ||
     filters?.originKindPrefix ||
     filters?.originId ||
-    filters?.projectId,
+    (filters?.projectId && !filters.managementView),
   );
 }
 
@@ -6195,7 +6197,7 @@ async function blockedInboxIssueConditions(
   if (unreadForUserId)
     conditions.push(unreadForUserCondition(companyId, unreadForUserId));
   if (filters?.projectId)
-    conditions.push(eq(issues.projectId, filters.projectId));
+    conditions.push(filters.projectId === "__none__" ? isNull(issues.projectId) : eq(issues.projectId, filters.projectId));
   if (filters?.workspaceId) {
     conditions.push(
       or(
@@ -7874,7 +7876,7 @@ export function issueService(db: Db) {
         conditions.push(unreadForUserCondition(companyId, unreadForUserId));
       }
       if (filters?.projectId)
-        conditions.push(eq(issues.projectId, filters.projectId));
+        conditions.push(filters.projectId === "__none__" ? isNull(issues.projectId) : eq(issues.projectId, filters.projectId));
       if (filters?.workspaceId) {
         conditions.push(
           or(
@@ -7972,6 +7974,16 @@ export function issueService(db: Db) {
           ISSUE_LIST_DESCRIPTION_MAX_CHARS,
         ),
       }));
+      if (filters?.metadataOnly) {
+        const metadataRows: IssueWithLabelsAndRun[] = rows.map(row => ({
+          ...row,
+          labels: [],
+          labelIds: [],
+          activeRun: null,
+        }));
+        return metadataRows;
+      }
+
       const withLabels = await withIssueLabels(db, rows);
       const runMap = await activeRunMapForIssues(db, withLabels);
       const withRuns = withActiveRuns(withLabels, runMap);
@@ -8136,7 +8148,7 @@ export function issueService(db: Db) {
       if (filters?.assigneeUserId)
         conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
       if (filters?.projectId)
-        conditions.push(eq(issues.projectId, filters.projectId));
+        conditions.push(filters.projectId === "__none__" ? isNull(issues.projectId) : eq(issues.projectId, filters.projectId));
       if (filters?.workspaceId) {
         conditions.push(
           or(

@@ -1,7 +1,8 @@
+import { SeatJiraReview } from "./SeatJiraReview";
 import { AutomaticDeliveryStart } from "./AutomaticDeliveryStart";
 import { deliveryReviewEntryStage } from "@/lib/delivery-review-entry";
 import { deliveryTemplatesApi } from "@/api/delivery-templates";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@/lib/router";
 import {
@@ -10,14 +11,18 @@ import {
   deliverySequenceLabel,
   deliveryRecordLabel,
   deliveryReviewDigest,
-  DELIVERY_STAGE_MAX_RESUMES,
+  seatReviewResultPassed,
+  deliveryFormalReviewRequest,
   type DeliverySnapshot,
   type DeliveryStageRecord,
 } from "@paperclipai/shared";
+import { DeliveryExtensionResults } from "./DeliveryExtensions";
 import { deliveryPlanPreviewQuery, deliveryWorkflowApi } from "@/api/delivery-workflows";
 import { Button } from "./ui/button";
+import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { Input } from "./ui/input";
 import { DeliveryRepairControls } from "./DeliveryRepairControls";
+import { DeliveryStageRecovery } from "./DeliveryStageRecovery";
 const field =
   "w-full rounded-md border border-border bg-background p-2 text-sm";
 const states: Record<string, string> = {
@@ -65,7 +70,7 @@ export function DeliveryWorkflowPanel({
   const definition = template.data?.effective.definition;
   const requestedReview = snapshot.plan.items.find(item => item.key === initialReviewKey && item.parentKey);
   const requestedReviewStage = requestedReview && deliveryReviewEntryStage(requestedReview);
-  const flow = workflows.data?.[0];
+  const flow = workflows.data?.find(instance => instance.state !== "cancelled");
   const displayDefinition = flow?.config.template?.definition ?? definition;
   const canOpenPlan = canManage && (!flow || (flow.config.entryScope
     ? ["active", "acceptance"].includes(flow.state)
@@ -76,10 +81,16 @@ export function DeliveryWorkflowPanel({
     enabled: canOpenPlan && workflows.isSuccess && !flow,
   });
   const canShowPlan = (canOpenPlan && workflows.isSuccess) || !!flow?.stages.length;
-  const canViewWithoutGenerating = canShowPlan && (!!savedPlan.data || !canOpenPlan);
+  const [planOpen, setPlanOpen] = useState(false);
+  const opener = useRef<HTMLElement | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  function openPlan(from: HTMLElement | null) {
+    opener.current = from;
+    setPlanOpen(true);
+  }
   useEffect(() => {
-    if (viewPlanRequest !== undefined && canViewWithoutGenerating) setExpanded(true);
-  }, [viewPlanRequest, canViewWithoutGenerating]);
+    if (viewPlanRequest !== undefined) openPlan(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  }, [viewPlanRequest]);
   const checkingPlan = !flow && (savedPlan.isPending || (savedPlan.isFetching && !savedPlan.data));
   const planLookupFailed = !flow && savedPlan.isError && !savedPlan.data;
   const planLabel = flow || savedPlan.data ? "查看计划"
@@ -115,9 +126,12 @@ export function DeliveryWorkflowPanel({
         {canShowPlan && (
           <Button
             variant="outline"
+            ref={trigger}
+            aria-haspopup={flow || savedPlan.data ? "dialog" : undefined}
             disabled={!expanded && checkingPlan}
-            onClick={() => {
-              if (!expanded && planLookupFailed) void savedPlan.refetch();
+            onClick={event => {
+              if (!expanded && (flow || savedPlan.data)) openPlan(event.currentTarget);
+              else if (!expanded && planLookupFailed) void savedPlan.refetch();
               else setExpanded(!expanded);
             }}
           >
@@ -189,7 +203,7 @@ export function DeliveryWorkflowPanel({
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <p className="font-medium">
                     {s.parentKey && flow.config.entryScope && s.parentKey + " · "}{deliveryRecordLabel(s)}{" "}
-                    · {s.historicalVerification && s.state === "review" ? "历史交付待核验" : s.executionMode === "human" && s.state === "review" ? s.reviewWorkKeys ? "待人工评审" : "待人工办理" : states[s.state]}
+                    · {s.recoveryStatus === "reconciliation_required" ? "旧运行结果待核验" : s.historicalVerification && s.state === "review" ? "历史交付待核验" : s.executionMode === "human" && s.state === "review" ? s.reviewWorkKeys ? "待人工评审" : "待人工办理" : s.state === "review" && !s.review && s.seatReviewConfirmation && seatReviewResultPassed(s) ? "待确认席位评审结果" : states[s.state]}
                   </p>
                   <Link
                     className="text-sm underline"
@@ -201,10 +215,13 @@ export function DeliveryWorkflowPanel({
                   >
                     {s.stage === "analysis" && !s.priorCompletion
                       ? "分析、决定与正式发布"
-                      : "执行记录与完整对话"}
+                      : s.independentNode ? "打开办理任务" : "执行记录与完整对话"}
                   </Link>
                 </div>
-                <p className="text-xs text-muted-foreground">工单：{s.jiraKey??"条目级分析"} · 前置：{s.dependsOn?.length?s.dependsOn.map(id=>flow.stages.find(p=>p.taskId===id)?.jiraKey??"需求分析").join("、"):"流程起点"}{s.executionMode==="human"&&!s.historicalVerification?s.reviewWorkKeys?" · 由负责人完成正式评审并登记结论":" · 由负责人完成人工工作单并登记交付":""}</p>
+                <p className="text-xs text-muted-foreground">工单：{s.independentNode ? "平台独立办理任务" : s.jiraKey ?? "条目级分析"} · 前置：{s.dependsOn?.length ? s.dependsOn.map(id => {
+                  const upstream = flow.stages.find(node => node.taskId === id);
+                  return upstream?.jiraKey ?? (upstream ? deliveryRecordLabel(upstream) : "待核对");
+                }).join("、") : "流程起点"}{s.executionMode==="human"&&!s.historicalVerification?s.reviewWorkKeys?" · 由负责人完成正式评审并登记结论":" · 由负责人完成人工工作单并登记交付":""}</p>
                 {!s.branchBlocked && s.startMode === "confirmation" &&
                   !s.startApprovedBy &&
                   !s.runId &&
@@ -224,7 +241,8 @@ export function DeliveryWorkflowPanel({
                 {s.priorCompletion && <div className="space-y-2 text-sm"><p>启动前已完成 · 版本 {s.priorCompletion.version} · 确认人 {s.priorCompletion.by}</p>{s.priorCompletion.jiraEvidence?.reviewResult && <p>Jira 结果描述：{s.priorCompletion.jiraEvidence.reviewResult}</p>}{s.priorCompletion.jiraEvidence?.testResult && <p>Jira 结果描述：{s.priorCompletion.jiraEvidence.testResult}</p>}{s.priorCompletion.passedTests !== undefined && <p>功能测试全部通过：{s.priorCompletion.passedTests} 项</p>}{s.priorCompletion.artifactReferences.map(url=><p key={url}><a className="underline" href={url} target="_blank" rel="noreferrer">已有成果</a></p>)}<a className="underline" href={s.priorCompletion.reviewReference} target="_blank" rel="noreferrer">正式评审／完成依据</a></div>}
                 {s.manualDelivery && <div className="space-y-2 text-sm"><p>人工交付版本：{s.manualDelivery.version}</p>{s.manualDelivery.artifactReferences.map(url=><p key={url}><a className="underline" href={url} target="_blank" rel="noreferrer">正式交付材料</a></p>)}</div>}
                 {s.jiraKey && <p className="text-sm">{s.jiraKey}</p>}
-                {s.message && <p className="text-sm">{s.message}</p>}
+                {s.message && !(s.state === "waiting" && s.question && deliveryFormalReviewRequest(s, s.question.text)) &&
+                  <p className="text-sm">{s.message}</p>}
                 {!!s.repairHistory?.length && (
                   <details className="text-sm">
                     <summary>
@@ -302,6 +320,13 @@ export function DeliveryWorkflowPanel({
                     </details>
                   </div>
                 )}
+                {!!s.formalReviewHistory?.length && <details className="text-sm" open>
+                  <summary>本节点审签记录</summary>
+                  {s.formalReviewHistory.map(result => <p key={result.digest}>
+                    {result.decision === "approve" ? "通过" : "退回"} · {result.note} ·{" "}
+                    <a className="underline" href={result.reference} target="_blank" rel="noreferrer">查看 Jira 同步记录</a>
+                  </p>)}
+                </details>}
                 {s.question && !s.question.answer && s.state === "waiting" && (
                   <WorkflowAction
                     companyId={companyId}
@@ -315,13 +340,15 @@ export function DeliveryWorkflowPanel({
                   (s.requiresReview ??
                     ["design", "test-cases"].includes(s.stage)) &&
                   deliveryReviewDigest(s) &&
+                  (!s.seatReviewConfirmation || seatReviewResultPassed(s)) &&
                   !s.review && (
                     <WorkflowAction
+                      key={deliveryReviewDigest(s) ?? s.taskId}
                       companyId={companyId}
                       flowId={flow.id}
                       stage={s}
                       action="review"
-                      automaticRework={flow.config.template?.definition.stages[s.stage].rejectionHandling === "automatic_rework"}
+                      automaticRework={!s.independentNode && flow.config.template?.definition.stages[s.stage].rejectionHandling === "automatic_rework"}
                       refresh={() => void workflows.refetch()}
                     />
                   )}
@@ -329,8 +356,8 @@ export function DeliveryWorkflowPanel({
                   <summary>返工与评审记录（{s.reworkHistory.length} 轮）</summary>
                   {s.reworkHistory.map(r=><div key={r.round} className="space-y-2 border-t border-border py-2">
                     <p>第 {r.round} 轮 · {r.rejection.at} · {r.rejection.by}</p>
-                    <p>{r.kind === "scope_change" ? "范围变更" : "修改要求"}：{r.rejection.note}</p>
-                    <a className="underline" href={r.rejection.reference} target="_blank" rel="noreferrer">{r.kind === "scope_change" ? "查看来源主工单" : "查看退回结论"}</a>
+                    <p>{r.kind === "scope_change" ? "范围变更" : r.kind === "upstream_design" ? "编码反馈设计问题" : "修改要求"}：{r.rejection.note}</p>
+                    <a className="underline" href={r.rejection.reference} target="_blank" rel="noreferrer">{r.kind === "scope_change" ? "查看来源主工单" : r.kind === "upstream_design" ? "查看反馈工单" : "查看退回结论"}</a>
                     {r.previous.manualDelivery && <><p>退回版本：{r.previous.manualDelivery.version}</p>{r.previous.manualDelivery.artifactReferences.map(url=><p key={url}><a className="underline" href={url} target="_blank" rel="noreferrer">原交付材料</a></p>)}</>}
                     {r.previous.receipt?.artifacts.map(a=><p key={a.path}>{a.downloadUrl ? <a className="underline" href={a.downloadUrl} target="_blank" rel="noreferrer">{a.path}</a>:a.path} · {a.sha256}</p>)}
                     {r.previous.review && <p>原评审结论：{r.previous.review.decision === "approve" ? "通过（已失效）" : "退回"} · {r.previous.review.note}</p>}
@@ -342,7 +369,7 @@ export function DeliveryWorkflowPanel({
                     {s.review.decision === "approve"
                       ? "本版本正式评审结论已核验"
                       : "本版本评审退回"}{" "}
-                    ·{" "}
+                    · {s.review.note} ·{" "}
                     <a
                       className="underline"
                       href={s.review.reference}
@@ -353,86 +380,108 @@ export function DeliveryWorkflowPanel({
                     </a>
                   </p>
                 )}
-                {s.state === "interrupted" &&
+                {flow.state === "active" && (s.state === "interrupted" || s.recoveryStatus === "reconciliation_required") &&
                   s.stage !== "analysis" &&
                   canManage && (
-                    <Retry
+                    <DeliveryStageRecovery
                       companyId={companyId}
                       flowId={flow.id}
                       taskId={s.taskId}
                       resumeCount={s.resumeCount ?? 0}
-                      refresh={() => void workflows.refetch()}
+                      recoveryStatus={s.recoveryStatus}
+                      manualStopRunId={s.recoveryManualStopRunId}
+                      manuallyConfirmedRunId={s.recoveryManuallyConfirmedRunId}
+                      reconciliationRunId={s.recoveryReconciliationRunId}
+                      refresh={() => workflows.refetch()}
                     />
                   )}
               </li>
             ))}
           </ol>
+          {!!flow.config.template?.definition.extensions?.length &&
+            <DeliveryExtensionResults companyId={companyId} workflowId={flow.id} canManage={canManage}/>}
           {flow.state === "acceptance" && canManage && (flow.config.entryScope || (snapshot.plan.mains?.length ?? 0) < 2) && (
             <WorkflowAction
               companyId={companyId}
               flowId={flow.id}
-              fingerprint={flow.config.entryScope?.acceptanceDigest ?? flow.fingerprint}
+              fingerprint={flow.config.extensionAcceptanceDigest ?? flow.config.entryScope?.acceptanceDigest ?? flow.fingerprint}
               action="accept"
               refresh={() => void workflows.refetch()}
             />
           )}
-          {flow.acceptance && (
-            <a
-              className="underline"
-              href={flow.acceptance.reference}
-              target="_blank"
-              rel="noreferrer"
-            >
-              查看正式验收结论
-            </a>
-          )}
+          {flow.acceptance && <p className="text-sm">
+            验收结论 · {flow.acceptance.note}{" "}
+            {flow.acceptance.reference !== "#delivery-workflow" &&
+              <a className="underline" href={flow.acceptance.reference} target="_blank" rel="noreferrer">查看验收依据</a>}
+          </p>}
         </>
       ) : !expanded ? (
         <p className="text-sm text-muted-foreground">
           尚未启动。{savedPlan.data && "查看交付计划后，授权启动。"}
         </p>
       ) : null}
-      {expanded && canShowPlan && (
-        <AutomaticDeliveryStart key={`${companyId}:${snapshot.id}`} companyId={companyId} snapshot={snapshot} environmentReference={flow?.config.environmentReference} workflow={flow} readOnly={!canOpenPlan} />
+      {expanded && canShowPlan && !planOpen && (
+        <AutomaticDeliveryStart key={snapshot.id} companyId={companyId} snapshot={snapshot} environmentReference={flow?.config.environmentReference} workflow={flow} readOnly={!canOpenPlan} />
       )}
+      <Dialog open={planOpen} onOpenChange={setPlanOpen}>
+        <DialogContent aria-describedby={undefined}
+          className="flex max-h-(--sz-85vh) flex-col overflow-hidden sm:max-w-(--pct-90)"
+          onCloseAutoFocus={event => {
+            event.preventDefault();
+            const target = opener.current?.isConnected && opener.current !== document.body ? opener.current : trigger.current;
+            target?.focus({ preventScroll: true });
+          }}>
+          <DialogTitle>交付计划 · {snapshot.demandNo}</DialogTitle>
+          <div className="min-h-0 overflow-auto overscroll-contain">
+            {canShowPlan ? <AutomaticDeliveryStart companyId={companyId} snapshot={snapshot} environmentReference={flow?.config.environmentReference}
+              workflow={flow} readOnly={!canOpenPlan} generateIfMissing={false} /> :
+              <p className="text-sm text-muted-foreground">暂无可查看的交付计划。</p>}
+          </div>
+        </DialogContent>
+      </Dialog>
 
     </section>
   );
 }
-function Retry({
-  companyId,
-  flowId,
-  resumeCount,
-  taskId,
-  refresh,
-}: {
-  companyId: string;
-  flowId: string;
-  resumeCount: number;
-  taskId: string;
-  refresh: () => void;
+function InlineFormalReview({companyId, flowId, stage, refresh}: {
+  companyId: string; flowId: string; stage: DeliveryStageRecord; refresh: () => void;
 }) {
-  const m = useMutation({
-    mutationFn: () => deliveryWorkflowApi.retry(companyId, flowId, taskId),
+  const draft = stage.question?.pendingFormalReview;
+  const [decision, setDecision] = useState<string>(draft?.decision ?? "");
+  const [note, setNote] = useState(draft?.note ?? "");
+  const submit = useMutation({
+    mutationFn: (importExisting: boolean) => deliveryWorkflowApi.answer(companyId, flowId, {
+      taskId: stage.taskId, digest: stage.question!.digest,
+      formalReview: importExisting ? {importExisting:true} : {decision,note},
+    }),
     onSuccess: refresh,
   });
-  return (
-    <div>
-      <Button
-        variant="outline"
-        onClick={() => m.mutate()}
-        disabled={m.isPending || resumeCount >= DELIVERY_STAGE_MAX_RESUMES}
-      >
-        核验旧进程后恢复本阶段
-      </Button>
-      <p className="text-xs text-muted-foreground">
-        已恢复 {resumeCount}/{DELIVERY_STAGE_MAX_RESUMES}{" "}
-        次；达到上限后需人工排查并重新规划。
-      </p>
-      {m.isError && <p role="alert">{m.error.message}</p>}
+  const request = deliveryFormalReviewRequest(stage, stage.question!.text)!;
+  return <form className="space-y-3 rounded-md border border-border p-3" onSubmit={event=>{
+    event.preventDefault();
+    submit.mutate(false);
+  }}>
+    <p className="font-medium">评审 {stage.jiraKey}</p>
+    <p className="text-sm text-muted-foreground">本轮产物 {request.artifactName}</p>
+    <details className="text-sm"><summary>查看产物版本</summary><p className="break-all">{request.artifactSha256}</p></details>
+    <label className="block">评审结论
+      <select className={field} value={decision} onChange={e=>setDecision(e.target.value)} required>
+        <option value="" disabled>请选择</option>
+        <option value="approve">通过</option><option value="reject">退回修改</option>
+      </select>
+    </label>
+    <label className="block">评审意见
+      <textarea className={field} value={note} onChange={e=>setNote(e.target.value)} maxLength={2000} required />
+    </label>
+    {draft && <p role="status">评审意见已保存在 Paperclip，等待同步。</p>}
+    {submit.isError && <p role="alert">{submit.error.message}</p>}
+    <div className="flex flex-wrap gap-2">
+      <Button type="submit" disabled={submit.isPending}>提交评审并同步 Jira</Button>
+      <Button type="button" variant="outline" disabled={submit.isPending} onClick={()=>submit.mutate(true)}>同步已有 Jira 结论</Button>
     </div>
-  );
+  </form>;
 }
+
 function WorkflowAction({
   companyId,
   flowId,
@@ -450,11 +499,11 @@ function WorkflowAction({
   automaticRework?: boolean;
   refresh: () => void;
 }) {
-  const [reference, setReference] = useState(""),
-    [note, setNote] = useState(""),
+  const [note, setNote] = useState(""),
     [decision, setDecision] = useState("approve");
   const manualWork=action==="review"&&stage?.executionMode==="human"&&!stage.reviewWorkKeys;
   const historical = action === "review" && stage?.historicalVerification;
+  const confirmSeatReview = action === "review" && stage?.seatReviewConfirmation;
   const [version,setVersion]=useState(""),[materials,setMaterials]=useState(""),[passed,setPassed]=useState("");
   const m = useMutation({
     mutationFn: () =>
@@ -470,20 +519,23 @@ function WorkflowAction({
               digest: deliveryReviewDigest(stage!),
               ...(manualWork&&decision==="approve"?{manualDelivery:{version,artifactReferences:materials.split(/\n/).map(x=>x.trim()).filter(Boolean),...(stage?.stage==="functional-test"?{testResults:{total:Number(passed),passed:Number(passed),failed:0,blocked:0,skipped:0}}:{})}}:{}),
               decision,
-              reference,
               note,
             })
           : deliveryWorkflowApi.accept(companyId, flowId, {
               fingerprint,
-              reference,
               note,
             }),
     onSuccess: () => {
       setNote("");
-      setReference("");
       refresh();
     },
   });
+  if (action === "answer" && stage?.question && deliveryFormalReviewRequest(stage, stage.question.text)) {
+    return <InlineFormalReview key={stage.question.digest} companyId={companyId} flowId={flowId} stage={stage} refresh={refresh} />;
+  }
+  if (action === "review" && stage?.seatId && stage.executionMode === "human" && stage.reviewWorkKeys?.length && !historical) {
+    return <SeatJiraReview key={deliveryReviewDigest(stage)} companyId={companyId} flowId={flowId} stage={stage} refresh={refresh} />;
+  }
   return (
     <form
       className="space-y-3 rounded-md border border-border p-3"
@@ -496,26 +548,15 @@ function WorkflowAction({
         {action === "answer"
           ? stage?.question?.text
           : action === "review"
-            ? historical ? "核验历史交付" : manualWork ? "登记人工工作单交付" : "核验本版本正式评审结论"
+            ? historical ? "核验历史交付" : manualWork ? "登记人工工作单交付" : confirmSeatReview ? "确认席位评审结果" : "核验本版本正式评审结论"
             : "登记正式验收结论"}
       </p>
-      {action !== "answer" && (
-        <>
-          <p className="text-sm text-muted-foreground">
-            {historical
-              ? "核对 Jira 工单的正式结论后，登记该工单链接和核验说明。"
-              : "请先在正式流程完成评审／验收，再登记结论链接。此处为人工核验记录，不自动替代源系统审签。"}
-          </p>
-          <Input
-            type="url"
-            aria-label="正式结论链接"
-            required
-            value={reference}
-            onChange={(e) => setReference(e.target.value)}
-            placeholder="Jira／轻舟正式结论链接"
-          />
-        </>
-      )}
+      {confirmSeatReview && <p className="text-sm text-muted-foreground">
+        席位评审结论为通过。请查看当前版本的评审材料后确认或退回。
+      </p>}
+      {historical && <p className="text-sm text-muted-foreground">
+        提交后，平台会核验当前来源工单的历史交付记录。
+      </p>}
       {manualWork&&decision==="approve"&&<div className="space-y-2">
         <Input required aria-label="人工交付版本" placeholder="交付版本／提交号／被测构建" value={version} onChange={e=>setVersion(e.target.value)} />
         <textarea required aria-label="人工交付材料" className={field} placeholder="正式交付材料链接，每行一条；请包含交付产物和相关版本说明" value={materials} onChange={e=>setMaterials(e.target.value)} />
@@ -528,7 +569,7 @@ function WorkflowAction({
           value={decision}
           onChange={(e) => setDecision(e.target.value)}
         >
-          <option value="approve">{manualWork ? "提交本次交付" : "当前版本通过"}</option>
+          <option value="approve">{manualWork ? "提交本次交付" : confirmSeatReview ? "确认通过并放行" : "当前版本通过"}</option>
           <option value="reject">{manualWork ? "交付需修改，登记返工要求" : automaticRework ? "退回原执行人修改并重新送审" : "退回并暂停，手动确认后返工"}</option>
         </select>
       )}
@@ -552,7 +593,7 @@ function WorkflowAction({
           : action === "answer"
             ? "答复并续传本机会话"
             : action === "review"
-              ? historical ? "登记核验结果" : manualWork ? "登记人工交付完成" : "登记评审结论"
+              ? historical ? "登记核验结果" : manualWork ? "登记人工交付完成" : confirmSeatReview ? "提交确认结果" : "登记评审结论"
               : "登记验收完成"}
       </Button>
     </form>

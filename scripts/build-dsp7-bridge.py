@@ -26,7 +26,7 @@ with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslev
         entry.external_attr = (0o100700 if name == 'claude-interactive-wrapper' else 0o100600) << 16
         bundle.writestr(entry, path.read_bytes())
 payload = archive.getvalue()
-public = root / 'ui' / 'public'
+public = Path(os.environ.get('DSP7_BRIDGE_OUTPUT') or root / 'ui' / 'public')
 (public / 'dsp7-install.py').write_bytes(installer.read_bytes())
 (public / 'dsp7-install.ps1').write_bytes((source / 'install_windows.ps1').read_bytes())
 (public / 'dsp7-bridge.zip').write_bytes(payload)

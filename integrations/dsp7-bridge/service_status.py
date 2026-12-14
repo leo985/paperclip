@@ -52,8 +52,8 @@ def status(root=None):
             running=matches and run(['systemctl','--user','is-active','--quiet',file.name]).returncode==0
         elif sys.platform=='win32':
             from platform_support import powershell
-            from seat_profiles import windows_watch_arguments
-            env=dict(os.environ,PAPERCLIP_STATUS_SCRIPT=str(root/'watch_windows.py'),PAPERCLIP_STATUS_PYTHON=str(Path(sys.executable).with_name('pythonw.exe')),PAPERCLIP_TASK_SUFFIX=service_suffix(),PAPERCLIP_STATUS_ARGUMENTS=windows_watch_arguments(root),PAPERCLIP_STATUS_ROOT=str(root))
+            from seat_profiles import windows_task_arguments, windows_task_root
+            env=dict(os.environ,PAPERCLIP_STATUS_SCRIPT=str(root/'watch_windows.py'),PAPERCLIP_STATUS_PYTHON=str(Path(sys.executable).with_name('pythonw.exe')),PAPERCLIP_TASK_SUFFIX=service_suffix(),PAPERCLIP_STATUS_ARGUMENTS=windows_task_arguments(),PAPERCLIP_STATUS_ROOT=str(windows_task_root()))
             result=powershell('''[Console]::OutputEncoding=[Text.UTF8Encoding]::new();$ErrorActionPreference='Stop';
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
 function Is-CurrentUser($value){if($value -eq $sid){return $true};try{return ([Security.Principal.NTAccount]::new([string]$value)).Translate([Security.Principal.SecurityIdentifier]).Value -eq $sid}catch{return $false}};
@@ -61,7 +61,7 @@ $name='Zhiyan-Seat-Bridge-'+$sid+$env:PAPERCLIP_TASK_SUFFIX;
 $t=$null;try{$t=Get-ScheduledTask -TaskName $name -ErrorAction Stop}catch{if($_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound*'){throw}};
 $ok=$false;$running=$false;$matches=$false;$taskEnabled=$false;$lastResult=$null;
 if($t){$logon=@($t.Triggers | Where-Object {$_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $_.Enabled -ne $false -and (Is-CurrentUser $_.UserId)}).Count -gt 0;
-$matches=$logon -and (Is-CurrentUser $t.Principal.UserId) -and @($t.Actions).Count -eq 1 -and $t.Actions.Execute -eq $env:PAPERCLIP_STATUS_PYTHON -and $t.Actions.Arguments -eq $env:PAPERCLIP_STATUS_ARGUMENTS -and $t.Actions.WorkingDirectory -eq $env:PAPERCLIP_STATUS_ROOT;
+$matches=$t.Principal.RunLevel -eq 'Limited' -and $t.Principal.LogonType -eq 'Interactive' -and $logon -and (Is-CurrentUser $t.Principal.UserId) -and @($t.Actions).Count -eq 1 -and $t.Actions.Execute -eq $env:PAPERCLIP_STATUS_PYTHON -and $t.Actions.Arguments -eq $env:PAPERCLIP_STATUS_ARGUMENTS -and $t.Actions.WorkingDirectory -eq $env:PAPERCLIP_STATUS_ROOT;
 $taskEnabled=[bool]$t.Settings.Enabled;$ok=$taskEnabled -and $matches;$running=$ok -and $t.State -eq 'Running';$lastResult=($t|Get-ScheduledTaskInfo -ErrorAction Stop).LastTaskResult};
 @{taskName=$name;registered=[bool]$t;matches=[bool]$matches;taskEnabled=[bool]$taskEnabled;enabled=[bool]$ok;running=[bool]$running;lastResult=$lastResult}|ConvertTo-Json -Compress''',env=env,timeout=10)
             data=json.loads(result.stdout);enabled=data['enabled'];running=data['running']

@@ -1,5 +1,6 @@
 import { localizedRole,  localizedStatus, uiText } from "@/i18n/interface";
 import { useEffect, useMemo, useState } from "react";
+import type { FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   hidesCompanyPage,
@@ -20,6 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
@@ -73,6 +75,7 @@ export function CompanyAccess() {
     );
   };
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null);
+  const [resettingMemberId, setResettingMemberId] = useState<string | null>(null);
   const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
   const [reassignmentTarget, setReassignmentTarget] = useState<string>("__unassigned");
   const [draftRole, setDraftRole] = useState<CompanyMember["membershipRole"]>(null);
@@ -257,6 +260,7 @@ export function CompanyAccess() {
   }
 
   const members = membersQuery.data?.members ?? [];
+  const resettingMember = members.find(member => member.id === resettingMemberId && member.canResetPassword);
   const access = membersQuery.data?.access;
   const pendingHumanJoinRequests =
     joinRequestsQuery.data?.filter((request) => request.requestType === "human") ?? [];
@@ -399,6 +403,11 @@ export function CompanyAccess() {
                         <Button size="sm" variant="outline" onClick={() => setEditingMemberId(member.id)}>
                           {uiText("Edit")}
                         </Button>
+                        {member.canResetPassword && (
+                          <Button size="sm" variant="outline" onClick={() => setResettingMemberId(member.id)}>
+                            重置密码
+                          </Button>
+                        )}
                         <span
                           className="inline-flex"
                           title={!canArchive ? removalReason ?? undefined : undefined}
@@ -424,6 +433,14 @@ export function CompanyAccess() {
         </div>
       </section>
 
+      {resettingMember && selectedCompanyId && (
+        <MemberPasswordResetDialog
+          key={resettingMember.id}
+          companyId={selectedCompanyId}
+          member={resettingMember}
+          onClose={() => setResettingMemberId(null)}
+        />
+      )}
       <Dialog open={!!editingMember} onOpenChange={(open) => !open && setEditingMemberId(null)}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
@@ -584,6 +601,69 @@ export function CompanyAccess() {
         )}
       </Tabs>
     </div>
+  );
+}
+
+function MemberPasswordResetDialog({ companyId, member, onClose }: {
+  companyId: string;
+  member: CompanyMember;
+  onClose: () => void;
+}) {
+  const { pushToast } = useToast();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending) return;
+    const form = event.currentTarget;
+    const fields = new FormData(form);
+    const password = String(fields.get("password") ?? "");
+    if (password !== fields.get("confirmation")) {
+      setError("两次输入的密码不一致");
+      return;
+    }
+    setError("");
+    setPending(true);
+    try {
+      await accessApi.resetMemberPassword(companyId, member.id, password);
+      form.reset();
+      pushToast({ title: "密码已重置，成员需要重新登录", tone: "success" });
+      onClose();
+    } catch (err) {
+      form.reset();
+      setError(err instanceof Error ? err.message : "密码重置失败");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !pending) onClose(); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>重置密码</DialogTitle>
+          <DialogDescription>
+            为 {memberDisplayName(member)}（{memberEmail(member)}）设置新的平台登录密码。此账号在所有组织的现有登录会话都将失效。
+          </DialogDescription>
+        </DialogHeader>
+        <form className="space-y-4" onSubmit={submit}>
+          <label className="block space-y-2 text-sm">
+            <span>新密码（12–128 个字符）</span>
+            <Input name="password" type="password" autoComplete="new-password" minLength={12} maxLength={128} required disabled={pending} />
+          </label>
+          <label className="block space-y-2 text-sm">
+            <span>确认新密码</span>
+            <Input name="confirmation" type="password" autoComplete="new-password" minLength={12} maxLength={128} required disabled={pending} />
+          </label>
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          <DialogFooter className="flex-row justify-between sm:justify-between">
+            <Button type="button" variant="outline" disabled={pending} onClick={onClose}>取消</Button>
+            <Button type="submit" disabled={pending}>{pending ? "正在重置…" : "确认重置"}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 

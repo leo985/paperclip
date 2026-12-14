@@ -50,6 +50,14 @@
 // ---------------------------------------------------------------------------
 
 export { definePlugin } from "./define-plugin.js";
+export type {
+  DeliveryExtensionCheckResult,
+  DeliveryExtensionEvidence,
+  DeliveryExtensionEvidenceResult,
+  DeliveryExtensionInvocation,
+  DeliveryExtensionResult,
+  PluginDeliveryExtensionDeclaration,
+} from "@paperclipai/shared";
 export { createTestHarness, createEnvironmentTestHarness, createFakeEnvironmentDriver, filterEnvironmentEvents, assertEnvironmentEventOrder, assertLeaseLifecycle, assertWorkspaceRealizationLifecycle, assertExecutionLifecycle, assertEnvironmentError } from "./testing.js";
 export { createPluginBundlerPresets } from "./bundlers.js";
 export { startPluginDevServer, getUiBuildSnapshot } from "./dev-server.js";

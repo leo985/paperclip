@@ -11,7 +11,7 @@ import subprocess
 import sys
 import uuid
 from functools import lru_cache
-from pilot import Api, BridgeError, atomic_json, read_json
+from pilot import Api, BridgeError, JiraIntakeDeferred, atomic_json, read_json
 from platform_support import WINDOWS, credential_private, claude_argv
 
 
@@ -40,13 +40,22 @@ def identity(b):
 def seat_api(b):
     identity(b)
     path=Path(b.cfg.get('seat_credential_file') or '')
-    if not credential_private(path):raise BridgeError('请先登记仅当前用户可读的本席位 Agent 凭证')
+    try:
+        private = credential_private(path)
+    except (subprocess.SubprocessError, RuntimeError):
+        # No credential is read on an inconclusive ACL check. The receipt
+        # outbox handles BridgeError by retaining its payload for retry.
+        raise BridgeError('暂时无法核验本席位凭据文件权限，请重试') from None
+    if not private:raise BridgeError('请先登记仅当前用户可读的本席位 Agent 凭证')
     credentials=read_json(path)
     if credentials.get('agentId')!=b.cfg['agent_id'] or credentials.get('companyId')!=b.cfg['company_id']:raise BridgeError('席位凭证身份不匹配')
     return Api(b.cfg['paperclip_url'].rstrip('/')+'/api',credentials['token'])
 
 
-def runtime_profile(b,command,settings,environment_id):
+def runtime_profile(b,command,settings,environment_id, *, registering=False):
+    if b.cfg.get('runtime_kind')=='deepseek':
+        from deepseek_seat import profile
+        return profile(b.cfg['harness_root'],Path(b.cfg['database']).parent,b.cfg['sdk_python'],environment_id)
     if WINDOWS:
         from platform_support import windows_git_bash
         windows_git_bash()
@@ -70,20 +79,46 @@ def runtime_profile(b,command,settings,environment_id):
         if path.suffix!='.json' or not path.is_file():raise BridgeError('请选择有效的 JSON 配置文件')
         try:
             contents=path.read_bytes()
-            if not isinstance(json.loads(contents),dict):raise ValueError()
+            parsed=json.loads(contents)
+            if not isinstance(parsed,dict):raise ValueError()
         except (OSError,ValueError):raise BridgeError('无法读取有效的 Claude JSON 配置；内容不会上传') from None
-        settings_file=str(path);digest=hashlib.sha256(contents).hexdigest()
+        settings_file=str(path)
+        enrolled=(b.cfg.get('seat_runtime') or {}).get('settingsDigest')
+        raw_digest=hashlib.sha256(contents).hexdigest()
+        canonical=json.dumps(parsed,ensure_ascii=True,separators=(',',':'),sort_keys=True)
+        json_digest=hashlib.sha256(canonical.encode()).hexdigest()
+        if not registering and enrolled in (raw_digest,json_digest):
+            digest=enrolled
+        else:
+            plugins=parsed.get('enabledPlugins',{})
+            env=parsed.get('env',{})
+            if not isinstance(plugins,dict) or not isinstance(env,dict):
+                raise BridgeError('Claude 配置的 enabledPlugins 和 env 必须为对象')
+            # The V2 installer appends its bundle hash and optional checkout
+            # hash to the marketplace name. Other marketplace identities stay exact.
+            active={re.sub(r'@harness-v2-local-[0-9a-f]{16}(?:-[0-9a-f]{16})?$', '@harness-v2-local',name)
+                    for name,enabled in plugins.items() if enabled is True}
+            stable=json.dumps({'enabledPlugins':sorted(active),'env':env},sort_keys=True,separators=(',',':'))
+            digest=hashlib.sha256(b'seat-settings-v2\0'+stable.encode()).hexdigest()
     return {'environmentId':environment_id,'claudeCommand':executable,'claudeVersion':version,
             'claudeSettingsFile':settings_file,'configurationSource':'local-settings-file' if settings_file else 'local-default',
             'harnessRoot':str(root),'settingsDigest':digest}
+
+
+class RefreshableRuntimeDrift(BridgeError):
+    pass
 
 
 def verify_runtime(b):
     stored=b.cfg.get('seat_runtime')
     if not stored:raise BridgeError('请先运行 harness seat register 登记本机 Claude 配置')
     identity(b)
-    current=runtime_profile(b,stored['claudeCommand'],stored.get('claudeSettingsFile'),stored['environmentId'])
-    if any(stored.get(key)!=value for key,value in current.items()):raise BridgeError('本机 Claude 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新')
+    current=runtime_profile(b,stored.get('claudeCommand'),stored.get('claudeSettingsFile'),stored['environmentId'])
+    changed={key for key,value in current.items() if stored.get(key)!=value}
+    if changed:
+        name = 'DeepSeek' if b.cfg.get('runtime_kind') == 'deepseek' else 'Claude'
+        error_type=RefreshableRuntimeDrift if changed <= {'claudeVersion','settingsDigest'} else BridgeError
+        raise error_type('本机 ' + name + ' 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新')
     # Machine diagnostics need the full registration, not the board user's
     # permission-filtered display view. Agent mode already uses a seat key.
     api=b.pc if b.agent_mode else seat_api(b)
@@ -110,7 +145,7 @@ def auto_refresh_runtime(b):
         stored=b.cfg.get('seat_runtime') or {}
         if not stored:raise RuntimeRefreshDeferred('identity')
         local=identity(b)
-        current=runtime_profile(b,stored['claudeCommand'],stored.get('claudeSettingsFile'),stored['environmentId'])
+        current=runtime_profile(b,stored.get('claudeCommand'),stored.get('claudeSettingsFile'),stored['environmentId'])
         changed={key for key,value in current.items() if stored.get(key)!=value}
         if changed-{'claudeVersion','settingsDigest'}:
             raise RuntimeRefreshDeferred('path')
@@ -129,7 +164,21 @@ def auto_refresh_runtime(b):
         except RuntimeError:raise RuntimeRefreshDeferred('busy') from None
         # Reuse the authoritative registration route and its transaction-time
         # active-run guard. _command runs under our existing config lock.
-        _command(b,['seat','register'])
+        _command(b,['seat','register'] + (['--use-default-settings'] if not stored.get('claudeSettingsFile') else []))
+
+
+def verify_intake_runtime(b):
+    try:
+        return verify_runtime(b)
+    except RefreshableRuntimeDrift:
+        pass
+    try:
+        auto_refresh_runtime(b)
+    except RuntimeRefreshDeferred as error:
+        if error.reason=='busy':
+            raise JiraIntakeDeferred('席位忙，空闲后重新核验登记') from error
+        raise
+    return verify_runtime(b)
 
 
 def reserve(b,task_id):
@@ -193,31 +242,11 @@ def _command(b,argv):
         sub.add_parser('info')
         register=sub.add_parser('register');register.add_argument('--claude');register.add_argument('--settings');register.add_argument('--use-default-settings',action='store_true');register.add_argument('--environment')
         sub.add_parser('check')
-        mcp=sub.add_parser('project-mcp')
-        mcp.add_argument('--root')
-        mcp.add_argument('--approve-digest')
         init=sub.add_parser('init');init.add_argument('--name',required=True);init.add_argument('--credential-file')
     else:
         sub.add_parser('list')
         bind=sub.add_parser('bind');bind.add_argument('--project',required=True);bind.add_argument('--workspace',required=True);bind.add_argument('--path',required=True)
     args=p.parse_args(argv[1:])
-    if argv[0]=='seat' and args.action=='project-mcp':
-        from session_hook import project_mcp_review
-        root=Path(args.root or b.cfg['harness_root']).expanduser().resolve(strict=True)
-        allowed={Path(b.cfg['harness_root']).resolve()}
-        allowed.update(Path(item['root']).resolve() for item in (b.cfg.get('harness_capabilities') or {}).get('items',[]))
-        if root not in allowed:raise BridgeError('MCP 审批目录必须属于本席位已登记的 Harness')
-        digest,names,pending=project_mcp_review(root)
-        if args.approve_digest:
-            if not sys.stdin.isatty() or os.environ.get('PAPERCLIP_RUN_ID'):
-                raise BridgeError('请由席位负责人在独立的本机终端确认项目 MCP')
-            if pending:raise BridgeError('请先在本机 Claude 中确认所需项目 MCP')
-            if not digest or args.approve_digest!=digest:raise BridgeError('项目 MCP 配置已经变化，请重新核对摘要')
-            b.cfg.setdefault('approved_project_mcp',{})[str(root)]=digest
-            atomic_json(b.config_path,b.cfg)
-        print(json.dumps({'root':str(root),'servers':names,'pendingNativeApproval':pending,'digest':digest,
-                          'approved':bool(digest) and (b.cfg.get('approved_project_mcp') or {}).get(str(root))==digest},ensure_ascii=False,indent=2))
-        return
     if argv[0]=='seat' and args.action in ('register','check'):
         api=seat_api(b)
         me=api.request('GET','/agents/me')
@@ -231,10 +260,10 @@ def _command(b,argv):
             environment_id=args.environment or agent.get('defaultEnvironmentId')
             if not environment_id:raise BridgeError('请管理员先为席位设置执行环境')
             settings=None if args.use_default_settings else args.settings or stored.get('claudeSettingsFile')
-            if not settings and not args.use_default_settings:
+            if b.cfg.get('runtime_kind') != 'deepseek' and not settings and not args.use_default_settings:
                 candidate=Path(b.cfg['harness_root'])/'.claude/settings.local.json'
                 if candidate.is_file():settings=str(candidate)
-            profile=runtime_profile(b,args.claude or stored.get('claudeCommand') or 'claude',settings,environment_id)
+            profile=runtime_profile(b,args.claude or stored.get('claudeCommand') or 'claude',settings,environment_id,registering=True)
         result=api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-registration',{**identity(b),'runtime':profile})
         # The registration endpoint is authoritative; general Agent views may
         # omit private adapter metadata. Never infer SSH from a missing field.

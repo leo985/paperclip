@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import {
   analysisExecutions,
@@ -159,10 +159,10 @@ export async function analysisWaitScope(
         and(
           eq(analysisDecisions.executionId, taskId),
           eq(analysisDecisions.runId, task.activeRunId),
-          inArray(analysisDecisions.status, ["open", "answered"]),
+          eq(analysisDecisions.status, "open"),
         ),
-      );
-    return decision ? scope : null;
+      ).orderBy(analysisDecisions.createdAt, analysisDecisions.key).limit(1);
+    return decision ? { ...scope, decisionId: decision.id } : null;
   } catch {
     return null;
   }

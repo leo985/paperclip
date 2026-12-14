@@ -229,6 +229,14 @@ A change is done when all are true:
 4. Docs updated when behavior or commands change
 5. PR description follows the [PR template](.github/PULL_REQUEST_TEMPLATE.md) with all sections filled in (including Model Used)
 
+## 12. 生产发布默认流程
+
+在本项目中，用户说「发布到线上」时，默认将当前已确认范围的改动发布到智研协同平台内网生产环境（`http://10.60.43.53:3100`）。这句话已授权本次范围内的正式发布，可直接执行。
+
+- 依据 [内网增量发布说明](doc/DEVELOPING.md#智研协同平台内网增量发布) 为本次改动准备显式清单，使用 `python3 scripts/deploy-intranet.py <清单路径>`。以当前生产资源为基线，避免将工作区里的其他改动带入发布。
+- 使用脚本内置预检、发布锁、基线复核和回滚。纯前端发布走静态资源增量路径，批量校验 JavaScript，服务无需重启。后端发布使用与生产数据库主版本匹配的原生备份工具，完成备份校验后再切换服务，按脚本配置等待健康检查。
+- 默认跟进到远端发布成功回执、线上健康检查和本次改动的实际入口验证。并发时由发布脚本排队。用户明确要求后台发布或不等待时，返回远端队列状态和回执位置，待任务成功后才能称为已上线。
+
 ## Design system
 
 `DESIGN.md` at the repo root is the source of truth for UI design decisions. The token-only rule applies to all `ui/` changes: every color, spacing, radius, type, shadow, and motion value in `ui/src/components/**` and `ui/src/pages/**` comes from the token layer in `ui/src/index.css` — no hex, raw px, arbitrary Tailwind bracket values, or raw `font-size`/`fontSize` declarations in components, outside the documented allowlist in `ui/src/index.css`. Run `pnpm check:token-gates` (`scripts/check-token-gates.mjs`) before committing UI changes — it fails on any violation not covered by that allowlist.

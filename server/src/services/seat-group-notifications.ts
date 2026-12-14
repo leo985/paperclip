@@ -3,7 +3,6 @@ import { and, desc, eq } from "drizzle-orm";
 import { activityLog, personnelPeople, personnelSources, type Db, type agents } from "@paperclipai/db";
 import { seatGroupCredentialsSchema } from "@paperclipai/shared";
 import { seatOwnerId } from "../routes/dsp7-seat-owners.js";
-import { badRequest } from "../errors.js";
 
 export interface StoredSeatNotificationGroup {
   id: string; name: string; botId: string; corpId: string; enabled: boolean; secretId: string;
@@ -18,21 +17,23 @@ export async function seatNotificationGroups(db: Pick<Db, "select">, companyId: 
 }
 export async function resolveSeatGroupOwner(db: Pick<Db, "select">, agent: typeof agents.$inferSelect, corpId: string) {
   const userId = seatOwnerId(agent.adapterConfig.dsp7Seat as Record<string, unknown> | undefined);
-  if (!userId) throw badRequest("席位缺少负责人，无法在群里 @ 负责人");
+  return userId ? resolveDingTalkNotificationUser(db, userId, corpId) : null;
+}
+
+export async function resolveDingTalkNotificationUser(db: Pick<Db, "select">, userId: string, corpId: string) {
   const people = await db.select({ externalId: personnelPeople.externalId, name: personnelPeople.name })
     .from(personnelPeople).innerJoin(personnelSources, eq(personnelSources.id, personnelPeople.sourceId))
     .where(and(eq(personnelPeople.userId, userId), eq(personnelPeople.active, true),
       eq(personnelSources.type, "DingTalk"), eq(personnelSources.corpId, corpId), eq(personnelSources.enabled, true)));
   const identities = new Map(people.map(person => [person.externalId, person]));
-  if (identities.size !== 1) throw badRequest("席位负责人未唯一关联该机器人企业的有效钉钉账号，请在系统人员联邦核对账号关联");
+  if (identities.size !== 1) return null;
   const person = [...identities.values()][0]!;
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(person.externalId)) throw badRequest("席位负责人钉钉账号无效");
-  return person;
+  return /^[A-Za-z0-9_-]{1,100}$/.test(person.externalId) ? person : null;
 }
 
 // Official custom-robot text contract: text.content + at.atUserIds, not a display-name @.
 // Credentials are resolved only on the server, and responses never echo the webhook.
-export async function sendSeatGroupMessage(credentials: unknown, owner: { externalId: string; name: string }, content: string) {
+export async function sendSeatGroupMessage(credentials: unknown, mention: { externalId: string }, content: string) {
   const parsed = seatGroupCredentialsSchema.safeParse(credentials);
   if (!parsed.success) return { status: "failed", code: "GROUP_CONFIGURATION_INVALID" };
   const { webhookUrl, signingSecret } = parsed.data;
@@ -43,7 +44,11 @@ export async function sendSeatGroupMessage(credentials: unknown, owner: { extern
   try {
     const response = await fetch(url, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ msgtype: "text", text: { content: `${content}\n@${owner.externalId}` }, at: { atUserIds: [owner.externalId], isAtAll: false } }),
+      body: JSON.stringify({
+        msgtype: "text",
+        text: { content: `${content}\n@${mention.externalId}` },
+        at: { atUserIds: [mention.externalId], isAtAll: false },
+      }),
       redirect: "error", signal: AbortSignal.timeout(10000),
     });
     const result = await response.json() as { errcode?: number };

@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, ne, eq, inArray } from "drizzle-orm";
 import { activityLog, analysisExecutions, deliveryWorkflows, type Db } from "@paperclipai/db";
 import type { DeliveryMonthlyEntries } from "@paperclipai/shared";
 import { evaluateDeliveryAdmission, latestDeliverySnapshots } from "./delivery-admission.js";
@@ -26,7 +26,7 @@ export async function annotateMonthlyDelivery(db: Db, companyId: string, project
       eq(activityLog.companyId, companyId), eq(activityLog.action, "delivery.admission.checked"), inArray(activityLog.entityId, selected.map(snapshot => snapshot.id)),
     )).orderBy(activityLog.entityId, desc(activityLog.createdAt), desc(activityLog.id)),
     db.select({ demandNo: deliveryWorkflows.demandNo, config: deliveryWorkflows.config }).from(deliveryWorkflows).where(and(
-      eq(deliveryWorkflows.companyId, companyId), eq(deliveryWorkflows.projectId, projectId), inArray(deliveryWorkflows.demandNo, demandNos),
+      eq(deliveryWorkflows.companyId, companyId), eq(deliveryWorkflows.projectId, projectId), inArray(deliveryWorkflows.demandNo, demandNos), ne(deliveryWorkflows.state, "cancelled"),
     )),
   ]);
   const analysisByDemand = new Map(analyses.map(row => [row.demandNo, row]));

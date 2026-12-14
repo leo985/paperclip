@@ -34,6 +34,6 @@ describe("seat notification group settings", () => {
     expect(html).toContain("个人提醒保留");
   });
   it.each([{ ids: [] }, { ids: ["first-account", "second-account"] }])("explains missing or ambiguous owner mapping", ({ ids }) => {
-    expect(render(ids)).toContain("无法唯一匹配席位负责人的钉钉账号");
+    expect(render(ids)).toContain("负责人账号未唯一关联，群内将 @ 所选接收人：个人接收人");
   });
 });

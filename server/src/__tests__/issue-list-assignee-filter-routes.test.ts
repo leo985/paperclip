@@ -243,6 +243,25 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
     expect(res.body[0]).not.toHaveProperty("workProducts");
     expect(res.body[0]).not.toHaveProperty("project");
     expect(res.body[0]).not.toHaveProperty("goal");
+
+    const metadata = await request(app)
+      .get(`/api/companies/${companyId}/issues`)
+      .query({ view: "compact", metadataOnly: "true", limit: "20" });
+
+    expect(metadata.status, JSON.stringify(metadata.body)).toBe(200);
+    expect(metadata.headers.etag).not.toBe(res.headers.etag);
+    expect(metadata.body).toHaveLength(1);
+    expect(metadata.body[0]).toMatchObject({
+      id: issueId,
+      description: res.body[0].description,
+      status: "todo",
+      deliveryStages: [],
+      activeRecoveryAction: null,
+      successfulRunHandoff: null,
+    });
+    expect(metadata.body[0]).not.toHaveProperty("lastActivityAt");
+    expect(metadata.body[0]).not.toHaveProperty("reviewAttention");
+    expect(metadata.body[0]).not.toHaveProperty("labelIds");
   });
 
   it("marks a required successful-run handoff live while a run targets the issue", async () => {

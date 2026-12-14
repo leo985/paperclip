@@ -34,6 +34,18 @@ describe("machine bound Harness capabilities",()=>{
   const wrongEnv=fixture([[{...enrolled,defaultEnvironmentId:"other"}]]);
   expect((await request(wrongEnv.app).post(url).send({...input,automatic:true,capability:development})).status).toBe(409);
  });
+ it("registers an analysis profile only at the enrolled runtime root",async()=>{
+  const analysis={...capability,root:"D:\\base-harness-analysis-suit"};
+  const enrolled={...agent,defaultEnvironmentId:"env",adapterConfig:{...agent.adapterConfig,dsp7SeatRuntime:{harnessRoot:analysis.root,environmentId:"env"}}};
+  const f=fixture([[enrolled],[]]);
+  const r=await request(f.app).post(url).send({...input,automatic:true,capability:analysis});
+  expect(r.status).toBe(200);
+  expect(r.body.items).toMatchObject([{kind:"analysis",profile:"dsp",executionReady:false}]);
+  expect(f.writes[1].details).toMatchObject({automatic:true,initialAnalysis:true,executionGranted:false});
+  const denied=fixture([[enrolled]]);
+  expect((await request(denied.app).post(url).send({...input,automatic:true,capability:{...analysis,root:"D:\\other"}})).status).toBe(409);
+  expect(denied.writes).toHaveLength(0);
+ });
  it("automatically refreshes only enrolled content and audits the old and new fingerprints",async()=>{
   const first=fixture([[agent],[]]);const registry=(await request(first.app).post(url).send(input)).body;
   const current={...agent,adapterConfig:{...agent.adapterConfig,dsp7HarnessCapabilities:registry}};

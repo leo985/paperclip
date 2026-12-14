@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_DELIVERY_TEMPLATE, deliveryPriorCompletionSchema, deliveryTemplateDefinitionSchema, deliveryWorkflowStartSchema, type DeliveryWorkflowConfig, type DeliveryWorkItem, type DeliveryStageRecord } from "@paperclipai/shared";
-import { planDeliveryWork, wireDeliveryWork } from "./delivery-work-plan.js";
+import { deliveryCompletionReviewer, planDeliveryWork, wireDeliveryWork } from "./delivery-work-plan.js";
 import { assertDeliveryGraph, readyDeliveryStages } from "./delivery-graph.js";
 import { completedDeliveryDigest, humanReviewInputDigest } from "./delivery-workflows.js";
 const item=(key:string,type:string,parentKey="MAIN-1"):DeliveryWorkItem=>({key,type,parentKey,title:key,status:"待受理",assignee:"",scheduled:true});
@@ -119,4 +119,53 @@ it("preserves known work in read-only previews while refusing a start without re
  expect(planDeliveryWork(c,definition(),items,true,true).filter(n=>!n.intent).map(n=>n.key)).toEqual(['DES-1','FRONT-1','BACK-1','CASE-1','TEST-1']);
  expect(()=>planDeliveryWork(c,definition(),items)).toThrow();
  expect(()=>planDeliveryWork(c,definition(),items,true)).toThrow();
+});
+
+it("requires both design reviews and waits for both before coding", () => {
+  const d = definition();
+  d.stages.analysis.enabled = true;
+  d.stages.design.requirementsReviewSeatId = "analysis-seat";
+  const c = config();
+  const source = [...items, { ...item("REQ-9", "设计评审"), title: "【需求符合性评审】支付退回" }];
+  expect(() => planDeliveryWork(c, d, source)).toThrow(/需求符合性/);
+  c.reviewTasks!.push({stage: "design", jiraKey: "REQ-9", workKeys: ["DES-1"]});
+  const planned = planDeliveryWork(c, d, source);
+  expect(planned.find(n => n.key === "REQ-9")).toMatchObject({seatId:"analysis-seat",requirementsReview:true});
+  expect(planned.find(n => n.key === "REV-1")?.executionMode).toBe("human");
+  const stages = planned.map(n => ({stage:n.stage, taskId:n.key ?? "analysis", jiraKey:n.key,
+    reviewWorkKeys:n.reviewWorkKeys, state:"pending"} as DeliveryStageRecord));
+  wireDeliveryWork(stages,d);
+  for (const id of ["analysis", "DES-1", "REQ-9"]) stages.find(n => n.taskId === id)!.state = "done";
+  expect(readyDeliveryStages(stages).map(n => n.taskId)).toEqual(["REV-1"]);
+  stages.find(n => n.taskId === "REV-1")!.state = "done";
+  expect(readyDeliveryStages(stages).map(n => n.taskId)).toEqual(["FRONT-1","BACK-1"]);
+});
+
+it("uses the existing Qingzhou design review as the project coding gate", () => {
+  const d = definition();
+  d.stages.analysis.enabled = true;
+  d.stages.design.requirementsReviewSeatId = "analysis-seat";
+  d.stages.design.reuseDesignReview = true;
+  const planned = planDeliveryWork(config(), d, items);
+  expect(planned.filter(n => n.stage === "design" && n.intent)).toEqual([
+    expect.objectContaining({key: "REV-1", requirementsReview: true, seatId: "analysis-seat"}),
+  ]);
+  const reviewNode = planned.find(node => node.requirementsReview)!;
+  expect(deliveryCompletionReviewer(reviewNode, d.stages.design, "owner").required).toBe(false);
+  d.stages.design.seatReviewConfirmation = { mode: "specified_user", userId: "member" };
+  expect(deliveryCompletionReviewer(reviewNode, d.stages.design, "owner")).toEqual({
+    required: true, userId: "member", seatReviewConfirmation: true,
+  });
+  d.stages.design.seatReviewConfirmation = { mode: "none" };
+  expect(deliveryCompletionReviewer(reviewNode, d.stages.design, "owner").required).toBe(false);
+  const stages = planned.map(n => ({stage:n.stage, taskId:n.key ?? "analysis", jiraKey:n.key,
+    reviewWorkKeys:n.reviewWorkKeys, state:"pending"} as DeliveryStageRecord));
+  wireDeliveryWork(stages,d);
+  for (const id of ["analysis", "DES-1"]) stages.find(n => n.taskId === id)!.state = "done";
+  expect(readyDeliveryStages(stages).map(n => n.taskId)).toEqual(["REV-1"]);
+  const review = stages.find(n => n.taskId === "REV-1")!;
+  review.state = "interrupted";
+  expect(readyDeliveryStages(stages).some(n => n.stage === "coding")).toBe(false);
+  review.state = "done";
+  expect(readyDeliveryStages(stages).map(n => n.taskId)).toEqual(["FRONT-1","BACK-1"]);
 });

@@ -7,6 +7,12 @@ import {
 } from "./company-routes";
 
 describe("company routes", () => {
+  it("qualifies mobile home links and keeps shared task links and the uppercase M company intact", () => {
+    expect(applyCompanyPrefix("/m?tab=following", "DSP")).toBe("/DSP/m?tab=following");
+    expect(toCompanyRelativePath("/DSP/m?tab=following")).toBe("/m?tab=following");
+    expect(applyCompanyPrefix("/M/m", "DSP")).toBe("/M/m");
+    expect(applyCompanyPrefix("/issues/T-1?decisionId=q", "DSP")).toBe("/DSP/issues/T-1?decisionId=q");
+  });
   it("preserves organization and filters for the delivery workbench", () => {
     expect(applyCompanyPrefix("/delivery-workbench?projectId=p&view=reports", "DSP")).toBe("/DSP/delivery-workbench?projectId=p&view=reports");
     expect(toCompanyRelativePath("/DSP/delivery-workbench?view=reports")).toBe("/delivery-workbench?view=reports");

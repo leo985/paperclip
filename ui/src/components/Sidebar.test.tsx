@@ -22,7 +22,7 @@ beforeEach(() => { state.canManage = false; state.collapsed = false; state.peeki
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); });
 async function render() { await act(async () => root.render(<TooltipProvider><Sidebar /></TooltipProvider>)); }
 it.each([
-  ["/dashboard", "工作台"], ["/delivery", "需求条目"], ["/delivery-chain", "AI交付链"], ["/issues", "AI任务"],
+  ["/dashboard", "工作台"], ["/delivery", "需求条目"], ["/delivery-chain", "AI交付链"], ["/extensions", "扩展中心"], ["/issues", "AI任务"],
   ["/delivery-dashboard", "席位看板"], ["/delivery-workbench", "交付报表"], ["/projects", "项目"], ["/seats", "席位管理"],
   ["/runs", "执行记录"], ["/search", "搜索"], ["/help", "帮助中心"],
 ])("keeps %s reachable with its visible label", async (path, label) => { await render(); expect(container.querySelector(`nav a[href="${path}"]`)?.textContent).toContain(label); });

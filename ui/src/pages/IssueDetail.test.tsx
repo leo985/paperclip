@@ -41,6 +41,7 @@ import {
 } from "../lib/issueDetailBreadcrumb";
 import { getRecentTasksStorageKey, readRecentTasks } from "../lib/recent-tasks";
 import { ApiError } from "../api/client";
+import { managedSessionsApi } from "../api/managed-sessions";
 import type { issuesApi } from "../api/issues";
 
 const mockIssuesApi = vi.hoisted(() => ({
@@ -5078,6 +5079,38 @@ describe("IssueDetail collaboration surface", () => {
       container.querySelector('[data-testid="task-chat-thread"]'),
     ).not.toBeNull();
     expect(mockIssueChatThreadRender).toHaveBeenCalled();
+  });
+
+  it("keeps the original chat mounted while the managed session is opened in place", async () => {
+    mockIssuesApi.get.mockResolvedValue(createIssue({ description: "<!-- DELIVERY-WORKFLOW -->" }));
+    const sessionList = vi.spyOn(managedSessionsApi, "list").mockResolvedValue([]);
+    try {
+      await act(async () => {
+        root.render(<QueryClientProvider client={queryClient}><IssueDetail /></QueryClientProvider>);
+      });
+      await flushReact();
+
+      const thread = container.querySelector('[data-testid="task-chat-thread"]');
+      expect(thread).not.toBeNull();
+      const trigger = [...container.querySelectorAll("button")].find(button =>
+        button.textContent?.trim() === "本机会话与 Harness 进度",
+      )!;
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(sessionList).not.toHaveBeenCalled();
+
+      await act(async () => trigger.click());
+      await waitForAssertion(() => expect(sessionList).toHaveBeenCalled());
+      const panel = container.querySelector('[role="region"][aria-label="本机会话与 Harness 进度"]');
+      expect(panel?.classList.contains("overflow-y-auto")).toBe(true);
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(container.querySelector('[data-testid="task-chat-thread"]')).toBe(thread);
+
+      await act(async () => trigger.click());
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(container.querySelector('[data-testid="task-chat-thread"]')).toBe(thread);
+    } finally {
+      sessionList.mockRestore();
+    }
   });
 
   it("renders the legacy issue chat thread when the classic task interface flag is on", async () => {

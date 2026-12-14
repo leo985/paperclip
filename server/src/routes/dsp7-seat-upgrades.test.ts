@@ -52,4 +52,34 @@ describe("administrator client upgrade dispatch",()=>{
     expect(seatUpgradeState(agent)?.status).toBe("expired");
     expect((await request(app).post(machine+"/claim").send(body)).status).toBe(409);
   });
+  it("stores bounded failure logs against the claimed request and deduplicates retries", async () => {
+    const { app, events } = fixture();
+    const diagnostic = { events: ["task_start", "permission_denied"], exitCode: 2, windowsError: "0x80070005" };
+    const receipt = { ...body, status: "failed", diagnostic };
+    await request(app).post(url).send(body);
+    expect((await request(app).post(machine + "/result").send(receipt)).status).toBe(409);
+    await request(app).post(machine + "/claim").send(body);
+    expect((await request(app).post(machine + "/result").send({ ...receipt, targetSha256: "c".repeat(64) })).status).toBe(409);
+    expect((await request(app).post(machine + "/result").send({ ...receipt, diagnostic: { ...diagnostic, stdout: "raw data" } })).status).toBe(400);
+    expect((await request(app).post(machine + "/result").send({ ...receipt, diagnostic: { events: ["raw data"] } })).status).toBe(400);
+    expect((await request(app).post(machine + "/result").send({ ...receipt, status: "installed" })).status).toBe(400);
+    expect((await request(app).post(machine + "/result").send(receipt)).body.diagnostic).toEqual(diagnostic);
+    expect((await request(app).post(machine + "/result").send(receipt)).status).toBe(200);
+    expect((await request(app).get(url)).body).toMatchObject({ status: "failed", diagnostic });
+    const failures = events.filter(event => event.action === "dsp7.seat.upgrade.result");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ companyId, agentId: id, entityId: body.requestId, details: { diagnostic } });
+    await request(app).post(url).send({ ...body, requestId: "c4c88894-3d80-4f96-8d94-b222f7ef6131" });
+    expect((await request(app).get(url)).body.diagnostic).toBeUndefined();
+    expect(failures[0].details.diagnostic).toEqual(diagnostic);
+  });
+
+  it("still accepts a failure from a client without diagnostic support", async () => {
+    const { app } = fixture();
+    await request(app).post(url).send(body);
+    await request(app).post(machine + "/claim").send(body);
+    const response = await request(app).post(machine + "/result").send({ ...body, status: "failed" });
+    expect(response.body).toMatchObject({ status: "failed", message: "本机升级失败，请查看原电脑日志后由管理员重试" });
+    expect(response.body.diagnostic).toBeUndefined();
+  });
 });

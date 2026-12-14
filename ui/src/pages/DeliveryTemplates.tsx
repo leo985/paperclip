@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   DELIVERY_STAGE_LABELS,
@@ -11,13 +11,16 @@ import {
   type DeliveryReviewStage,
   type DeliveryTemplateDefinition,
 } from "@paperclipai/shared";
+import { useSearchParams } from "@/lib/router";
 import { useCompany } from "@/context/CompanyContext";
 import { useManagementAccess } from "@/hooks/useManagementAccess";
 import { deliveryTemplatesApi } from "@/api/delivery-templates";
 import { deliveryWorkflowApi } from "@/api/delivery-workflows";
 import { projectsApi } from "@/api/projects";
 import { accessApi } from "@/api/access";
+import { DeliveryExtensionSettings } from "@/components/DeliveryExtensions";
 import { Button } from "@/components/ui/button";
+import { newDeliveryRequestId } from "@/lib/delivery-request-id";
 import { Input } from "@/components/ui/input";
 const field = "rounded-md border border-border bg-background p-2 text-sm";
 const order = DELIVERY_STAGES;
@@ -25,7 +28,8 @@ export function DeliveryTemplates() {
   const { selectedCompanyId: c } = useCompany();
   const { canManage } = useManagementAccess();
   const qc = useQueryClient();
-  const [projectId, setProject] = useState("");
+  const [search, setSearch] = useSearchParams();
+  const projectId = search.get("projectId") ?? "";
   const [draft, setDraft] = useState<DeliveryTemplateDefinition | null>(null);
   const settings = useQuery({
     queryKey: ["delivery-template", c, projectId],
@@ -62,6 +66,7 @@ export function DeliveryTemplates() {
       void qc.invalidateQueries({queryKey:["delivery-monthly",c]});
     },
   });
+  useEffect(() => setDraft(null), [c, projectId]);
   const value = draft ?? settings.data?.effective.definition;
   const entryStage = value ? order.find(stage => value.stages[stage].enabled) : undefined;
   function stageChange(
@@ -94,7 +99,7 @@ export function DeliveryTemplates() {
           className={field}
           value={projectId}
           onChange={(e) => {
-            setProject(e.target.value);
+            setSearch(e.target.value ? { projectId: e.target.value } : {});
             setDraft(null);
             publish.reset();
           }}
@@ -142,10 +147,47 @@ export function DeliveryTemplates() {
             <Button
               type="button"
               variant="outline"
-              onClick={() => setDraft({ ...value, inheritOrganization: true })}
+              onClick={() => setDraft({ ...value, inheritOrganization: true, analysisPublicationRepairGrant: undefined })}
             >
               恢复继承组织配置（发布后生效）
             </Button>
+          )}
+          {canManage && !draft?.inheritOrganization && <DeliveryExtensionSettings
+            key={c + "/" + projectId + "/" + (settings.data?.own?.revision ?? 0)}
+            companyId={c} projectId={projectId || undefined} bindings={value.extensions ?? []}
+            onChange={extensions => setDraft({ ...value, inheritOrganization: false, extensions })}/>}
+          {canManage && !draft?.inheritOrganization && (
+            <details className="space-y-3 rounded-lg border border-border p-4">
+              <summary>独立办理节点（{value.independentNodes?.length ?? 0}）</summary>
+              <p className="text-sm text-muted-foreground">在同一主单的设计和评审完成后、编码启动前建立人工办理任务。</p>
+              {(value.independentNodes ?? []).map(node => (
+                <fieldset key={node.nodeKey} className="grid gap-3 rounded-md border border-border p-3 sm:grid-cols-2">
+                  <label className="grid gap-2 text-sm">节点名称
+                    <Input required maxLength={100} value={node.title} onChange={event =>
+                      setDraft({ ...value, inheritOrganization: false, independentNodes: value.independentNodes!.map(entry =>
+                        entry.nodeKey === node.nodeKey ? { ...entry, title: event.target.value } : entry) })} />
+                  </label>
+                  <label className="grid gap-2 text-sm">办理负责人
+                    <select required className={field} value={node.assigneeUserId} onChange={event =>
+                      setDraft({ ...value, inheritOrganization: false, independentNodes: value.independentNodes!.map(entry =>
+                        entry.nodeKey === node.nodeKey ? { ...entry, assigneeUserId: event.target.value } : entry) })}>
+                      <option value="">请选择组织成员</option>
+                      {people.data?.users.filter(person => person.status === "active").map(person =>
+                        <option key={person.principalId} value={person.principalId}>{person.user?.name ?? person.principalId}</option>)}
+                    </select>
+                  </label>
+                  <div><Button type="button" variant="outline" onClick={() => setDraft({
+                    ...value, inheritOrganization: false,
+                    independentNodes: value.independentNodes!.filter(entry => entry.nodeKey !== node.nodeKey),
+                  })}>移除节点</Button></div>
+                </fieldset>
+              ))}
+              <Button type="button" variant="outline" disabled={(value.independentNodes?.length ?? 0) >= 10}
+                onClick={() => setDraft({ ...value, inheritOrganization: false, independentNodes: [
+                  ...(value.independentNodes ?? []), { nodeKey: "node-" + newDeliveryRequestId(), title: "", assigneeUserId: "",
+                    mode: "human", afterStage: "design", beforeStage: "coding" },
+                ] })}>添加人工办理节点</Button>
+            </details>
           )}
           {draft?.inheritOrganization && (
             <p role="status">
@@ -168,10 +210,35 @@ export function DeliveryTemplates() {
             />
           </label>
           <fieldset disabled={!canManage} className="space-y-3 rounded-lg border border-border p-4">
+            <legend className="px-2">交付链启动</legend>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={!!value.startAfterAnalysisPublication}
+                onChange={e => setDraft({
+                  ...value,
+                  inheritOrganization: false,
+                  startAfterAnalysisPublication: e.target.checked ? true : undefined,
+                  analysisPublicationRepairGrant: e.target.checked ? value.analysisPublicationRepairGrant : undefined,
+                })} />
+              分析正式发布后自动启动交付链
+            </label>
+            {value.startAfterAnalysisPublication && <p className="text-sm text-muted-foreground">
+              独立分析正式发布后，自动核对该条目已有工单和席位。交付条件满足后，自动派发设计单。
+            </p>}
+          </fieldset>
+          <fieldset disabled={!canManage} className="space-y-3 rounded-lg border border-border p-4">
             <legend className="px-2">测试失败自动修复</legend>
-            <label className="flex items-center gap-2"><input type="checkbox" aria-label="启用测试失败自动修复" checked={!!value.automaticRepair} onChange={e=>setDraft({...value,inheritOrganization:false,automaticRepair:e.target.checked?{mode:"reuse_existing",maxCycles:3,buildObservationUrl:"",routes:[]}:undefined})}/>按模块路由复用原编码、代码评审和功能测试任务返工</label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" aria-label="启用测试失败自动修复" checked={!!value.automaticRepair}
+                onChange={e => setDraft({
+                  ...value,
+                  inheritOrganization: false,
+                  automaticRepair: e.target.checked ? { mode: "reuse_existing", maxCycles: 3, buildObservationUrl: "", routes: [] } : undefined,
+                  analysisPublicationRepairGrant: undefined,
+                })} />
+              按模块路由复用原编码、代码评审和功能测试任务返工
+            </label>
             {value.automaticRepair && <>
-              <p className="text-sm text-muted-foreground">实例启动时一次授权。正常产品缺陷自动闭环；达到轮数或预算上限、跨模块归属不明确、环境／用例问题时转人工处理。最终验收仍由人工完成。</p>
+              <p className="text-sm text-muted-foreground">按下方策略处理产品缺陷。达到轮数或预算上限、跨模块归属不明确、环境或用例问题时转人工处理。最终验收仍由人工完成。</p>
               <p className="text-sm text-muted-foreground">使用条目拆分时已有的工单和节点，不创建缺陷单、修复单、重测单或额外代码评审单。模块路由必须对应原执行席位；无法唯一定位时转人工核对。</p>
               <label className="block space-y-2 text-sm">测试环境构建回读地址<Input required type="url" aria-label="测试环境构建回读地址" value={value.automaticRepair.buildObservationUrl} onChange={e=>setDraft({...value,inheritOrganization:false,automaticRepair:{...value.automaticRepair!,buildObservationUrl:e.target.value}})}/></label>
               <p className="text-sm text-muted-foreground">该接口返回当前部署的 version 和 environmentReference；不携带 Jira 凭据。修复席位按已有部署流程交付新构建，回读一致后才允许重测。</p>
@@ -183,6 +250,31 @@ export function DeliveryTemplates() {
               </div>)}
               <Button type="button" variant="outline" onClick={()=>setDraft({...value,inheritOrganization:false,automaticRepair:{...value.automaticRepair!,routes:[...value.automaticRepair!.routes,{module:"",developmentSeatId:"",reviewSeatId:"",qaSeatId:""}]}})}>添加自动修复模块路由</Button>
               {!value.automaticRepair.routes.length&&<p role="status" className="text-sm">至少配置一个模块路由；模块标识须与结构化测试缺陷一致。</p>}
+              {projectId && value.startAfterAnalysisPublication && !value.inheritOrganization && (
+                <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" checked={!!value.analysisPublicationRepairGrant}
+                    onChange={e => setDraft({
+                      ...value,
+                      inheritOrganization: false,
+                      analysisPublicationRepairGrant: e.target.checked ? { environmentReference: "" } : undefined,
+                    })} />
+                  授权本项目在分析正式发布后自动启动交付链，并按本模板的席位、环境和轮数复用原工单返工
+                </label>
+              )}
+              {value.analysisPublicationRepairGrant ? (
+                <label className="block space-y-2 text-sm">
+                  测试环境引用
+                  <Input required type="url" aria-label="测试环境引用" value={value.analysisPublicationRepairGrant.environmentReference}
+                    onChange={e => setDraft({
+                      ...value,
+                      inheritOrganization: false,
+                      analysisPublicationRepairGrant: { environmentReference: e.target.value },
+                    })} />
+                  <span className="block text-muted-foreground">填写项目的测试环境链接，与构建回读接口返回的 environmentReference 一致。席位在测试时核验实际部署版本。</span>
+                </label>
+              ) : (
+                <p className="text-sm text-muted-foreground">启用自动修复后，可在项目模板授权自动启动及返工，也可在启动单个条目时授权。</p>
+              )}
             </>}
           </fieldset>
           {entryStage && <fieldset disabled={!canManage} className="space-y-3 rounded-lg border border-border p-4">
@@ -194,6 +286,9 @@ export function DeliveryTemplates() {
           </fieldset>}
           {order.map((key) => {
             const stage = value.stages[key];
+            const seatReview = stage.taskSequence === "work_then_review" &&
+              (deliveryReviewExecution(key, stage) === "agent" || !!stage.requirementsReviewSeatId);
+            const confirmation = stage.seatReviewConfirmation;
             const kind =
               key === "analysis"
                 ? "analysis"
@@ -278,11 +373,11 @@ export function DeliveryTemplates() {
                       </label>
                       {stage.taskSequence === "work_then_review" && <>
                         <label className="flex flex-col gap-2">{DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}执行方式
-                          <select aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}执行方式`} className={field} value={deliveryReviewExecution(key,stage)} onChange={e=>stageChange(key,{reviewExecution:e.target.value as "human"|"agent",review:e.target.value==="agent"?"none":stage.review})}>
+                          <select aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}执行方式`} className={field} disabled={!!stage.reuseDesignReview} value={stage.reuseDesignReview ? "agent" : deliveryReviewExecution(key,stage)} onChange={e=>stageChange(key,{reviewExecution:e.target.value as "human"|"agent",...(e.target.value==="agent"?{review:"none",reviewerUserId:undefined}:{})})}>
                             <option value="human">人工执行</option><option value="agent">Agent 执行</option>
                           </select>
                         </label>
-                        {deliveryReviewExecution(key,stage)==="human" ? <label className="flex flex-col gap-2">评审单人工负责人
+                        {!stage.reuseDesignReview && (deliveryReviewExecution(key,stage)==="human" ? <label className="flex flex-col gap-2">评审单人工负责人
                           <select aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}人工负责人`} className={field} value={stage.reviewExecutorUserId??""} onChange={e=>stageChange(key,{reviewExecutorUserId:e.target.value||undefined})}>
                             <option value="">使用原审核人配置或席位负责人</option>{people.data?.users.map(p=><option key={p.principalId} value={p.principalId}>{p.user?.name??p.principalId}</option>)}
                           </select>
@@ -290,10 +385,45 @@ export function DeliveryTemplates() {
                           <select aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}默认席位`} className={field} value={stage.reviewSeatId??""} onChange={e=>stageChange(key,{reviewSeatId:e.target.value||undefined})}>
                             <option value="">创建交付时选择独立席位</option>{seats.data?.filter(s=>s.domains.some(d=>d.kind===kind&&d.roles.includes(key==="coding"?"code-review":key==="design"?"design-review":"test-case-review"))).map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
                           </select>
+                        </label>)}
+                        {key === "design" && <label className="flex flex-col gap-2">需求符合性评审席位
+                          <select className={field} value={stage.requirementsReviewSeatId ?? ""} onChange={e => stageChange(key, {requirementsReviewSeatId: e.target.value || undefined, reuseDesignReview: e.target.value ? stage.reuseDesignReview : undefined})}>
+                            <option value="">不单独派发</option>
+                            {seats.data?.filter(s => s.id === stage.requirementsReviewSeatId || s.domains.some(d => d.kind === "analysis" && d.roles.includes("requirements-review"))).map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                          </select>
+                          <span className="text-sm text-muted-foreground">{stage.reuseDesignReview ? "轻舟现有设计评审单交给所选席位执行，编码放行遵循下方的结果确认配置。" : "独立双评审使用技术评审单和标题以【需求符合性评审】开头的评审单。"}</span>
                         </label>}
+                        {key === "design" && stage.requirementsReviewSeatId && <label className="flex items-center gap-2"><input type="checkbox" checked={!!stage.reuseDesignReview} onChange={e => stageChange(key, {reuseDesignReview: e.target.checked || undefined})}/>复用轻舟设计评审单，由所选席位执行</label>}
+                        {seatReview && <>
+                          <label className="flex flex-col gap-2">席位评审结果确认
+                            <select aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}结果确认`} className={field}
+                              value={confirmation?.mode ?? ""}
+                              onChange={e => {
+                                const mode = e.target.value;
+                                stageChange(key, {
+                                  seatReviewConfirmation: mode === "specified_user"
+                                    ? { mode, userId: "" } : mode === "none" || mode === "seat_owner" ? { mode } : undefined,
+                                });
+                              }}>
+                              <option value="">沿用原审核规则</option>
+                              <option value="none">席位评审通过后自动放行</option>
+                              <option value="seat_owner">由评审席位负责人确认后放行</option>
+                              <option value="specified_user">由指定组织成员确认后放行</option>
+                            </select>
+                          </label>
+                          {confirmation?.mode === "specified_user" && <label className="flex flex-col gap-2">
+                            评审结果确认人
+                            <select required aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}确认人`} className={field}
+                              value={confirmation.userId} onChange={e => stageChange(key, { seatReviewConfirmation: { mode: "specified_user", userId: e.target.value } })}>
+                              <option value="">请选择</option>
+                              {people.data?.users.map(person => <option key={person.principalId} value={person.principalId}>{person.user?.name ?? person.principalId}</option>)}
+                            </select>
+                          </label>}
+                          {confirmation && confirmation.mode !== "none" && <p className="text-sm text-muted-foreground md:col-span-2">席位出具通过结论后，确认人收到待办。确认通过后才启动下游工单。</p>}
+                        </>}
                         {deliveryReviewExecution(key,stage)==="agent"&&<p className="text-sm text-muted-foreground md:col-span-2">Agent 评审需要独立席位登记对应原生评审能力；缺少能力时不会自动执行或改派人工。设计／用例评审需 Harness 支持对应评审协议。</p>}
                       </>}
-                      <p className="text-sm text-muted-foreground md:col-span-2">阶段内顺序：{deliverySequenceLabel(key,stage)}。{stage.taskSequence==="work_then_review"?deliveryReviewExecution(key,stage)==="agent"?"前置交付后自动启动所绑定的独立 Agent 评审；全部必要评审通过后进入下一阶段。":"工作单交付后自动转交评审负责人，负责人完成真实评审单并登记正式结论后进入下一阶段。":"可按下方配置核验工作单交付，但不会启动独立评审子单。"}</p>
+                      <p className="text-sm text-muted-foreground md:col-span-2">阶段内顺序：{deliverySequenceLabel(key,stage)}。{stage.taskSequence==="work_then_review"?deliveryReviewExecution(key,stage)==="agent"||stage.reuseDesignReview?"前置交付后自动启动所绑定的独立 Agent 评审；全部必要评审通过后进入下一阶段。":"工作单交付后自动转交评审负责人，负责人完成真实评审单并登记正式结论后进入下一阶段。":"可按下方配置核验工作单交付，但不会启动独立评审子单。"}</p>
                     </>}
                     {key !== "analysis" && (stage.taskSequence === "work_then_review" || stage.review !== "none" || stage.workExecution === "human") && <>
                       <label className="flex flex-col gap-2">评审退回后
@@ -304,7 +434,7 @@ export function DeliveryTemplates() {
                       </label>
                       <p className="text-sm text-muted-foreground md:col-span-2">退回时必填问题和修改要求。原执行人为 Agent 时自动调度修改；人工执行时交回原负责人。每轮保留版本及评审记录，当前版本通过后才继续后续流程。</p>
                     </>}
-                    {key !== "analysis" && (stage.taskSequence === "work_then_review" ? deliveryReviewExecution(key,stage)==="agent" || !stage.reviewExecutorUserId : stage.workExecution!=="human") && (
+                    {key !== "analysis" && !stage.reuseDesignReview && (stage.taskSequence === "work_then_review" ? (deliveryReviewExecution(key,stage)==="agent" ? !confirmation : !stage.reviewExecutorUserId) : stage.workExecution!=="human") && (
                       <label className="flex flex-col gap-2">
                         {stage.taskSequence==="work_then_review"&&deliveryReviewExecution(key,stage)==="human"?"人工负责人缺省规则":"Agent 交付后人工核验"}
                         <select

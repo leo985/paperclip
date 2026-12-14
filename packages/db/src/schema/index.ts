@@ -188,6 +188,7 @@ export {
   companySkillTestRuns,
 } from "./company_skills.js";
 export { plugins } from "./plugins.js";
+export { deliveryExtensionGrants, deliveryExtensionRuns } from "./delivery_extensions.js";
 export { pluginConfig } from "./plugin_config.js";
 export { pluginCompanySettings } from "./plugin_company_settings.js";
 export { pluginManagedResources } from "./plugin_managed_resources.js";
@@ -229,3 +230,4 @@ export {analysisExecutions,analysisDecisions} from "./analysis_executions.js";
 export { deliveryWorkflows } from "./delivery_workflows.js";
 export { managementFollowUps } from "./management_follow_ups.js";
 export { deliveryWorkflowTemplates } from "./delivery_workflow_templates.js";
+export { seatRunDiagnoses } from "./seat_run_diagnoses.js";

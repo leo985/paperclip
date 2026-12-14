@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { BUILTIN_DELIVERY_TEMPLATE } from "@paperclipai/shared";
+import { BUILTIN_DELIVERY_TEMPLATE, type DeliveryTemplateDefinition, type DeliveryExtensionCatalogItem } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { DeliveryTemplates } from "./DeliveryTemplates";
 vi.mock("@/context/CompanyContext", () => ({
@@ -22,11 +23,12 @@ async function flush() {
     await new Promise((r) => setTimeout(r, 0));
   });
 }
-async function render() {
+async function render(definition?: DeliveryTemplateDefinition, catalog: DeliveryExtensionCatalogItem[] = [], initialEntry = "/delivery-chain") {
   vi.mocked(api.get).mockImplementation(async (path) => {
+    if (path.includes("delivery-templates/extensions")) return catalog;
     if (path.includes("delivery-templates"))
       return {
-        effective: structuredClone(BUILTIN_DELIVERY_TEMPLATE),
+        effective: { ...structuredClone(BUILTIN_DELIVERY_TEMPLATE), ...(definition ? { definition } : {}) },
         own: null,
         history: [],
       };
@@ -41,6 +43,11 @@ async function render() {
         ],
       };
     if (path.endsWith("/projects")) return [{ id: "project", name: "项目甲" }];
+    if (definition?.automaticRepair && path.includes("/delivery-workflows/seats")) return [
+      { id: "dev", name: "研发席位", domains: [{ roles: ["coding"] }] },
+      { id: "review", name: "评审席位", domains: [{ roles: ["code-review"] }] },
+      { id: "qa", name: "测试席位", domains: [{ roles: ["functional-test"] }] },
+    ];
     return [];
   });
   cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -50,7 +57,7 @@ async function render() {
   await act(async () =>
     root.render(
       <QueryClientProvider client={cache}>
-        <DeliveryTemplates />
+        <MemoryRouter initialEntries={[initialEntry]}><DeliveryTemplates /></MemoryRouter>
       </QueryClientProvider>,
     ),
   );
@@ -68,6 +75,86 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 describe("delivery template settings", () => {
+  it("publishes a named independent task assigned to an organization member", async () => {
+    await render();
+    await act(async () => button("添加人工办理节点").click());
+    const controls = [...container.querySelectorAll("label")];
+    const title = controls.find(label => label.textContent === "节点名称")!.querySelector("input")!;
+    const assignee = controls.find(label => label.textContent?.startsWith("办理负责人"))!.querySelector("select")!;
+    await vi.waitFor(() => expect([...assignee.options].some(option => option.value === "reviewer")).toBe(true));
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(title, "合规复核");
+      title.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      assignee.value = "reviewer";
+      assignee.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    vi.mocked(api.post).mockResolvedValue({});
+    await act(async () => button("发布新版本").click());
+    expect(api.post).toHaveBeenCalledWith("/companies/company/delivery-templates", expect.objectContaining({
+      definition: expect.objectContaining({ independentNodes: [expect.objectContaining({
+        nodeKey: expect.stringMatching(/^node-/), title: "合规复核", assigneeUserId: "reviewer",
+        mode: "human", afterStage: "design", beforeStage: "coding",
+      })] }),
+    }));
+  });
+
+  it("loads the project selected in an extension directory link", async () => {
+    await render(undefined, [], "/delivery-chain?projectId=project");
+    await vi.waitFor(() => expect(api.get).toHaveBeenCalledWith("/companies/company/delivery-templates?projectId=project"));
+  });
+
+  it("publishes an authorized acceptance check selected from the catalog", async () => {
+    await render(undefined, [{ pluginId: "ci", contributionKey: "build", version: "1.0.0",
+      kind: "check", enabled: true, available: true, digest: "sha256:" + "a".repeat(64), revision: 1, configSchema: {} }]);
+    await vi.waitFor(async () => { await flush(); expect(button("添加到模板")).toBeDefined(); });
+    await act(async () => button("添加到模板").click());
+    vi.mocked(api.post).mockResolvedValue({});
+    await act(async () => button("发布新版本").click());
+    expect(api.post).toHaveBeenCalledWith("/companies/company/delivery-templates", expect.objectContaining({
+      definition: expect.objectContaining({ extensions: [expect.objectContaining({
+        pluginId: "ci", contributionKey: "build", kind: "check", anchor: "beforeAcceptance",
+        bindingId: expect.stringMatching(/^ext-/),
+      })] }),
+    }));
+  });
+  it("lets a project administrator publish explicit repair authorization and its test environment", async () => {
+    const definition = structuredClone(BUILTIN_DELIVERY_TEMPLATE.definition);
+    definition.stages.analysis.enabled = true;
+    definition.stages.analysis.entryChecks = ["title"];
+    definition.startAfterAnalysisPublication = true;
+    definition.automaticRepair = {
+      maxCycles: 2,
+      buildObservationUrl: "https://test.example/build",
+      routes: [{ module: "payments", developmentSeatId: "dev", reviewSeatId: "review", qaSeatId: "qa" }],
+    };
+    await render(definition);
+    const grantLabel = () => [...container.querySelectorAll("label")].find(label => label.textContent?.includes("授权本项目在分析正式发布后"));
+    expect(grantLabel()).toBeUndefined();
+    const scope = container.querySelector("select")!;
+    await act(async () => {
+      scope.value = "project";
+      scope.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    const grant = grantLabel()!.querySelector("input")!;
+    expect(grant.checked).toBe(false);
+    await act(async () => grant.click());
+    const reference = container.querySelector<HTMLInputElement>('[aria-label="测试环境引用"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(reference, "https://test.example/dsp");
+      reference.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    vi.mocked(api.post).mockResolvedValue({});
+    await act(async () => button("发布新版本").click());
+    expect(api.post).toHaveBeenCalledWith("/companies/company/delivery-templates", expect.objectContaining({
+      projectId: "project",
+      definition: expect.objectContaining({
+        analysisPublicationRepairGrant: { environmentReference: "https://test.example/dsp" },
+      }),
+    }));
+  });
   it("selects entry requirements for the first enabled stage and publishes the choices",async()=>{
     await render();
     const fieldset=[...container.querySelectorAll("fieldset")].find(f=>f.querySelector("legend")?.textContent?.includes("交付链准入"))!;
@@ -127,6 +214,29 @@ describe("delivery template settings", () => {
     expect(container.querySelector('[aria-label="交付链预览"]')?.textContent).toContain("设计单（人工） → 设计评审单（独立席位执行）");
     vi.mocked(api.post).mockResolvedValue({});await act(async()=>button("发布新版本").click());
     expect(api.post).toHaveBeenCalledWith("/companies/company/delivery-templates",expect.objectContaining({definition:expect.objectContaining({stages:expect.objectContaining({design:expect.objectContaining({workExecution:"human",workExecutorUserId:"reviewer",reviewExecution:"agent"}),coding:expect.objectContaining({reviewExecution:"human",reviewExecutorUserId:"reviewer"}),"functional-test":expect.objectContaining({workExecution:"human",workExecutorUserId:"reviewer"})})})}));
+  });
+  it("publishes independent confirmation rules for multiple seat review stages", async () => {
+    await render();
+    async function choose(label: string, value: string) {
+      const select = container.querySelector<HTMLSelectElement>(`[aria-label="${label}"]`)!;
+      await act(async () => {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+    await choose("设计评审单执行方式", "agent");
+    await choose("设计评审单结果确认", "specified_user");
+    await choose("设计评审单确认人", "reviewer");
+    await choose("代码评审单结果确认", "none");
+    expect(container.querySelector('[aria-label="交付链预览"]')?.textContent).toContain("人工确认评审结果");
+    vi.mocked(api.post).mockResolvedValue({});
+    await act(async () => button("发布新版本").click());
+    expect(api.post).toHaveBeenCalledWith("/companies/company/delivery-templates", expect.objectContaining({
+      definition: expect.objectContaining({ stages: expect.objectContaining({
+        design: expect.objectContaining({ seatReviewConfirmation: { mode: "specified_user", userId: "reviewer" } }),
+        coding: expect.objectContaining({ seatReviewConfirmation: { mode: "none" } }),
+      }) }),
+    }));
   });
   it("publishes the per-stage rejection policy and previews the return loop",async()=>{
     await render();

@@ -223,22 +223,21 @@ it("does not ask for a test environment when all tests reuse existing delivery",
  expect(node.textContent).not.toContain('的被审工单');
 });
 
-it("explains a required environment link and hides it when its only branch is ignored", async () => {
+it("shows an optional environment link for new functional tests and hides it when that branch is ignored", async () => {
   const preview = plan();
   const test = { ...preview.nodes[0], stage: "functional-test" as const, jiraKey: "TEST-1" };
   preview.parents = ["MAIN-1", "MAIN-2"];
   preview.nodes = [test];
   preview.branches = [
     { parentKey: "MAIN-1", state: "ready", nodes: [], blockers: [], excluded: [] },
-    { parentKey: "MAIN-2", state: "blocked", canIgnore: true, nodes: [test], excluded: [],
-      blockers: [{ code: "environment", message: "请提供功能测试的环境发布记录链接" }] },
+    { parentKey: "MAIN-2", state: "ready", canIgnore: true, nodes: [test], excluded: [], blockers: [] },
   ];
   mocks.plan.mockResolvedValue(preview);
   const node = mount();
   const environmentInput = () => node.querySelector('input[aria-label="测试环境发布记录链接"]');
   await vi.waitFor(() => expect(environmentInput()).not.toBeNull());
   expect(node.textContent).toContain("TEST-1 需要执行功能测试");
-  expect(node.textContent).toContain("已部署构建版本");
+  expect(node.textContent).toContain("测试环境发布记录链接（选填）");
   flushSync(() => checkbox(node, "忽略 MAIN-2")!.click());
   expect(environmentInput()).toBeNull();
 });

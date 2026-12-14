@@ -1,4 +1,4 @@
-"""Enroll the existing default development root, then refresh enrolled content."""
+"""Enroll the seat's selected Harness root, then refresh enrolled content."""
 import time
 import subprocess
 from pathlib import Path
@@ -23,6 +23,7 @@ def refresh(b):
         if any(cfg.get(k) != b.cfg.get(k) for k in ('agent_id', 'company_id', 'seat')):
             raise BridgeError('自动登记的席位身份已变化，请人工核对')
         b.cfg = cfg
+        kind = cfg.get('harness_seat_kind', 'development')
         local = cfg.get('harness_capabilities') or {'version': 1, 'items': []}
         api = seat_api(b)
         endpoint = '/agents/' + cfg['agent_id'] + '/dsp7-harness-capabilities'
@@ -36,25 +37,25 @@ def refresh(b):
             # that receipt, after checking the same root and exact local files.
             extra = [c for c in registry['items'] if c['id'] not in local_ids]
             root = (cfg.get('seat_runtime') or {}).get('harnessRoot')
-            recoverable = local_ids < remote_ids and len(extra) == 1 and extra[0]['kind'] == 'development' and not any(c['kind'] == 'development' for c in local['items'])
+            recoverable = local_ids < remote_ids and len(extra) == 1 and extra[0]['kind'] == kind and not any(c['kind'] == kind for c in local['items'])
             if not recoverable or not root or Path(root).resolve(strict=True) != Path(cfg['harness_root']).resolve(strict=True):
                 raise BridgeError('Harness 登记集合已变化，请人工核对')
-            current = inspect(root, 'development', 'default')
-            if any(value != extra[0].get(key) for key, value in current.items()) or inspect(root, 'development', 'default') != current:
-                raise BridgeError('研发能力回执与本机文件不一致，请人工核对')
+            current = inspect(root, kind, 'default')
+            if any(value != extra[0].get(key) for key, value in current.items()) or inspect(root, kind, 'default') != current:
+                raise BridgeError('默认 Harness 能力回执与本机文件不一致，请人工核对')
             from seat_upgrade import assert_idle
             assert_idle(b)
             local = {**local, 'items': [*local['items'], extra[0]]}
         changed = 0
-        if not any(c['kind'] == 'development' for c in registry['items']):
+        if not any(c['kind'] == kind for c in registry['items']):
             # The user already chose this root during device enrollment. Do not
             # scan the computer, infer skills, or use a different checkout.
             root = (cfg.get('seat_runtime') or {}).get('harnessRoot')
             if root:
                 if Path(root).resolve(strict=True) != Path(cfg['harness_root']).resolve(strict=True):
-                    raise BridgeError('默认研发目录与设备登记不一致，请核对后重新登记')
-                current = inspect(root, 'development', 'default')
-                if inspect(root, 'development', 'default') != current:
+                    raise BridgeError('默认 Harness 目录与设备登记不一致，请核对后重新登记')
+                current = inspect(root, kind, 'default')
+                if inspect(root, kind, 'default') != current:
                     raise BridgeError('Harness 文件仍在更新，稍后自动重试')
                 from seat_upgrade import assert_idle
                 assert_idle(b)
@@ -111,5 +112,5 @@ def refresh_when_idle(b, presence, state, stamp=None):
     if (state.get('harnessRefresh') or {}).get('status') == 'deferred':
         presence['checks'] = [c for c in presence.get('checks', []) if c['id'] != 'harness_auto_registration'] + [{
             'id': 'harness_auto_registration', 'label': 'Harness 自动登记',
-            'status': 'warn', 'message': 'Harness 能力自动登记未完成，将在空闲时重试。请核对已选研发目录、原生技能文件及客户端版本；也可运行 harness capability register 显式登记。',
+            'status': 'warn', 'message': 'Harness 能力自动登记未完成，将在空闲时重试。请核对已选 Harness 目录、原生技能文件及客户端版本；手动登记时，在「设备与诊断 → 本机 Harness 能力」找到对应用途，点击「登记」或「更新登记」，再点击「生成选目录命令」，复制到该席位电脑执行。',
         }]

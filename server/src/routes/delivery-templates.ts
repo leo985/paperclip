@@ -18,6 +18,7 @@ import {
   deliveryTemplateSettings,
   publicDeliveryTemplate,
 } from "../services/delivery-templates.js";
+import { changeExtensionGrant, extensionCatalog, validateExtensionBindings } from "../services/delivery-extension-grants.js";
 export function deliveryTemplateRoutes(db: Db) {
   const router = Router(),
     base = "/companies/:companyId/delivery-templates";
@@ -25,6 +26,23 @@ export function deliveryTemplateRoutes(db: Db) {
     assertBoard(req);
     assertCompanyAccess(req, String(req.params.companyId));
     next();
+  });
+  router.get(base + "/extensions", async (req, res) => {
+    const companyId = String(req.params.companyId);
+    if (!isSeatManager(req, companyId)) throw forbidden("需要组织管理员权限");
+    const query = z.object({ projectId: z.string().uuid().optional() }).strict().safeParse(req.query);
+    if (!query.success) throw badRequest("项目参数无效");
+    res.json(await extensionCatalog(db, companyId, query.data.projectId));
+  });
+  router.post(base + "/extension-grants", async (req, res) => {
+    const companyId = String(req.params.companyId);
+    if (!isSeatManager(req, companyId)) throw forbidden("需要组织管理员权限");
+    const parsed = z.object({ projectId: z.string().uuid().optional(), pluginId: z.string().min(1).max(200),
+      contributionKey: z.string().min(1).max(64), digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+      expectedRevision: z.number().int().nonnegative(), enabled: z.boolean() }).strict().safeParse(req.body);
+    if (!parsed.success) throw badRequest("扩展授权参数无效");
+    await changeExtensionGrant(db, companyId, req.actor.userId ?? "local-board", parsed.data);
+    res.json({ received: true });
   });
   router.get(base, async (req, res) => {
     const query = z
@@ -59,13 +77,24 @@ export function deliveryTemplateRoutes(db: Db) {
       const current = await deliveryTemplateSettings(store, c, input.projectId);
       if ((current.own?.revision ?? 0) !== input.expectedRevision)
         throw conflict("流程模板已被其他人修改，请刷新后重新发布");
+      if (input.definition.inheritOrganization) {
+        delete input.definition.extensions;
+        delete input.definition.independentNodes;
+      } else {
+        await validateExtensionBindings(store, c, input.projectId, input.definition, true);
+        for (const node of input.definition.independentNodes ?? []) {
+          await assertTemplateReviewer(store, c, node.assigneeUserId, { requiresWriteAccess: true });
+        }
+      }
       for (const value of input.definition.inheritOrganization
         ? []
         : Object.values(input.definition.stages)) {
         for (const userId of [value.workExecutorUserId,value.reviewExecutorUserId].filter(Boolean)) await assertTemplateReviewer(store,c,userId!);
-      if (value.review === "specified_user")
+        if (value.review === "specified_user")
           await assertTemplateReviewer(store, c, value.reviewerUserId!);
-        for (const seatId of [value.seatId,value.reviewSeatId].filter(Boolean)) {
+        if (value.seatReviewConfirmation?.mode === "specified_user")
+          await assertTemplateReviewer(store, c, value.seatReviewConfirmation.userId);
+        for (const seatId of [value.seatId,value.reviewSeatId,value.requirementsReviewSeatId].filter(Boolean)) {
           const [seat] = await tx
             .select({ id: agents.id })
             .from(agents)

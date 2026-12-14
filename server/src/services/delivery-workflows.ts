@@ -1,13 +1,15 @@
+import { compileIndependentDeliveryNodes, wireIndependentDeliveryNodes } from "./delivery-independent-nodes.js";
 import { canExtendDeliveryEntry, canSkipDeliveryTestCases, deliveryActiveIssueIdentity, deliveryBranchChildIdentities, deliveryBranchDigest, deliveryBranchMatches, deliveryBranchPlan, deliveryBranchTemplate, deliveryBranchVerified, deliveryDependentBranches, deliveryEntryInput, deliveryEntryScopeComplete, deliveryRepairCandidates, legacyDeliveryEntryScope } from "./delivery-entry-scope.js";
+import { getSavedDeliveryPlan, lockDeliveryPlanPreview } from "./delivery-plan-previews.js";
 import { readAutomaticDeliverySource } from "./delivery-automatic-source.js";
 import { MissingJiraPriorEvidence, readJiraPriorCompletion } from "./delivery-prior-jira.js";
 import { reconcileAutomaticRepair, assertAutomaticRepairSeats, automaticRepairOrigin, automaticRepairRoute, existingRepairNodes } from "./delivery-automatic-repair.js";
-import { readDeliveryJiraAssignments, deliverySeatCandidates, chooseDeliverySeat, deliverySeatMatchesAssignee } from "./delivery-seat-assignment.js";
+import { JiraAssigneeReadError, type DeliveryJiraAssignment, readDeliveryJiraAssignments, deliverySeatCandidates, chooseDeliverySeat, deliverySeatMatchesAssignee } from "./delivery-seat-assignment.js";
 import { completedDeliverySource } from "./delivery-automatic-selection.js";
 import { deliveryChainAdmission } from "./delivery-chain-admission.js";
 import { seatCanAcceptWork, seatConcurrencyLimit } from "@paperclipai/shared";
 import { deliveryReworkScope, prepareDeliveryRework, reopenDeliveryStages } from "./delivery-rework.js";
-import { planDeliveryWork, wireDeliveryWork } from "./delivery-work-plan.js";
+import { deliveryCompletionReviewer, planDeliveryWork, wireDeliveryWork } from "./delivery-work-plan.js";
 import {
   deliveryTemplateSettings,
   assertTemplateReviewer,
@@ -15,13 +17,19 @@ import {
 import {
   assertDeliveryGraph,
   deliveryAncestors,
+  deliveryDependentClosure,
   isHistoricalDelivery,
+  pendingDesignReworkTaskIds,
   orderDeliveryGraph,
   readyDeliveryStages,
   deliveryStageCanStart,
 } from "./delivery-graph.js";
-import { createHash, randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { evaluateExtensionGate } from "./delivery-extension-runs.js";
+import { validateExtensionBindings } from "./delivery-extension-grants.js";
+import { deliveryDigest } from "./delivery-digest.js";
+import { randomUUID } from "node:crypto";
+import { and, desc, ne, eq, inArray, or, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -36,15 +44,18 @@ import {
 } from "@paperclipai/db";
 import {
   DELIVERY_STAGES,
+  independentDeliveryNodeKey,
   matchesDeliveryWorkType,
   deliveryReviewDigest,
+  seatReviewResultPassed,
   deliveryRecordLabel,
   DELIVERY_MAX_REPAIR_CYCLES,
-  DELIVERY_STAGE_MAX_RESUMES,
+  DELIVERY_STAGE_MAX_AUTOMATIC_REWORKS,
   type DeliveryRepairConfig,
   type DeliveryWorkflow,
   DELIVERY_STAGE_LABELS,
   type DeliveryStageRecord,
+  type DeliveryPlan,
   type DeliveryWorkflowConfig,
   type DeliveryStageReceipt,
 } from "@paperclipai/shared";
@@ -57,20 +68,10 @@ import {
 } from "./harness-execution-routing.js";
 import { assertSeatBudgetAdmission } from "./seat-budget-admission.js";
 import { heartbeatService } from "./heartbeat.js";
-const canonical = (value: unknown): unknown =>
-  Array.isArray(value)
-    ? value.map(canonical)
-    : value && typeof value === "object"
-      ? Object.fromEntries(
-          Object.entries(value)
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([k, v]) => [k, canonical(v)]),
-        )
-      : value;
-export const deliveryDigest = (value: unknown) =>
-  createHash("sha256")
-    .update(JSON.stringify(canonical(value)))
-    .digest("hex");
+import { recordSeatStopIntent } from "./seat-execution-stop.js";
+import { deliveryManualStopConfirmed } from "./seat-concurrency.js";
+import { getExecutionBlocker } from "./execution-blocker.js";
+export { deliveryDigest } from "./delivery-digest.js";
 /** Approval pins identity, dispatch authorization and Harness registry, excluding transient presence. */
 export const deliverySeatAuthorizationDigest = (seat: typeof agents.$inferSelect) => deliveryDigest({
   id:seat.id, companyId:seat.companyId, name:seat.name,
@@ -81,8 +82,8 @@ export const deliverySeatAuthorizationDigest = (seat: typeof agents.$inferSelect
   registry:seat.adapterConfig.dsp7HarnessCapabilities,
   blocked:["paused","terminated","pending_approval"].includes(seat.status),
 });
-export const stageKind = (stage: string) =>
-  stage === "analysis"
+export const stageKind = (stage: string, requirementsReview = false) =>
+  stage === "analysis" || requirementsReview
     ? "analysis"
     : stage === "design" || stage === "coding"
       ? "development"
@@ -90,7 +91,9 @@ export const stageKind = (stage: string) =>
 export const stageRole = (
   stage: string,
   intent?: DeliveryStageRecord["intent"],
+  requirementsReview = false,
 ) =>
+  requirementsReview ? "requirements-review" :
   intent === "bugfix"
     ? "bug-fix"
     : intent === "design-review" ? "design-review" : intent === "test-case-review" ? "test-case-review" : intent === "code-review"
@@ -147,6 +150,10 @@ export function validateStageReceipt(
     throw conflict("只有独立评审阶段可提交评审结果");
   if (["design-review","test-case-review"].includes(stage.intent ?? "")) {
     const review=receipt.domainReview;
+    if (stage.requirementsReview) {
+      if (!review?.requirementsReportSha256 || !receipt.artifacts.some(a => a.path === "requirements-coverage.json" && a.sha256 === review.requirementsReportSha256) ||
+        (review.decision === "rejected" && !review.note)) throw conflict("需求符合性评审须交付绑定版本的需求覆盖报告，退回时须提供修改要求");
+    } else if (review?.requirementsReportSha256 || review?.decision === "rejected") throw conflict("该节点不接受需求符合性评审回执");
     if(!review || review.reviewedVersionDigest !== deliveryDigest({inputDigest:stage.inputDigest,workKeys:stage.reviewWorkKeys}) || !receipt.artifacts.some(a=>a.path===review.sourcePath&&a.sha256===review.sourceSha256)) throw conflict("领域评审须提交通过结论、被审版本和报告指纹");
   } else if(receipt.domainReview) throw conflict("仅设计／用例独立评审可提交领域评审结果");
   if (stage.stage === "functional-test") {
@@ -224,12 +231,25 @@ async function authorized(db: Db, c: string, u: string) {
   )
     throw forbidden("启动人的组织管理权限已失效，请由管理员处理");
 }
+export function publishedAnalysisVersion(analysis: Pick<typeof analysisExecutions.$inferSelect, "id" | "revision" | "state" | "delivery" | "publication">) {
+  if (analysis.state !== "published" || !analysis.delivery || !analysis.publication) return null;
+  const { deliveryStart: _deliveryStart, ...publication } = analysis.publication;
+  if (publication.inputDigest !== analysis.delivery.inputDigest || publication.handoffDigest !== analysis.delivery.handoffDigest) return null;
+  return deliveryDigest({ id: analysis.id, revision: analysis.revision, delivery: analysis.delivery, publication });
+}
+
+function startInputDigest(config: DeliveryWorkflowConfig): string {
+  const { startInputDigest: _saved, extensionAcceptanceDigest: _acceptance, template: _template,
+    seatAssignment: _assignment, automaticRepairGrant: _repair, historicalVerifications: _history, ...input } = config;
+  return deliveryDigest(input);
+}
+
 export async function startDeliveryWorkflow(
   db: Db,
   c: string,
   actor: string,
   config: DeliveryWorkflowConfig,
-  entry?: { existingId?: string; previousScope?: NonNullable<DeliveryWorkflowConfig["entryScope"]>["branches"]; previousIgnored?: string[]; ignoredParentKeys?: string[]; jiraOrigin: string; branches: Array<{
+  entry?: { existingId?: string; previousScope?: NonNullable<DeliveryWorkflowConfig["entryScope"]>["branches"]; previousIgnored?: string[]; ignoredParentKeys?: string[]; jiraOrigin: string; publication?: { version: string; savedPlanDigest: string | null }; branches: Array<{
     key: string; config: DeliveryWorkflowConfig; scopeChanged: boolean; afterParentKey?: string; skipTestCases?: true; excluded: Array<{ jiraKey: string; reason: string }>;
   }> },
 ) {
@@ -256,8 +276,7 @@ export async function startDeliveryWorkflow(
         return same;
       }
       if (
-        deliveryDigest({ ...same.config, template: undefined, seatAssignment: undefined, automaticRepairGrant:undefined }) !==
-          deliveryDigest({ ...config, template: undefined, seatAssignment: undefined, automaticRepairGrant:undefined, historicalVerifications: undefined }) ||
+        (same.config.startInputDigest ?? startInputDigest(same.config)) !== startInputDigest(config) ||
         same.createdBy !== actor
       )
         throw conflict("请求编号已用于其他启动配置");
@@ -279,6 +298,12 @@ export async function startDeliveryWorkflow(
       .where(
         and(eq(projects.id, snapshot.projectId), eq(projects.companyId, c)),
       );
+    if (entry?.publication) {
+      await lockDeliveryPlanPreview(store, snapshot);
+      const saved = await getSavedDeliveryPlan(store, c, snapshot.id);
+      if ((saved?.plan.digest ?? null) !== entry.publication.savedPlanDigest)
+        throw conflict("条目保存的计划已更新，等待重新核对");
+    }
     if (!project || project.archivedAt) throw conflict("项目已归档或不可用");
     const [existing] = await tx
       .select()
@@ -287,11 +312,37 @@ export async function startDeliveryWorkflow(
         and(
           eq(deliveryWorkflows.companyId, c),
           eq(deliveryWorkflows.projectId, snapshot.projectId),
-          eq(deliveryWorkflows.demandNo, snapshot.demandNo),
+          eq(deliveryWorkflows.demandNo, snapshot.demandNo), ne(deliveryWorkflows.state, "cancelled"),
         ),
       ).for("update");
     if (existing?.id !== entry?.existingId || (existing && !canExtendDeliveryEntry(existing.state, existing.message, !!existing.config.entryScope)))
       throw conflict("本条目已有交付流程或状态已变化，请重新生成计划");
+    if (!existing) {
+      const previous = await tx.select({ stages: deliveryWorkflows.stages }).from(deliveryWorkflows)
+        .where(and(eq(deliveryWorkflows.companyId, c), eq(deliveryWorkflows.projectId, snapshot.projectId),
+          eq(deliveryWorkflows.demandNo, snapshot.demandNo), eq(deliveryWorkflows.state, "cancelled")));
+      const taskIds = previous.flatMap(flow => flow.stages.map(stage => stage.taskId));
+      if (taskIds.length) {
+        const ids = sql.join(taskIds.map(id => sql`${id}::text`), sql`, `);
+        const [unsettled] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .leftJoin(seatExecutionPermits, and(eq(seatExecutionPermits.companyId, c), eq(seatExecutionPermits.runId, heartbeatRuns.id)))
+          .where(and(eq(heartbeatRuns.companyId, c), or(inArray(heartbeatRuns.nativeIssueId, taskIds),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' in (${ids})`,
+            sql`${heartbeatRuns.contextSnapshot}->>'taskId' in (${ids})`),
+            or(inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
+              sql`${heartbeatRuns.finishedAt} is null`,
+              and(sql`${seatExecutionPermits.treeStopVerifiedAt} is null`,
+                sql`not ${deliveryManualStopConfirmed(heartbeatRuns.companyId, heartbeatRuns.agentId, heartbeatRuns.id)}`,
+                sql`not coalesce((${seatExecutionPermits.runId} is null and ${heartbeatRuns.errorCode} = 'setup_failed'
+                  and ${heartbeatRuns.executionStage} = 'preparing' and ${heartbeatRuns.processStartedAt} is null
+                  and ${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null
+                  and ${heartbeatRuns.externalRunId} is null), false)`)))).limit(1);
+        if (unsettled) throw conflict("原交付流程仍有运行尚未确认停止，请先核验旧席位");
+        for (const taskId of taskIds) {
+          if (await getExecutionBlocker(store, c, taskId)) throw conflict("原任务有待核验的执行结果，请先处理后重新发起");
+        }
+      }
+    }
     let registeredScope = existing?.config.entryScope;
     if (existing) {
       const [original] = await tx.select().from(deliverySnapshots).where(and(
@@ -321,14 +372,16 @@ export async function startDeliveryWorkflow(
         ));
         const current = deliveryBranchChildIdentities(snapshot.plan.items, branch.key, branch.skipTestCases);
         const dependents = deliveryDependentBranches(registeredScope, branch.key);
+        const pendingDesignRework = pendingDesignReworkTaskIds(existing.stages);
         if (!baseline || [...deliveryBranchChildIdentities(baseline.plan.items, branch.key, branch.skipTestCases)].some(([key, type]) => current.get(key) !== type) ||
           existing.stages.some(stage => (stage.parentKey === branch.key || dependents.has(stage.parentKey ?? "")) &&
-            (stage.repairReused || stage.automaticRepairGenerated || stage.branchBlocked || stage.review?.decision === "reject" ||
+            (pendingDesignRework.has(stage.taskId) || stage.repairReused || stage.automaticRepairGenerated || stage.branchBlocked || stage.review?.decision === "reject" ||
               (stage.parentKey !== branch.key && isHistoricalDelivery(stage)))))
           throw conflict("主单工单范围或返工状态已变化，请核对原工单和正式流程");
       }
     }
-    if (!existing && entry?.branches.some(branch => branch.afterParentKey))
+    if (!existing && entry?.branches.some(branch => branch.afterParentKey &&
+      !(entry.publication && entry.branches.some(prerequisite => prerequisite.key === branch.afterParentKey))))
       throw conflict("前置主工单须先完成交付核验");
     const newlyIgnored = entry?.ignoredParentKeys ?? [];
     const ignored = new Set([...(registeredScope?.ignoredParentKeys ?? []), ...newlyIgnored]);
@@ -356,7 +409,13 @@ export async function startDeliveryWorkflow(
       .limit(1);
     if (latest.id !== snapshot.id)
       throw conflict("来源已更新，请在最新条目版本启动");
+    if (entry?.publication && config.automaticRepairAuthorized) {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${c + ":delivery-template:" + snapshot.projectId},0))`,
+      );
+    }
     const template = existing?.config.template ?? (await deliveryTemplateSettings(store, c, snapshot.projectId)).effective;
+    await validateExtensionBindings(store, c, snapshot.projectId, template.definition, false);
     if (entry?.branches.some(branch => branch.skipTestCases) && (!config.automaticPlan || !canSkipDeliveryTestCases(template)))
       throw conflict("当前模板或授权不支持忽略测试用例阶段");
     if (
@@ -368,6 +427,10 @@ export async function startDeliveryWorkflow(
     let automaticRepairGrant: DeliveryWorkflowConfig["automaticRepairGrant"];
     if (template.definition.automaticRepair && (!entry || entry.branches.length)) {
       if (!config.automaticRepairAuthorized) throw conflict("请确认授权本实例复用原编码、代码评审和功能测试任务执行返工");
+      if (entry?.publication &&
+        (template.scope !== "project" || !template.definition.startAfterAnalysisPublication ||
+          template.definition.analysisPublicationRepairGrant?.environmentReference !== config.environmentReference))
+        throw conflict("项目模板的发布后自动返工授权已变化，请核对当前模板");
       const jira={origin:await automaticRepairOrigin(store,c,template.definition.automaticRepair)};
       const seats=await assertAutomaticRepairSeats(store,{companyId:c,projectId:snapshot.projectId},template.definition.automaticRepair,jira.origin);
       const ids=new Set(template.definition.automaticRepair.routes.flatMap(r=>[r.developmentSeatId,r.reviewSeatId,r.qaSeatId]));
@@ -388,8 +451,10 @@ export async function startDeliveryWorkflow(
     }
     const { historicalVerifications, ...persistedConfig } = config;
     const pinnedConfig: DeliveryWorkflowConfig = {
-      ...(existing?.config ?? persistedConfig), template, ...(automaticRepairGrant && !existing ? { automaticRepairGrant } : {}), seatAssignment: "jira_assignee",
+      ...(existing?.config ?? persistedConfig), ...(!existing && !entry ? { startInputDigest: startInputDigest(config) } : {}),
+      template, ...(automaticRepairGrant && !existing ? { automaticRepairGrant } : {}), seatAssignment: "jira_assignee",
     };
+    delete pinnedConfig.extensionAcceptanceDigest;
     const sharedAnalysis = existing?.stages.find(stage => stage.stage === "analysis");
     const branchPlans = entry?.branches.map((branch, index) => ({
       ...branch, planned: planDeliveryWork(branch.config, deliveryBranchTemplate(template, branch.skipTestCases).definition,
@@ -416,6 +481,7 @@ export async function startDeliveryWorkflow(
     const historicalFor = (node: { key: string | null }) =>
       !!(config.automaticPlan && node.key && historicalVerifications?.[node.key]);
     for (const node of planned) {
+      if (node.requirementsReview && (priorFor(node) || historicalFor(node))) throw conflict("需求符合性评审必须核验本次设计版本，请绑定待执行的评审单");
       if (historicalFor(node)) {
         node.executionMode = "human";
         node.executorUserId = actor;
@@ -428,7 +494,7 @@ export async function startDeliveryWorkflow(
       if (priorKeys.has(identity) || !planned.some(n => n.stage === prior.stage && n.key === prior.jiraKey))
         throw conflict("已有交付必须唯一绑定本次流程中的真实节点");
       priorKeys.add(identity);
-      if (prior.stage !== "analysis" && !snapshot.plan.items.some(item => item.key === prior.jiraKey && ["已完成", "完成", "已关闭", "关闭", "已发版", "已发布", "done", "closed", "resolved", "released"].includes(item.status.trim().toLowerCase())))
+      if (prior.stage !== "analysis" && !snapshot.plan.items.some(item => item.key === prior.jiraKey && ["已完成", "完成", "已关闭", "关闭", "已解决", "已发版", "已发布", "done", "closed", "resolved", "released"].includes(item.status.trim().toLowerCase())))
         throw conflict("已有交付的来源工单尚未完成，请同步并核对来源状态");
     }
     const assignments=await readDeliveryJiraAssignments(store,c,snapshot.projectId,planned.filter(n=>n.key&&n.executionMode!=="human"&&!priorFor(n)).map(n=>n.key!));
@@ -442,9 +508,10 @@ export async function startDeliveryWorkflow(
     for(const node of planned) {
       if(!node.key || node.executionMode==="human" || priorFor(node))continue;
       const assignment=assignments.get(node.key)!;
-      const candidates=deliverySeatCandidates(companySeats,snapshot.projectId,assignment,stageKind(node.stage),stageRole(node.stage,node.intent));
+      const candidates=deliverySeatCandidates(companySeats,snapshot.projectId,assignment,stageKind(node.stage, node.requirementsReview),stageRole(node.stage, node.intent, node.requirementsReview));
       const explicit=config.workSeats?.find(b=>b.jiraKey===node.key)?.seatId || config.workTasks?.find(b=>b.jiraKey===node.key)?.seatId || config.codingTasks?.find(b=>b.jiraKey===node.key)?.seatId || config.reviewTasks?.find(b=>b.jiraKey===node.key)?.seatId;
-      const preference=explicit || (candidates.some(s=>s.id===node.seatId)?node.seatId:undefined);
+      if(node.requirementsReview && explicit && explicit !== node.seatId)throw conflict("需求符合性评审须交给模板指定席位");
+      const preference=(node.requirementsReview ? node.seatId : undefined) || explicit || (candidates.some(s=>s.id===node.seatId)?node.seatId:undefined);
       node.seatId=chooseDeliverySeat(candidates,preference,node.key);
     }
     for(const node of planned.filter(n=>n.reviewWorkKeys&&n.executionMode!=="human"&&!priorFor(n)))if(planned.some(w=>node.reviewWorkKeys!.includes(w.key!)&&w.executionMode!=="human"&&!priorFor(w)&&w.seatId===node.seatId))throw conflict("Agent 评审必须使用不同于被审工作单的独立席位");
@@ -454,11 +521,6 @@ export async function startDeliveryWorkflow(
       )
     )
       throw conflict("请为模板启用的每个阶段配置席位及真实工单");
-    if (
-      planned.some((item) => item.stage === "functional-test" && !priorFor(item) && !historicalFor(item)) &&
-      !config.environmentReference
-    )
-      throw conflict("功能测试需要测试环境与待测构建准入引用");
     const keys = planned.flatMap((item) => (item.key ? [item.key] : []));
     for (const key of [...keys].sort())
       await tx.execute(
@@ -481,6 +543,7 @@ export async function startDeliveryWorkflow(
           "完成",
           "已关闭",
           "关闭",
+          "已解决",
           "已取消",
           "取消",
           "已作废",
@@ -528,6 +591,7 @@ export async function startDeliveryWorkflow(
         "子工单已存在活动执行任务，请先处理已有任务，避免重复执行",
       );
     const stages: DeliveryStageRecord[] = [];
+    let boundAnalysisId: string | undefined;
     for (const node of planned) {
       const { stage, seatId, key: jiraKey, intent, executionMode, reviewWorkKeys, executorUserId } = node;
       const historicalVerification = historicalFor(node);
@@ -537,8 +601,9 @@ export async function startDeliveryWorkflow(
         const imported = prior.source === "jira" ? await readJiraPriorCompletion(store, c, snapshot.projectId, prior, children.find(item=>item.key===jiraKey)!.parentKey!, !!reviewWorkKeys) : prior;
         if (config.automaticPlan && stage === "analysis") {
           const [analysis] = await tx.select().from(analysisExecutions).where(and(eq(analysisExecutions.companyId,c),eq(analysisExecutions.projectId,snapshot.projectId),eq(analysisExecutions.demandNo,snapshot.demandNo))).orderBy(desc(analysisExecutions.createdAt),desc(analysisExecutions.revision),desc(analysisExecutions.id)).limit(1);
-          if (!analysis || analysis.state!=="published" || !analysis.delivery || !analysis.publication || analysis.delivery.inputDigest!==analysis.publication.inputDigest || analysis.delivery.handoffDigest!==analysis.publication.handoffDigest || deliveryDigest({id:analysis.id,revision:analysis.revision,delivery:analysis.delivery,publication:analysis.publication})!==imported.version)
+          if (!analysis || publishedAnalysisVersion(analysis) !== imported.version)
             throw conflict("正式分析交付已变化，请重新生成计划");
+          boundAnalysisId = analysis.id;
         }
         if (config.automaticPlan && config.automaticPlan.priorVersions[`${stage}:${jiraKey}`] !== imported.version)
           throw conflict("已有交付在授权后发生变化，请重新生成计划");
@@ -559,6 +624,8 @@ export async function startDeliveryWorkflow(
       }
       const policy = template.definition.stages[stage];
       const [seat] = seatId ? await tx.select().from(agents).where(and(eq(agents.companyId,c),eq(agents.id,seatId))) : [];
+      if (node.requirementsReview && !(seat?.adapterConfig.dsp7SeatPresence as {capabilities?: string[]} | undefined)?.capabilities?.includes("requirements-coverage-v1"))
+        throw conflict("需求符合性评审席位须登记支持需求覆盖报告的客户端");
       const owner = seatOwnerId(
         seat?.adapterConfig.dsp7Seat as Record<string, unknown>,
       );
@@ -571,27 +638,25 @@ export async function startDeliveryWorkflow(
         route = executionMode === "human" ? null : resolveHarnessRoute(seat!, {
           runId: randomUUID(),
           taskId,
-          kind: stageKind(stage),
+          kind: stageKind(stage, node.requirementsReview),
           required: true,
         })!;
       if (
-        executionMode !== "human" && (!route!.capability.roles.includes(stageRole(stage, intent)) || (stage === "coding" && !intent && policy.taskSequence !== "work_then_review" && !route!.capability.roles.includes("code-review")))
+        executionMode !== "human" && (!route!.capability.roles.includes(stageRole(stage, intent, node.requirementsReview)) || (stage === "coding" && !intent && policy.taskSequence !== "work_then_review" && !route!.capability.roles.includes("code-review")))
       )
         throw conflict(
-          seat!.name + " 缺少 " + stageRole(stage,intent) + " 能力，请更新并登记对应原生 Harness",
+          seat!.name + " 缺少 " + stageRole(stage, intent, node.requirementsReview) + " 能力，请更新并登记对应原生 Harness",
         );
-      const reviewer = executionMode === "human"
-        ? executorUserId || (reviewWorkKeys && policy.review === "specified_user" ? policy.reviewerUserId : owner)
-        : policy.review === "specified_user" ? policy.reviewerUserId : owner;
-      if (executionMode === "human" && !reviewer) throw conflict("请为人工工单指定组织成员或配置默认席位负责人");
-      const requiresReview = executionMode === "human" || (policy.review !== "none" && (policy.taskSequence !== "work_then_review" || !!reviewWorkKeys));
+      const { required: requiresReview, userId: reviewer, seatReviewConfirmation } =
+        deliveryCompletionReviewer(node, policy, owner);
+      if (requiresReview && !reviewer) throw conflict("请为人工执行或评审确认指定组织成员或配置席位负责人");
       if (requiresReview)
         await assertTemplateReviewer(store, c, reviewer!);
       await tx.insert(issues).values({
         id: taskId,
         companyId: c,
         projectId: snapshot.projectId,
-        title: snapshot.demandNo + " · " + (intent === "design-review" ? "设计评审单" : intent === "test-case-review" ? "用例评审单" : intent === "code-review" ? "独立代码评审" : DELIVERY_STAGE_LABELS[stage]),
+        title: snapshot.demandNo + " · " + (node.requirementsReview ? "设计需求符合性评审" : intent === "design-review" ? "设计评审单" : intent === "test-case-review" ? "用例评审单" : intent === "code-review" ? "独立代码评审" : DELIVERY_STAGE_LABELS[stage]),
         description:
           "条目交付阶段；执行以交付流程授权、原生 Harness 门禁及回执为准。" +
           (jiraKey
@@ -627,6 +692,7 @@ export async function startDeliveryWorkflow(
         stage,
         intent,
         executionMode,
+        ...(node.requirementsReview ? {requirementsReview: true} : {}),
         ...(historicalVerification ? { historicalVerification: { jiraOrigin: authorizedJiraOrigin! } } : {}),
         reviewWorkKeys,
         ...(entry ? { environmentReference: config.environmentReference, authorizedBy: actor } : {}),
@@ -639,6 +705,7 @@ export async function startDeliveryWorkflow(
           : undefined,
         dependsOn: [],
         requiresReview,
+        ...(seatReviewConfirmation ? { seatReviewConfirmation: true } : {}),
         reviewerUserId: requiresReview ? reviewer! : undefined,
         startMode: historicalVerification ? "automatic" : policy.start,
         dispatchId: randomUUID(),
@@ -655,6 +722,56 @@ export async function startDeliveryWorkflow(
         review: null,
         message: historicalVerification ? historicalVerifications![jiraKey!] : null,
       });
+    }
+    const independentDefinitions = template.definition.independentNodes ?? [];
+    const previousNodesById = new Map(existing?.stages.map(stage => [stage.taskId, stage]));
+    const previousIndependent = new Map(existing?.stages.flatMap(stage => stage.independentNode
+      ? [[independentDeliveryNodeKey(stage.parentKey, stage.independentNode.nodeKey), stage] as const] : []));
+    if (independentDefinitions.length) {
+      for (const assignee of new Set(independentDefinitions.map(node => node.assigneeUserId))) {
+        await assertTemplateReviewer(store, c, assignee, { requiresWriteAccess: true });
+      }
+    }
+    async function appendIndependent(group: DeliveryStageRecord[]) {
+      for (const node of compileIndependentDeliveryNodes(group, independentDefinitions)) {
+        const previous = previousIndependent.get(node.key);
+        if (previous) {
+          group.push(structuredClone(previous));
+          continue;
+        }
+        const definition = node.definition;
+        const taskId = randomUUID();
+        await tx.insert(issues).values({
+          id: taskId, companyId: c, projectId: snapshot.projectId,
+          title: [snapshot.demandNo, node.parentKey, definition.title].filter(Boolean).join(" · "),
+          description: "交付链独立办理任务。前置成果、当前办理版本及提交入口见交付流程。",
+          status: "backlog", priority: "medium", assigneeUserId: definition.assigneeUserId,
+          createdByUserId: actor === "local-board" ? null : actor,
+        });
+        const stage: DeliveryStageRecord = {
+          nodeType: "extension", independentNode: definition,
+          // Preserve the native-stage wire contract; graph matching uses nodeType.
+          stage: definition.beforeStage, taskId, jiraKey: null, parentKey: node.parentKey,
+          executionMode: "human", seatId: "", ownerUserId: definition.assigneeUserId,
+          requiresReview: true, reviewerUserId: definition.assigneeUserId, startMode: "automatic",
+          dependsOn: node.dependsOn, dispatchId: randomUUID(), state: "pending", runId: null,
+          capabilityId: null, registryRevision: null, inputDigest: "", receipt: null, receiptDigest: null,
+          review: null, message: null, ...(entry ? { authorizedBy: actor } : {}),
+        };
+        group.push(stage);
+        if (group !== stages) stages.push(stage);
+      }
+    }
+    function wireNodes(group: DeliveryStageRecord[], upstream?: string[]) {
+      wireDeliveryWork(group, template.definition, upstream);
+      const compiled = compileIndependentDeliveryNodes(group, independentDefinitions);
+      const byKey = new Map(group.flatMap(stage => stage.independentNode
+        ? [[independentDeliveryNodeKey(stage.parentKey, stage.independentNode.nodeKey), stage] as const] : []));
+      for (const node of compiled) {
+        const stage = byKey.get(node.key);
+        if (stage) stage.dependsOn = node.dependsOn;
+      }
+      wireIndependentDeliveryNodes(compiled, new Map([...byKey].map(([key, stage]) => [key, stage.taskId])));
     }
     let allStages: DeliveryStageRecord[];
     if (branchPlans) {
@@ -677,6 +794,7 @@ export async function startDeliveryWorkflow(
           const original = existingStages.get(node.key);
           return original ? { ...structuredClone(original), reviewWorkKeys: node.reviewWorkKeys } : newStages.get(node.key)!;
         });
+        await appendIndependent(group);
         groups.set(branch.key, group);
         allStages.push(...group);
       }
@@ -684,20 +802,20 @@ export async function startDeliveryWorkflow(
         const afterParentKey = pinnedConfig.entryScope!.branches[key]?.afterParentKey;
         const upstream = afterParentKey ? (groups.get(afterParentKey) ?? []).map(stage => stage.taskId) : [];
         const group = groups.get(key)!;
-        wireDeliveryWork(group, template.definition, [...shared, ...upstream]);
+        wireNodes(group, [...shared, ...upstream]);
         return group;
       }
       for (const branch of branchPlans) wireBranch(branch.key);
       for (const branch of branchPlans.filter(candidate => candidate.scopeChanged)) {
         const group = groups.get(branch.key)!;
         const changed = new Set(group.filter(stage => {
-          const original = existingStages.get(stage.jiraKey);
+          const original = previousNodesById.get(stage.taskId);
           return original && (
             deliveryDigest(original.dependsOn ?? []) !== deliveryDigest(stage.dependsOn) ||
             deliveryDigest(original.reviewWorkKeys ?? []) !== deliveryDigest(stage.reviewWorkKeys ?? [])
           );
         }).map(stage => stage.taskId));
-        const affected = group.filter(stage => existingStages.has(stage.jiraKey) &&
+        const affected = group.filter(stage => previousNodesById.has(stage.taskId) &&
           (changed.has(stage.taskId) || [...deliveryAncestors(group, stage.taskId)].some(id => changed.has(id))));
         // A downstream main was approved on the original upstream range.
         for (const key of deliveryDependentBranches(pinnedConfig.entryScope!, branch.key))
@@ -715,9 +833,12 @@ export async function startDeliveryWorkflow(
       }
       allStages = orderDeliveryGraph(allStages);
     } else {
-      wireDeliveryWork(stages, template.definition);
-      allStages = stages;
+      await appendIndependent(stages);
+      wireNodes(stages);
+      allStages = independentDefinitions.length ? orderDeliveryGraph(stages) : stages;
     }
+    if (independentDefinitions.length && allStages.length > 1001)
+      throw conflict("条目交付节点超出可处理范围");
     assertDeliveryGraph(allStages);
     const newTasks = new Set(stages.map(stage => stage.taskId));
     const byTask = new Map(allStages.map(stage => [stage.taskId, stage]));
@@ -749,6 +870,13 @@ export async function startDeliveryWorkflow(
         demandNo: snapshot.demandNo, fingerprint: snapshot.fingerprint, requestId: config.requestId,
         createdBy: actor, config: pinnedConfig, stages: allStages,
       }).returning();
+    if (boundAnalysisId) {
+      const started = { state: "started", workflowId: row.id, snapshotId: row.snapshotId };
+      await tx.update(analysisExecutions).set({
+        publication: sql`jsonb_set(${analysisExecutions.publication}, '{deliveryStart}', ${JSON.stringify(started)}::jsonb)`,
+      }).where(and(eq(analysisExecutions.id, boundAnalysisId), eq(analysisExecutions.companyId, c),
+        sql`${analysisExecutions.publication} ? 'deliveryStart'`));
+    }
     const action = existing ? entry?.branches.length ? "delivery.workflow.branches_started" : "delivery.workflow.main_issues_ignored" : "delivery.workflow.started";
     await workflowAudit(store, c, actor, action, row.id, {
       ...(entry ? { branches: entry.branches.map(({ key, excluded, scopeChanged, afterParentKey, skipTestCases }) =>
@@ -761,10 +889,14 @@ export async function startDeliveryWorkflow(
         taskId: s.taskId,
         seatId: s.seatId,
         jiraKey: s.jiraKey,
+        ...(s.independentNode ? { nodeType: "extension", nodeKey: s.independentNode.nodeKey, parentKey: s.parentKey } : {}),
       })),
       priorCompletions: stages.filter(s=>s.priorCompletion).map(s=>({taskId:s.taskId, ...s.priorCompletion})),
       ...(entryAdmission ? { entryAdmission: { templateId: template.id, templateRevision: template.revision, startStage: entryAdmission.startStage, checks: entryAdmission.checks } } : {}),
       automaticExecutionGranted: stages.length > 0,
+      ...(automaticRepairGrant ? {
+        automaticRepairAuthorization: entry?.publication ? "project_template" : "instance",
+      } : {}),
     });
     return row;
   });
@@ -799,7 +931,9 @@ export async function startDeliveryRepair(
       const grant = flow.config.automaticRepairGrant;
       if (!grant) throw conflict("本实例缺少原席位自动返工授权");
       const seats = await assertAutomaticRepairSeats(store, flow, policy, grant.jiraOrigin);
-      for (const node of [nodes.work, nodes.review, nodes.test]) {
+      for (const node of targets) {
+        if (node.stage === "functional-test" && !policy.routes.some(route => route.qaSeatId === node.seatId))
+          throw conflict("原回归测试席位未获自动返工授权，请核对测试范围");
         const seat = seats.find(s => s.id === node.seatId), pinned = grant.seats.find(s => s.seatId === node.seatId);
         if (!seat || !pinned || pinned.account !== (seat.adapterConfig.dsp7JiraDispatch as { jiraAssignee: string }).jiraAssignee || pinned.ownerUserId !== seatOwnerId(seat.adapterConfig.dsp7Seat as Record<string, unknown>))
           throw conflict("已授权的原席位账号或负责人已变化，请核对");
@@ -811,7 +945,7 @@ export async function startDeliveryRepair(
       if (node.executionMode === "human") continue;
       const seat=seats.find(s=>s.id===node.seatId);
       if(!(seat?.adapterConfig.dsp7SeatPresence as {capabilities?:string[]}|undefined)?.capabilities?.includes("delivery-reuse-repair-v1"))throw conflict("请更新所有原回归测试席位客户端以支持原任务返工");
-      chooseDeliverySeat(deliverySeatCandidates(seats, flow.projectId, assignments.get(node.jiraKey!)!, stageKind(node.stage), stageRole(node.stage, node.intent)), node.seatId, node.jiraKey!);
+      chooseDeliverySeat(deliverySeatCandidates(seats, flow.projectId, assignments.get(node.jiraKey!)!, stageKind(node.stage, node.requirementsReview), stageRole(node.stage, node.intent, node.requirementsReview)), node.seatId, node.jiraKey!);
       await assertSeatBudgetAdmission(store, { companyId, agentId: node.seatId, projectId: flow.projectId, taskId: node.taskId });
     }
     const failure = { receipt: failed.receipt, receiptDigest: failed.receiptDigest! };
@@ -841,6 +975,50 @@ export async function startDeliveryRepair(
       { attempt: cycle.attempt, failedTaskId: failed.taskId, failedReceiptDigest: failure.receiptDigest, mode: "reuse_existing", tasks: targets.map(s => ({ taskId: s.taskId, jiraKey: s.jiraKey, seatId: s.seatId })) });
     return updated;
   });
+}
+
+/** Compare reported changes against the running plan. Unknown source-only edits
+ * retain the existing revalidation gate; report metadata grants no authority. */
+export function deliveryProgressOnly(before: DeliveryPlan, after: DeliveryPlan, stages: DeliveryStageRecord[]) {
+  if (before.mains.length !== 1 || before.sourceMode !== "online_readonly" ||
+      !before.monthlyChildIssues?.jiraOrigin || !after.monthlyChildIssues) return false;
+  const expected = structuredClone(before);
+  const byKey = new Map(stages.map(stage => [stage.jiraKey, stage]));
+  const latest = new Map(after.items.map(item => [item.key, item]));
+  const parentKey = before.mains[0].key;
+  const mainProgress = ["待受理", "处理中", "研发中"];
+  for (const item of expected.items) {
+    const next = latest.get(item.key);
+    if (!next) return false;
+    if (item.key === parentKey && !item.parentKey && !byKey.has(item.key)) {
+      // The coordination issue does not own an execution seat.
+      item.assignee = next.assignee;
+      if (mainProgress.includes(item.status) && mainProgress.indexOf(next.status) >= mainProgress.indexOf(item.status))
+        item.status = next.status;
+      continue;
+    }
+    const report = expected.monthlyChildIssues!.issues[item.key];
+    const nextReport = after.monthlyChildIssues.issues[item.key];
+    if (report && nextReport) {
+      report.dueDate = nextReport.dueDate;
+      report.deadlineSource = nextReport.deadlineSource;
+      if (report.account && report.account === nextReport.account) item.assignee = next.assignee;
+    }
+    const stage = byKey.get(item.key);
+    if (!stage || stage.parentKey !== parentKey || item.status === next.status) continue;
+    // Jira work can finish before the seat submits its independently verified receipt.
+    const codingReceiptPending = stage.stage === "coding" && stage.executionMode !== "human" &&
+      stage.intent !== "code-review" && (!!stage.runId || (stage.resumeCount ?? 0) > 0);
+    const completed = next.status === "已完成" && (stage.state === "done" || codingReceiptPending);
+    const started = next.status === "处理中" && (!!stage.runId || (stage.resumeCount ?? 0) > 0);
+    if (!(completed || started) || !["待受理", "处理中"].includes(item.status)) return false;
+    item.status = next.status;
+    if (completed && report) report.done = true;
+  }
+  if (after.reportMonths) expected.reportMonths = after.reportMonths;
+  if (isDeepStrictEqual(before, expected)) return false;
+  expected.fingerprint = after.fingerprint;
+  return isDeepStrictEqual(expected, after);
 }
 
 export async function assertWorkflowSource(
@@ -887,7 +1065,9 @@ export async function assertWorkflowSource(
     )
     .limit(1);
   if (!flow.config.entryScope) {
-    if (!latest || latest.fingerprint !== flow.fingerprint)
+    if (!latest || (latest.fingerprint !== flow.fingerprint &&
+        !(flow.config.automaticPlan && pinned.fingerprint === flow.fingerprint &&
+          deliveryProgressOnly(pinned.plan, latest.plan, flow.stages))))
       throw conflict("来源输入已变化，请重新核验交付版本");
     if (accepting && latest.plan.mains.length > 1)
       throw conflict("请先在条目交付计划中启动其余主工单");
@@ -914,6 +1094,7 @@ export async function assertDeliveryRun(
   companyId: string,
   agentId: string,
   runId: string,
+  assignmentCheck: "existing" | "initial" = "existing",
 ) {
   const [run] = await db
     .select()
@@ -978,13 +1159,21 @@ export async function assertDeliveryRun(
   await authorized(db, companyId, stage.authorizedBy ?? flow.createdBy);
   await assertWorkflowSource(db, flow, stage);
   if(flow.config.seatAssignment === "jira_assignee" && stage.jiraKey) {
-    const current=await readDeliveryJiraAssignments(db,companyId,flow.projectId,[stage.jiraKey]);
-    if(!deliverySeatMatchesAssignee(agent,flow.projectId,current.get(stage.jiraKey)!))throw conflict("Jira 经办人或席位账号已变化，请核对交付授权");
+    let assignment: DeliveryJiraAssignment | JiraAssigneeReadError;
+    try {
+      // Leave room in the five-second heartbeat request for local permit checks.
+      const current = await readDeliveryJiraAssignments(db, companyId, flow.projectId, [stage.jiraKey], assignmentCheck === "existing" ? 2000 : 15000);
+      assignment = current.get(stage.jiraKey)!;
+    } catch (error) {
+      if (assignmentCheck !== "existing" || !(error instanceof JiraAssigneeReadError)) throw error;
+      assignment = error;
+    }
+    if (!deliverySeatMatchesAssignee(agent, flow.projectId, assignment)) throw conflict("Jira 经办人或席位账号已变化，请核对交付授权");
   }
   const route = resolveHarnessRoute(agent, {
     runId,
     taskId: stage.taskId,
-    kind: stageKind(stage.stage),
+    kind: stageKind(stage.stage, stage.requirementsReview),
     required: true,
   })!;
   if (
@@ -1002,9 +1191,20 @@ export function completedDeliveryDigest(stage: DeliveryStageRecord) {
     ? stage.review?.decision === "approve" ? deliveryDigest({inputDigest:stage.inputDigest,review:stage.review,manualDelivery:stage.manualDelivery}) : null
     : stage.receiptDigest;
 }
+export function deliveryDesignReworkTargets(stages: DeliveryStageRecord[], coding: DeliveryStageRecord) {
+  if (coding.nodeType === "extension" || coding.stage !== "coding" || coding.intent || !coding.parentKey) return [];
+  const upstream = deliveryAncestors(stages, coding.taskId);
+  return stages.flatMap(stage => {
+    if (stage.stage !== "design" || stage.intent || stage.reviewWorkKeys || !stage.jiraKey ||
+      stage.parentKey !== coding.parentKey || !upstream.has(stage.taskId) || isHistoricalDelivery(stage)) return [];
+    const designDigest = completedDeliveryDigest(stage);
+    return designDigest ? [{ designTaskId: stage.taskId, jiraKey: stage.jiraKey, designDigest }] : [];
+  });
+}
+
 export function humanReviewInputDigest(flow: Pick<DeliveryWorkflow, "fingerprint" | "stages">, stage: DeliveryStageRecord) {
   const upstream=(stage.dependsOn??[]).map(id=>flow.stages.find(s=>s.taskId===id));
-  if((stage.reviewWorkKeys && !upstream.length)||upstream.some(s=>!s||!completedDeliveryDigest(s)))throw conflict("人工任务的前置交付尚未完成或缺少版本证据");
+  if(((stage.reviewWorkKeys || stage.independentNode) && !upstream.length)||upstream.some(s=>!s||!completedDeliveryDigest(s)))throw conflict("人工任务的前置交付尚未完成或缺少版本证据");
   return deliveryDigest({fingerprint:flow.fingerprint,taskId:stage.taskId,jiraKey:stage.jiraKey,reviewerUserId:stage.reviewerUserId,rework:stage.reworkHistory?.map(r=>({round:r.round,rejection:r.rejection})),upstream:upstream.map(s=>({taskId:s!.taskId,jiraKey:s!.jiraKey,receiptDigest:completedDeliveryDigest(s!)}))});
 }
 export async function assertHumanReviewScope(db: Db, flow: typeof deliveryWorkflows.$inferSelect, stage: DeliveryStageRecord) {
@@ -1015,7 +1215,7 @@ export async function assertHumanReviewScope(db: Db, flow: typeof deliveryWorkfl
     const [seat]=await db.select().from(agents).where(and(eq(agents.id,stage.seatId),eq(agents.companyId,flow.companyId)));
     if(!seat||seatOwnerId(seat.adapterConfig.dsp7Seat as Record<string, unknown>)!==stage.ownerUserId)throw conflict("任务席位负责人已变化，请核对流程");
   }
-  await assertTemplateReviewer(db,flow.companyId,stage.reviewerUserId!);
+  await assertTemplateReviewer(db, flow.companyId, stage.reviewerUserId!, { requiresWriteAccess: !!stage.independentNode });
   const [task]=await db.select().from(issues).where(and(eq(issues.id,stage.taskId),eq(issues.companyId,flow.companyId)));
   if(!task||task.assigneeUserId!==stage.reviewerUserId||task.status==="cancelled")throw conflict("人工任务负责人或状态已变化");
   return latest;
@@ -1068,10 +1268,55 @@ function executionInputDigest(
     environmentReference: stage.environmentReference ?? flow.config.environmentReference,
   });
 }
+export async function evaluateDeliveryAcceptance(
+  db: Db,
+  flow: typeof deliveryWorkflows.$inferSelect,
+  enqueue: boolean,
+) {
+  const definitions = flow.config.template?.definition.independentNodes ?? [];
+  const check = await evaluateExtensionGate(db, flow, enqueue);
+  if (check.reason || !definitions.length) return check;
+  const expected = compileIndependentDeliveryNodes(flow.stages, definitions);
+  const byKey = new Map(flow.stages.flatMap(stage => stage.independentNode
+    ? [[independentDeliveryNodeKey(stage.parentKey, stage.independentNode.nodeKey), stage] as const] : []));
+  const proofs: string[] = [];
+  for (const node of expected) {
+    const stage = byKey.get(node.key);
+    const result = stage && completedDeliveryDigest(stage);
+    if (!stage || stage.nodeType !== "extension" || !result || !stage.manualDelivery ||
+      deliveryDigest(stage.independentNode) !== deliveryDigest(node.definition) ||
+      deliveryDigest([...(stage.dependsOn ?? [])].sort()) !== deliveryDigest([...node.dependsOn].sort()) ||
+      stage.inputDigest !== humanReviewInputDigest(flow, stage) ||
+      !node.downstream.every(downstream => downstream.dependsOn?.includes(stage.taskId))) {
+      return { reason: node.definition.title + " 的当前办理结果未核验", digest: undefined };
+    }
+    proofs.push(result);
+  }
+  return {
+    reason: null,
+    digest: deliveryDigest({
+      native: flow.config.entryScope?.acceptanceDigest ?? flow.fingerprint,
+      checks: check.digest ?? null,
+      independent: proofs.sort(),
+    }),
+  };
+}
+
 async function refreshDeliveryAcceptance(db: Db, id: string) {
   await db.transaction(async tx => {
     const [flow] = await tx.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.id, id)).for("update");
-    if (flow?.state !== "acceptance" || !flow.config.entryScope) return;
+    if (flow?.state !== "acceptance") return;
+    if (flow.config.template?.definition.extensions?.length || flow.config.template?.definition.independentNodes?.length) {
+      const gate = await evaluateDeliveryAcceptance(tx as unknown as Db, flow, true);
+      if (gate.reason || gate.digest !== flow.config.extensionAcceptanceDigest) {
+        delete flow.config.extensionAcceptanceDigest;
+        await tx.update(deliveryWorkflows).set({ config: flow.config, state: "active",
+          message: gate.reason ?? "扩展检查范围已变化", updatedAt: new Date() }).where(eq(deliveryWorkflows.id, id));
+        return;
+      }
+      await tx.update(deliveryWorkflows).set({updatedAt: new Date()}).where(eq(deliveryWorkflows.id, id));
+    }
+    if (!flow.config.entryScope) return;
     const latest = await assertWorkflowSource(tx as unknown as Db, flow).catch(() => undefined);
     const ready = !!latest && deliveryEntryScopeComplete(latest.plan, flow.config);
     if (ready && flow.config.entryScope.checkedSnapshotId === latest.id) return;
@@ -1085,13 +1330,90 @@ async function refreshDeliveryAcceptance(db: Db, id: string) {
   });
 }
 
+const sourceVersionBlock = "来源输入已变化或不可用，已停止自动推进。 来源输入已变化，请重新核验交付版本";
+
+async function recheckSourceVersionBlock(db: Db, id: string) {
+  await db.transaction(async tx => {
+    const [current] = await tx.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.id, id)).for("update");
+    if (current?.state !== "blocked" || current.message !== sourceVersionBlock || !current.config.automaticPlan) return;
+    const store = tx as unknown as Db;
+    try {
+      await assertWorkflowSource(store, current);
+    } catch (error) {
+      if (!(error instanceof Error) || !("status" in error) || error.status !== 409) throw error;
+      await tx.update(deliveryWorkflows).set({updatedAt: new Date()}).where(eq(deliveryWorkflows.id, id));
+      return;
+    }
+    await tx.update(deliveryWorkflows).set({state:"active",message:null,updatedAt:new Date()}).where(eq(deliveryWorkflows.id,id));
+    await tx.insert(activityLog).values({ companyId:current.companyId, actorType:"system", actorId:"delivery-reconciler",
+      entityType:"delivery_workflow", entityId:id, action:"delivery.source.revalidated", details:{snapshotId:current.snapshotId} });
+  });
+}
+
+async function reconcileUpstreamDesignRework(db: Db, id: string) {
+  const activeStatuses = ["queued", "running", "scheduled_retry"] as const;
+  const stopRuns = await db.transaction(async tx => {
+    const store = tx as unknown as Db;
+    const [flow] = await tx.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.id, id)).for("update");
+    if (flow?.state !== "active") return [];
+    const stop = new Set<string>();
+    for (const reporter of flow.stages) {
+      const request = reporter.pendingDesignRework;
+      if (!request) continue;
+      const design = flow.stages.find(stage => stage.taskId === request.designTaskId);
+      if (!design || completedDeliveryDigest(design) !== request.designDigest) {
+        reporter.message = "原设计版本已变化，请核对待办返工";
+        continue;
+      }
+      const affected = deliveryDependentClosure(flow.stages, new Set([design.taskId]));
+      const runs = affected.flatMap(stage => stage.runId ? [stage.runId] : []);
+      const live = runs.length ? await tx.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, flow.companyId), inArray(heartbeatRuns.id, runs),
+        inArray(heartbeatRuns.status, activeStatuses),
+      )) : [];
+      try {
+        if (live.length) {
+          for (const run of live) {
+            const stage = affected.find(candidate => candidate.runId === run.id && candidate.seatId === run.agentId);
+            const [seat] = await tx.select().from(agents).where(and(eq(agents.companyId, flow.companyId), eq(agents.id, run.agentId)));
+            if (!seat || !stage) throw conflict("受影响运行的原席位已变化，请核对");
+            await recordSeatStopIntent(store, seat, run.id, stage.taskId, "delivery_design_rework");
+            stop.add(run.id);
+          }
+          continue;
+        }
+        const prepared = await reopenDeliveryStages(store, flow, affected, reporter.taskId, request.rejection, "upstream_design", design.taskId);
+        if (!prepared) continue;
+        flow.message = "已派回原设计工单等待返工，当前版重新通过后恢复编码";
+        await workflowAudit(store, flow.companyId, request.rejection.by, "delivery.design_rework.started", flow.id, {
+          sourceTaskId: reporter.taskId, designTaskId: design.taskId, designDigest: request.designDigest,
+        });
+      } catch (error) {
+        // Validation conflicts leave the durable request visible and the affected nodes paused.
+        if (!(error instanceof Error) || !("status" in error) || error.status !== 409) throw error;
+        reporter.message = error.message;
+      }
+    }
+    await tx.update(deliveryWorkflows).set({ stages: flow.stages, message: flow.message, updatedAt: new Date() })
+      .where(eq(deliveryWorkflows.id, id));
+    return [...stop];
+  });
+  for (const runId of stopRuns)
+    await heartbeatService(db).cancelRun(runId, "Delivery paused for upstream design rework", {
+      suppressImmediateRecovery: true,
+    });
+}
+
 export async function reconcileDeliveryWorkflow(db: Db, id: string) {
   const [flow] = await db
     .select()
     .from(deliveryWorkflows)
     .where(eq(deliveryWorkflows.id, id));
   if (!flow) return;
-  if (flow.state === "acceptance" && flow.config.entryScope) return refreshDeliveryAcceptance(db, id);
+  if (flow.state === "active" && flow.stages.some(stage => stage.pendingDesignRework))
+    await reconcileUpstreamDesignRework(db, id);
+  if (flow.state === "blocked" && flow.message === sourceVersionBlock && flow.config.automaticPlan) return recheckSourceVersionBlock(db, id);
+  if (flow.state === "acceptance" && (flow.config.entryScope || flow.config.template?.definition.extensions?.length || flow.config.template?.definition.independentNodes?.length)) return refreshDeliveryAcceptance(db, id);
   if (flow.state === "blocked" || (flow.state === "active" && flow.config.entryScope)) {
     for (const failed of deliveryRepairCandidates(flow.stages, !!flow.config.entryScope)) {
       await reconcileAutomaticRepair(db, flow, config => startDeliveryRepair(db, flow.companyId, flow.createdBy, flow.id, config, true),
@@ -1138,6 +1460,9 @@ async function reconcileDeliveryWorkflowStage(
         : undefined;
       if (taskId && !stage) return;
       await authorized(store, flow.companyId, stage?.authorizedBy ?? flow.createdBy);
+      if (stage && !stage.runId && (stage.state === "pending" || stage.state === "queued") &&
+          stage.stage !== "analysis" && stage.executionMode !== "human" &&
+          await getExecutionBlocker(store, flow.companyId, stage.taskId)) return;
       let latest;
       try {
         latest = await assertWorkflowSource(store, flow, stage);
@@ -1190,6 +1515,12 @@ async function reconcileDeliveryWorkflowStage(
             stages: flow.stages.map(stage => ({ taskId: stage.taskId, version: completedDeliveryDigest(stage) })),
           });
         }
+        const gate = await evaluateDeliveryAcceptance(store, flow, true);
+        if (gate.reason) {
+          await save(gate.reason);
+          return;
+        }
+        flow.config.extensionAcceptanceDigest = gate.digest;
         await save("各环节交付已核验，等待主需求负责人正式验收", "acceptance");
         return;
       }
@@ -1254,12 +1585,12 @@ async function reconcileDeliveryWorkflowStage(
       if (stage.executionMode === "human") {
         const [reviewSeat]=stage.seatId ? await tx.select().from(agents).where(and(eq(agents.id,stage.seatId),eq(agents.companyId,flow.companyId))) : [];
         if(stage.seatId && (!reviewSeat||seatOwnerId(reviewSeat.adapterConfig.dsp7Seat as Record<string,unknown>)!==stage.ownerUserId))throw conflict("评审席位负责人已变化");
-        await assertTemplateReviewer(store, flow.companyId, stage.reviewerUserId!);
+        await assertTemplateReviewer(store, flow.companyId, stage.reviewerUserId!, { requiresWriteAccess: !!stage.independentNode });
         const inputDigest=humanReviewInputDigest(flow,stage);
         if(stage.state==="pending") {
           stage.inputDigest=inputDigest;stage.state="review";stage.waitingSince=new Date().toISOString();
           if (!stage.historicalVerification)
-            stage.message=stage.reviewWorkKeys ? "前置工作单已交付，请负责人完成真实评审单并登记当前版本正式结论" : "请指定负责人完成人工工作单，登记交付版本、材料和正式完成结论";
+            stage.message=stage.independentNode ? "前置设计和评审已核验，请办理独立任务并登记本次材料" : stage.reviewWorkKeys ? "前置工作单已交付，请负责人完成真实评审单并登记当前版本正式结论" : "请指定负责人完成人工工作单，登记交付版本、材料和正式完成结论";
           await tx.update(issues).set({status:stage.reviewWorkKeys ? "in_review" : "in_progress",updatedAt:new Date()}).where(and(eq(issues.id,stage.taskId),eq(issues.companyId,flow.companyId)));
         } else if(stage.inputDigest!==inputDigest)throw conflict("人工评审的被审交付版本已变化");
         await save(stage.message);return;
@@ -1355,11 +1686,14 @@ async function reconcileDeliveryWorkflowStage(
         if (stage.receipt) {
           if (
             reviewRequired(stage.stage, stage) &&
+            (!stage.seatReviewConfirmation || seatReviewResultPassed(stage)) &&
             (stage.review?.decision !== "approve" ||
               stage.review.digest !== stage.receiptDigest)
           ) {
             stage.state = "review";
-            await save("等待负责人核验当前版本正式评审结论");
+            await save(stage.seatReviewConfirmation
+              ? "席位已提交评审结果，等待负责人确认当前版本"
+              : "等待负责人核验当前版本正式评审结论");
             return;
           }
           const [permit] = await tx
@@ -1382,32 +1716,33 @@ async function reconcileDeliveryWorkflowStage(
             await workflowAudit(store,flow.companyId,"agent:"+stage.seatId,"delivery.code_review.automatically_rejected",flow.id,{taskId:stage.taskId,receiptDigest:stage.receiptDigest});
             await save("独立代码评审退回，将按原生返工协议派回修复席位");return;
           }
-          if (stage.receipt.codeReview?.decision === "rejected") {
+          const rejectedReview = stage.requirementsReview ? stage.receipt.domainReview : stage.receipt.codeReview;
+          if (rejectedReview?.decision === "rejected") {
             // Ordered reviews identify the original work and its dependent closure.
             if (stage.reviewWorkKeys?.length) {
               stage.review = {
                 decision: "reject",
                 digest: stage.receiptDigest!,
                 reference: stage.receipt.jiraReference,
-                note: stage.receipt.codeReview.note!,
+                note: rejectedReview.note!,
                 by: "agent:" + stage.seatId,
                 at: new Date().toISOString(),
               };
               await workflowAudit(
                 store, flow.companyId, "agent:" + stage.seatId,
-                "delivery.code_review.automatically_rejected", flow.id,
+                stage.requirementsReview ? "delivery.requirements_review.rejected" : "delivery.code_review.automatically_rejected", flow.id,
                 { taskId: stage.taskId, receiptDigest: stage.receiptDigest },
               );
-              if (flow.config.template?.definition.stages.coding.rejectionHandling === "automatic_rework") {
-                if ((stage.reworkHistory?.length ?? 0) >= DELIVERY_STAGE_MAX_RESUMES) {
+              if (flow.config.template?.definition.stages[stage.stage].rejectionHandling === "automatic_rework") {
+                if ((stage.reworkHistory?.length ?? 0) >= DELIVERY_STAGE_MAX_AUTOMATIC_REWORKS) {
                   await block(stage, "自动代码评审返工已达上限，请人工核对后处理");
                   return;
                 }
-                await save("独立代码评审退回，等待按模板派回原研发席位修改");
+                await save("独立评审退回，等待按模板派回原执行席位修改");
                 return;
               }
             }
-            await block(stage, "代码评审未通过，已暂停等待人工处理");
+            await block(stage, "评审未通过，已暂停等待人工处理");
             return;
           }
           if (stage.stage === "functional-test") {
@@ -1533,12 +1868,12 @@ async function reconcileDeliveryWorkflowStage(
       const route = resolveHarnessRoute(seat, {
         runId: randomUUID(),
         taskId: stage.taskId,
-        kind: stageKind(stage.stage),
+        kind: stageKind(stage.stage, stage.requirementsReview),
         required: true,
       })!;
       if (
         !route.capability.roles.includes(
-          stageRole(stage.stage, stage.intent),
+          stageRole(stage.stage, stage.intent, stage.requirementsReview),
         ) ||
         route.capabilityId !== stage.capabilityId ||
         route.registryRevision !== stage.registryRevision
@@ -1585,7 +1920,7 @@ async function reconcileDeliveryWorkflowStage(
     flow.state !== "active" ||
     !stage ||
     stage.runId ||
-    stage.branchBlocked ||
+    !readyDeliveryStages(flow.stages).some(candidate => candidate.taskId === stage.taskId) ||
     !deliveryStageCanStart(stage)
   )
     return;
@@ -1618,7 +1953,7 @@ async function reconcileDeliveryWorkflowStage(
         taskId: stage.taskId,
         deliveryWorkflowId: id,
         deliveryDispatchId: stage.dispatchId,
-        deliveryKind: stageKind(stage.stage),
+        deliveryKind: stageKind(stage.stage, stage.requirementsReview),
         forceFreshSession: true,
       },
       issueStateGuard: {
@@ -1626,8 +1961,8 @@ async function reconcileDeliveryWorkflowStage(
         assigneeAgentId: stage.seatId,
       },
     });
-    if (run)
-      await db.transaction(async (tx) => {
+    if (run) {
+      const attached = await db.transaction(async (tx) => {
         const [fresh] = await tx
           .select()
           .from(deliveryWorkflows)
@@ -1636,15 +1971,14 @@ async function reconcileDeliveryWorkflowStage(
         const current = fresh.stages.find(
           (s) => s.dispatchId === stage.dispatchId,
         );
-        if (current) {
-          current.runId = run.id;
-          current.state = "running";
-          await tx
-            .update(deliveryWorkflows)
-            .set({ stages: fresh.stages, updatedAt: new Date() })
-            .where(eq(deliveryWorkflows.id, id));
-        }
+        if (!current || fresh.state !== "active") return false;
+        current.runId = run.id;
+        current.state = "running";
+        await tx.update(deliveryWorkflows).set({ stages: fresh.stages, updatedAt: new Date() }).where(eq(deliveryWorkflows.id, id));
+        return true;
       });
+      if (!attached) await heartbeatService(db).cancelRun(run.id, "Delivery dispatch was superseded before attachment");
+    }
   } catch (e) {
     await db
       .update(deliveryWorkflows)
@@ -1656,10 +1990,19 @@ async function reconcileDeliveryWorkflowStage(
   }
 }
 export async function sweepDeliveryWorkflows(db: Db) {
+  // Keep existing blocked workflows eligible for revalidation without competing with active dispatches.
+  const sourceBlocks = await db.select({id:deliveryWorkflows.id}).from(deliveryWorkflows)
+    .where(sql`${deliveryWorkflows.state} = 'blocked' and ${deliveryWorkflows.message} = ${sourceVersionBlock}
+      and ${deliveryWorkflows.config}->'automaticPlan' is not null and ${deliveryWorkflows.updatedAt} < now() - interval '5 minutes'`)
+    .orderBy(deliveryWorkflows.updatedAt).limit(10);
+  for (const row of sourceBlocks) await recheckSourceVersionBlock(db, row.id);
+
   const rows = await db
     .select({ id: deliveryWorkflows.id })
     .from(deliveryWorkflows)
     .where(sql`(${deliveryWorkflows.state} = 'active' or (
+      ${deliveryWorkflows.state} = 'acceptance' and jsonb_array_length(coalesce(${deliveryWorkflows.config} #> '{template,definition,extensions}', '[]'::jsonb)) > 0
+    ) or (
       ${deliveryWorkflows.state} = 'acceptance' and ${deliveryWorkflows.config} ? 'entryScope' and
       coalesce(${deliveryWorkflows.config}->'entryScope'->>'checkedSnapshotId', ${deliveryWorkflows.snapshotId}::text) is distinct from (
         select recent.id::text from delivery_snapshots recent join delivery_snapshots pinned on pinned.id = ${deliveryWorkflows.snapshotId}
@@ -1689,7 +2032,8 @@ export async function sweepDeliveryWorkflows(db: Db) {
           ? stage.question?.digest
           : stage.state === "review" &&
               !stage.review &&
-              reviewRequired(stage.stage, stage)
+              reviewRequired(stage.stage, stage) &&
+              (!stage.seatReviewConfirmation || seatReviewResultPassed(stage))
             ? deliveryReviewDigest(stage)
             : !deliveryStageCanStart(stage)
               ? stage.inputDigest
@@ -1728,7 +2072,10 @@ export async function sweepDeliveryWorkflows(db: Db) {
             flow.demandNo +
             " · " +
             deliveryRecordLabel(stage) +
-            "（" + (stage.jiraKey ?? "条目级") + "）等待负责人决定或核验，请打开条目自动交付流程。",
+            "（" + (stage.jiraKey ?? "条目级") + "）" +
+            (stage.seatReviewConfirmation && stage.state === "review"
+              ? "席位已提交评审结果，请确认当前版本。"
+              : "等待负责人决定或核验，请打开条目自动交付流程。"),
           elapsedMinutes: Math.max(
             0,
             (Date.now() - Date.parse(stage.waitingSince)) / 60000,
@@ -1766,7 +2113,8 @@ export async function deliveryWaitScope(
       ? stage.question?.digest
       : stage?.state === "review" &&
           !stage.review &&
-          reviewRequired(stage.stage, stage)
+          reviewRequired(stage.stage, stage) &&
+          (!stage.seatReviewConfirmation || seatReviewResultPassed(stage))
         ? deliveryReviewDigest(stage)
         : stage && !deliveryStageCanStart(stage)
           ? stage.inputDigest
@@ -1774,6 +2122,10 @@ export async function deliveryWaitScope(
   if (!flow || !stage || !digest || alertId !== `delivery:${taskId}:${digest}`)
     return null;
   try {
+    if (stage.seatReviewConfirmation && stage.state === "review") {
+      if (!stage.reviewerUserId) return null;
+      await assertTemplateReviewer(db, companyId, stage.reviewerUserId);
+    }
     if (stage.runId)
       await assertDeliveryRun(db, companyId, agentId, stage.runId);
     else if(stage.executionMode === "human" && stage.state === "review") {

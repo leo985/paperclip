@@ -125,3 +125,21 @@ it("manual refresh bypasses source cache only for that read",async()=>{
   await click("刷新条目");expect(state.post).toHaveBeenLastCalledWith("/companies/c/delivery-connections/monthly",{projectId:"p",expectedRevision:1,month:"2026-11",forceRefresh:true});
   await state.monthlyQuery!();expect(state.post.mock.calls.at(-1)![1]).not.toHaveProperty("forceRefresh");
 });
+
+it("filters the month by Qingzhou's pending-split status and retains other filters", async () => {
+  const base = { title: "需求", owner: "研发", startDate: "", endDate: "", workCount: 0, snapshotId: null, admission: null };
+  state.items = [
+    { ...base, demandNo: "SPLIT-1", sourceStatus: "待拆分", inExpectedDeliveryMonth: true },
+    { ...base, demandNo: "SPLIT-2", sourceStatus: "待拆分", inExpectedDeliveryMonth: false },
+    { ...base, demandNo: "DEV-1", sourceStatus: "待开发", inExpectedDeliveryMonth: true },
+  ];
+  const { node, click } = await mount("projectId=p&month=2026-11&mScope=expected");
+  await click("待拆分");
+  expect(state.current.get("mProgress")).toBe("pending_split");
+  expect(state.current.get("mScope")).toBe("expected");
+  const rows = [...node.querySelectorAll("tbody tr")];
+  expect(rows).toHaveLength(1);
+  expect(rows[0].textContent).toContain("SPLIT-1");
+  await click("进行中");
+  expect(node.querySelectorAll("tbody tr")).toHaveLength(2);
+});

@@ -1,11 +1,14 @@
-import { managedWorkProgressSchema } from "@paperclipai/shared";
+import { runDiagnosticEvidenceSchema } from "@paperclipai/shared";
+import { getRunDiagnosis, startRunDiagnosis, receiveRunDiagnosis, runDiagnosisOrder, runDiagnosisCapability } from "../services/seat-run-diagnosis.js";
+import { modelInput, publicDoctorModel, saveDoctorModel } from "../services/seat-doctor-model.js";
+import { claimDoctorReceipt, receiptEvidence, checkDoctorModel, newConsultation, publicSeatDiagnosis, analyzeDoctor, doctorOrder, doctorReceipt, registrationWarningUntil, planDoctor, readDoctor, logDoctor, updateDoctor } from "../services/seat-ai-doctor.js";
 import { isSeatOnline } from "../services/seat-presentation.js";
 import { seatQingzhouRoutes } from "./dsp7-seat-qingzhou.js";
 import { seatConcurrencySchema, seatConcurrencyLimit, seatCanAcceptWork, SEAT_CONCURRENCY_CAPABILITY } from "@paperclipai/shared";
 import { seatOccupancy } from "../services/seat-concurrency.js";
 import { seatUpgradeRoutes, seatUpgradeState } from "./dsp7-seat-upgrades.js";
 import { deliveryTemplateRoutes } from "./delivery-templates.js";
-import { seatLaunchOptionsSchema, publicSeatLaunchOptions } from "@paperclipai/shared";
+import { managedWorkProgressSchema, seatLaunchOptionsSchema, publicSeatLaunchOptions } from "@paperclipai/shared";
 import { seatGroupRoutes } from "./dsp7-seat-groups.js";
 import { seatDingtalkTargetSchema, harnessRepositorySchema } from "@paperclipai/shared";
 import { deliveryWorkflowRoutes } from "./delivery-workflows.js";
@@ -13,11 +16,11 @@ import { managementFollowUpRoutes } from "./management-follow-ups.js";
 import { analysisExecutionRoutes } from "./analysis-executions.js";
 import { harnessCapabilityRoutes } from "./harness-capabilities.js";
 import { assertSeatBudgetAdmission } from "../services/seat-budget-admission.js";
+import { findTaskJiraReservation } from "../services/seat-jira-identity.js";
 import { deliveryIntakeRoutes } from "./delivery-intake.js";
 import { deliveryInsightsRoutes } from "./delivery-insights.js";
 import { dsp7SeatOwnerRoutes, canConfigureSeat, requireSeatOwner, isSeatManager, seatOwnerId } from "./dsp7-seat-owners.js";
 import { logger } from "../middleware/logger.js";
-import { findTaskJiraReservation } from "../services/seat-jira-identity.js";
 import { seatBotRoutes, notifySeatBot, validateSeatBotTarget, validateSeatGroupTarget } from "./dsp7-seat-bots.js";
 import { dsp7JiraDispatchRoutes, dispatchRule, dispatchAuthorization, platformAuthorization, publicRule } from "./dsp7-jira-dispatch.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -211,14 +214,22 @@ export function dsp7SeatControlRoutes(db: Db) {
     return transaction?execute(transaction):db.transaction(tx=>execute(tx as unknown as Db));
   }
   router.post("/agents/:id/dsp7-seat-stop",async(req,res)=>{
-    const agent=await own(req);const parsed=z.object({runId:uuid}).safeParse(req.body);
+    const agent=await own(req);
+    const parsed=z.union([
+      z.object({runId:uuid,source:z.literal("dispatch_invalid"),taskId:uuid}),
+      z.object({runId:uuid,source:z.undefined()}),
+    ]).safeParse(req.body);
     if(!parsed.success)throw badRequest("请选择本席位运行");
+    const input=parsed.data;
     // Commit intent before cancellation. Unknown network outcomes remain stopped.
     await db.transaction(async tx=>{
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${agent.id+":seat-commands"},0))`);
-      await recordSeatStopIntent(tx as unknown as Db,agent,parsed.data.runId);
+      await recordSeatStopIntent(tx as unknown as Db,agent,input.runId,
+        input.source === "dispatch_invalid" ? input.taskId : undefined, input.source);
     });
-    await heartbeatService(db).cancelRun(parsed.data.runId,"Stopped explicitly with harness stop",{resultJson:{cancelledByActorType:"user",dsp7StopOrigin:"harness_stop"}});
+    const dispatchStop=input.source==="dispatch_invalid";
+    await heartbeatService(db).cancelRun(input.runId,dispatchStop ? "Seat dispatch validation failed" : "Stopped explicitly with harness stop",
+      {resultJson:{cancelledByActorType:dispatchStop ? "agent" : "user",dsp7StopOrigin:input.source ?? "harness_stop"}});
     res.json({runId:parsed.data.runId,stopRequested:true});
   });
   async function deliverableCommands(agent: typeof agents.$inferSelect) {
@@ -235,26 +246,123 @@ export function dsp7SeatControlRoutes(db: Db) {
   }
   router.post("/agents/:id/dsp7-seat-heartbeat",async(req,res)=>{
     const parsed=presenceSchema.safeParse(req.body);if(!parsed.success)throw badRequest("心跳字段无效");const agent=await own(req);const body=parsed.data;
-    await db.transaction(async tx=>{
+    const diagnosis = await db.transaction(async tx=>{
       const [current]=await tx.select().from(agents).where(eq(agents.id,agent.id)).for("update");
       const {seat_id:_seat,machine_id:_machine,machine_fingerprint:_fp,...fields}=body;
       for (const task of body.tasks) if(task.stopRequestedRunId) await recordSeatStopIntent(tx as unknown as Db,current,task.stopRequestedRunId,task.taskId);
-      const presence={...fields,lastSeenAt:new Date().toISOString()};const old=current.adapterConfig.dsp7SeatPresence as Record<string,unknown>|undefined;
+      const old=current.adapterConfig.dsp7SeatPresence as Record<string,unknown>|undefined;
+      const now = Date.now();
+      const warningUntil = registrationWarningUntil(old, body, now);
+      const presence = {...fields, lastSeenAt:new Date(now).toISOString(), registrationWarningUntil:warningUntil};
       const upgrade = seatUpgradeState({ adapterConfig: { ...current.adapterConfig, dsp7SeatPresence: presence } });
       const upgradeCompleted = upgrade?.status === "succeeded" && (current.adapterConfig.dsp7SeatUpgrade as { status?: string } | undefined)?.status !== "succeeded";
-      await tx.update(agents).set({adapterConfig:{...current.adapterConfig,dsp7SeatPresence:presence,...(upgradeCompleted ? { dsp7SeatUpgrade: { ...upgrade, updatedAt: new Date().toISOString() } } : {})}}).where(eq(agents.id,agent.id));
+      const gap = typeof old?.lastSeenAt === "string" && Date.now()-Date.parse(old.lastSeenAt)>90000;
+      const plan = planDoctor(readDoctor(current), body, upgrade ?? undefined, gap, now, warningUntil);
+      if (plan) await logDoctor(tx as unknown as Db,current,plan.session);
+      await tx.update(agents).set({adapterConfig:{...current.adapterConfig,dsp7SeatPresence:presence,...(plan ? {dsp7SeatAiDoctor:plan.session} : {}),...(upgradeCompleted ? { dsp7SeatUpgrade: { ...upgrade, updatedAt: new Date().toISOString() } } : {})}}).where(eq(agents.id,agent.id));
       if (upgradeCompleted && upgrade) await tx.insert(activityLog).values({ companyId: agent.companyId, agentId: agent.id, actorType: "agent", actorId: agent.id, action: "dsp7.seat.upgrade.succeeded", entityType: "dsp7_seat_upgrade", entityId: upgrade.requestId, details: { targetSha256: upgrade.targetSha256, status: "succeeded" } });
       const { recordSeatSample } = await import("../services/managed-seat-samples.js");
       await recordSeatSample(tx as unknown as Db,current,body.state,body.activeTaskId);
       if (body.repositories && JSON.stringify(old?.repositories ?? []) !== JSON.stringify(body.repositories)) await tx.insert(activityLog).values({ companyId:agent.companyId, actorType:"agent", actorId:agent.id, agentId:agent.id, action:"dsp7.seat.repositories.changed", entityType:"agent", entityId:agent.id, details:{repositoryCount:body.repositories.length} });
       const oldIds=new Set(((old?.alerts as Array<Record<string,unknown>>)||[]).map(a=>a.id+":"+a.level));const changed=body.alerts.filter(a=>!oldIds.has(a.id+":"+a.level));
       if(old?.state!==body.state||changed.length)await tx.insert(activityLog).values({companyId:agent.companyId,actorType:"agent",actorId:agent.id,agentId:agent.id,action:"dsp7.seat.presence.changed",entityType:"agent",entityId:agent.id,details:{state:body.state,alerts:changed}});
+      return { plan, order:body.capabilities?.includes("seat-ai-doctor-v1") && body.acceptingWork !== false ? doctorOrder(plan?.session ?? readDoctor(current)) : undefined };
     });
+    if (diagnosis.plan?.facts) void analyzeDoctor(db,agent,diagnosis.plan.session,diagnosis.plan.facts).catch(()=>logger.warn({agentId:agent.id},"Seat diagnosis update failed"));
     try { await retryStoppedSeatExecution(db,agent.id,agent.companyId); } catch { logger.warn({agentId:agent.id},"Seat retry remains gated; no replacement started"); }
     const policy=seatPolicySchema.safeParse(agent.adapterConfig.dsp7SeatPolicy);
     if(policy.success)try{await notifySeatBot(db,agent,policy.data,body.alerts);}catch{logger.warn({agentId:agent.id},"Seat bot notification failed; heartbeat continues");}
     // Old bridges must not interpret a robot selection as a personal DWS sender.
-    res.json({workProgressV1:true,serverTime:new Date().toISOString(),dispatch:publicRule(agent),policy:policy.success?{...policy.data,...(policy.data.dingtalk?.botId?{dingtalk:null}:{})}:defaultSeatPolicy,maxConcurrentRuns:seatConcurrencyLimit(agent),commands:await deliverableCommands({...agent,adapterConfig:{...agent.adapterConfig,dsp7SeatPresence:{...body,lastSeenAt:new Date().toISOString()}}})});
+    res.json({runDiagnosisOrder: body.capabilities?.includes(runDiagnosisCapability) ? await runDiagnosisOrder(db, agent, body.machine_id) : undefined, doctorOrder:diagnosis.order,workProgressV1:true,serverTime:new Date().toISOString(),dispatch:publicRule(agent),policy:policy.success?{...policy.data,...(policy.data.dingtalk?.botId?{dingtalk:null}:{})}:defaultSeatPolicy,maxConcurrentRuns:seatConcurrencyLimit(agent),commands:await deliverableCommands({...agent,adapterConfig:{...agent.adapterConfig,dsp7SeatPresence:{...body,lastSeenAt:new Date().toISOString()}}})});
+  });
+  function diagnosisRunId(req: Request) {
+    const result = uuid.safeParse(req.params.runId);
+    if (!result.success) throw badRequest("运行编号无效");
+    return result.data;
+  }
+  const runDiagnosisPath = "/companies/:companyId/dsp7-seats/:id/runs/:runId/diagnosis";
+  router.get(runDiagnosisPath, async (req, res) => {
+    const seat = await board(req);
+    res.json(await getRunDiagnosis(db, seat, diagnosisRunId(req)));
+  });
+  router.post(runDiagnosisPath, async (req, res) => {
+    const seat = await board(req);
+    const body = z.object({ reuseEvidence: z.boolean().optional() }).strict().optional().safeParse(req.body);
+    if (!body.success) throw badRequest("运行诊断请求无效");
+    res.status(202).json(await startRunDiagnosis(db, seat, diagnosisRunId(req), req.actor.userId ?? "local-board", body.data?.reuseEvidence));
+  });
+  router.post("/agents/:id/dsp7-run-diagnosis-result", async (req, res) => {
+    const seat = await own(req);
+    const parsed = machine.extend({ id: uuid, runId: uuid, local: runDiagnosticEvidenceSchema }).strict().safeParse(req.body);
+    if (!parsed.success) throw badRequest("运行诊断回执无效");
+    const { machine_id, id, runId, local } = parsed.data;
+    await receiveRunDiagnosis(db, seat, machine_id, id, runId, local);
+    res.status(204).end();
+  });
+  const modelPath = "/instance/settings/seat-doctor-model";
+  router.get(modelPath,async(req,res)=>{
+    assertInstanceAdmin(req);
+    res.setHeader("Cache-Control","no-store");
+    res.json(await publicDoctorModel(db));
+  });
+  router.put(modelPath,async(req,res)=>{
+    assertInstanceAdmin(req);
+    const parsed=modelInput.safeParse(req.body);
+    if (!parsed.success) throw badRequest("请核对完整网关地址、模型名和配置版本");
+    res.json(await saveDoctorModel(db,parsed.data,req.actor.userId ?? "local-board"));
+  });
+  router.post(modelPath+"/check",async(req,res)=>{
+    assertInstanceAdmin(req);
+    res.json(await checkDoctorModel(db));
+  });
+  router.post("/companies/:companyId/dsp7-seats/:id/ai-diagnosis", async (req,res)=>{
+    const agent = await board(req);
+    const parsed = z.object({requestId:uuid, asOf:z.string().datetime({offset:true}).optional(), question:z.string().trim().min(1).max(1000).optional()}).strict().safeParse(req.body);
+    if (!parsed.success) throw badRequest("诊断请求无效，问题最多 1000 字");
+    if (parsed.data.asOf && (!parsed.data.question || Date.parse(parsed.data.asOf) > Date.now())) throw badRequest("请选择过去的查询截止时间并填写问题");
+    const result = await db.transaction(async tx=>{
+      const [current] = await tx.select().from(agents).where(and(eq(agents.companyId,agent.companyId),eq(agents.id,agent.id))).for("update");
+      if (!current || !canConfigureSeat(req,current.companyId,current.adapterConfig.dsp7Seat as Record<string,unknown>)) throw forbidden("未获席位授权");
+      const previous = readDoctor(current);
+      if (previous?.id === parsed.data.requestId) return { diagnosis: publicSeatDiagnosis(current) };
+      if (previous?.requested && previous.active && previous.phase !== "unavailable") {
+        if (!parsed.data.question && !previous.question) return { diagnosis: publicSeatDiagnosis(current) };
+        throw conflict("已有问诊正在进行，请等待结果");
+      }
+      const presence = current.adapterConfig.dsp7SeatPresence as {capabilities?:string[];acceptingWork?:boolean}|undefined;
+      if (!parsed.data.question && (!isSeatOnline(presence) || presence?.acceptingWork === false)) throw conflict("请先恢复席位心跳并上线");
+      if (!parsed.data.question && !presence?.capabilities?.includes("seat-ai-doctor-v1")) throw conflict("请先更新支持 AI 诊断的客户端");
+      if (previous?.active && ["pending","thinking"].includes(previous.phase)) throw conflict("席位已有诊断正在进行");
+      const session = newConsultation(parsed.data.requestId,Date.now(),parsed.data.question);
+      if (parsed.data.asOf) session.historicalCutoff = parsed.data.asOf;
+      if (previous?.requested) {
+        session.previousReport = previous.phase === "advice"
+          ? {question:previous.question, note:previous.note, updatedAt:previous.updatedAt, nextSteps:previous.nextSteps}
+          : previous.previousReport;
+      }
+      const adapterConfig = {...current.adapterConfig,dsp7SeatAiDoctor:session};
+      await tx.update(agents).set({adapterConfig}).where(and(eq(agents.companyId,current.companyId),eq(agents.id,current.id)));
+      await tx.insert(activityLog).values({companyId:current.companyId,agentId:current.id,actorType:"user",actorId:req.actor.userId ?? "local-board",action:"dsp7.seat.ai_diagnosis.requested",entityType:"agent",entityId:current.id,details:{sessionId:session.id}});
+      return { diagnosis: publicSeatDiagnosis({...current,adapterConfig}), current, session };
+    });
+    if (result.session?.question && result.current) {
+      const {current, session} = result;
+      void analyzeDoctor(db, current, session, receiptEvidence(current, session, seatUpgradeState(current) ?? undefined))
+        .catch(() => logger.warn({agentId: current.id}, "Seat question analysis failed"));
+    }
+    res.status(202).json(result.diagnosis);
+  });
+  router.post("/agents/:id/dsp7-seat-doctor-result",async(req,res)=>{
+    const agent=await own(req);
+    const parsed=doctorReceipt.safeParse(req.body);
+    if (!parsed.success) throw badRequest("诊断回执无效");
+    const claimed = await updateDoctor(db, agent, session => claimDoctorReceipt(session, parsed.data));
+    if (claimed) {
+      const facts = receiptEvidence(claimed.seat, claimed.session, seatUpgradeState(claimed.seat) ?? undefined);
+      void analyzeDoctor(db, claimed.seat, claimed.session, facts)
+        .catch(() => logger.warn({agentId: agent.id}, "Seat diagnosis update failed"));
+    }
+    res.sendStatus(204);
   });
   const commandWaiters=new Map<string,number>();
   router.post("/agents/:id/dsp7-seat-commands/wait",async(req,res)=>{
@@ -325,9 +433,56 @@ export function dsp7SeatControlRoutes(db: Db) {
       await tx.insert(activityLog).values({companyId:agent.companyId,actorType:"user",actorId:req.actor.userId??"local-board",agentId:agent.id,action:"dsp7.seat.command.result",entityType:"dsp7_seat_command",entityId:String(req.params.commandId),details:{commandId:command.commandId,status:"cancelled",message:"网页已取消",sequence:command.sequence+1}});
     });res.json({status:"cancelled"});
   });
-  router.post("/companies/:companyId/dsp7-seats/:id/policy",async(req,res)=>{
-    const agent=await board(req);const parsed=seatPolicySchema.safeParse(req.body);if(!parsed.success)throw badRequest("策略或提醒时间无效");if(parsed.data.dingtalk?.botId)await validateSeatBotTarget(db,agent.companyId,parsed.data.dingtalk);if(parsed.data.mode!=="manual"&&!parsed.data.jiraKeys.length)throw badRequest("主动推进需限定工单号");
-    await db.transaction(async tx=>{const[current]=await tx.select().from(agents).where(eq(agents.id,agent.id)).for("update");if(!canConfigureSeat(req,current.companyId,current.adapterConfig.dsp7Seat as Record<string,unknown>))throw forbidden("席位负责人已变化，请刷新页面");if(parsed.data.dingtalk?.groupId){const bot=await validateSeatBotTarget(tx as unknown as Db,current.companyId,parsed.data.dingtalk);await validateSeatGroupTarget(tx as unknown as Db,current,parsed.data.dingtalk,bot);}await tx.update(agents).set({adapterConfig:{...current.adapterConfig,dsp7SeatPolicy:parsed.data},updatedAt:new Date()}).where(eq(agents.id,agent.id));await tx.insert(activityLog).values({companyId:agent.companyId,actorType:"user",actorId:req.actor.userId??"local-board",agentId:agent.id,action:"dsp7.seat.policy.updated",entityType:"agent",entityId:agent.id,details:parsed.data});});res.json(parsed.data);
+  router.post("/agents/:id/dsp7-seat-status", async(req,res)=>{
+    const agent = await own(req);
+    const presence = agent.adapterConfig.dsp7SeatPresence as Record<string, unknown> | undefined;
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ online:isSeatOnline(presence), lastSeenAt:presence?.lastSeenAt ?? null, state:presence?.state ?? null });
+  });
+  type SeatPolicy = z.infer<typeof seatPolicySchema>;
+  async function updatePolicy(req: Request, update: Partial<SeatPolicy>) {
+    const agent = await board(req);
+    return db.transaction(async tx => {
+      const [current] = await tx.select().from(agents).where(eq(agents.id, agent.id)).for("update");
+      const seat = current?.adapterConfig.dsp7Seat as Record<string, unknown> | undefined;
+      if (!current || !seat || current.companyId !== agent.companyId || !canConfigureSeat(req, current.companyId, seat)) {
+        throw forbidden("席位负责人已变化，请刷新页面");
+      }
+      const previous = current.adapterConfig.dsp7SeatPolicy ?? defaultSeatPolicy;
+      const merged = "mode" in update ? update : { ...(previous as Record<string, unknown>), ...update };
+      const parsed = seatPolicySchema.safeParse(merged);
+      if (!parsed.success) throw badRequest("策略或提醒时间无效");
+      const policy = parsed.data;
+      if (policy.mode !== "manual" && !policy.jiraKeys.length) throw badRequest("主动推进需限定工单号");
+      if (policy.dingtalk?.botId) {
+        const bot = await validateSeatBotTarget(tx as unknown as Db, current.companyId, policy.dingtalk);
+        if (policy.dingtalk.groupId) await validateSeatGroupTarget(tx as unknown as Db, current, policy.dingtalk, bot);
+      }
+      await tx.update(agents).set({adapterConfig:{...current.adapterConfig, dsp7SeatPolicy:policy}, updatedAt:new Date()}).where(eq(agents.id, agent.id));
+      await tx.insert(activityLog).values({companyId:current.companyId, actorType:"user", actorId:req.actor.userId ?? "local-board", agentId:current.id, action:"dsp7.seat.policy.updated", entityType:"agent", entityId:current.id, details:policy});
+      return policy;
+    });
+  }
+  router.post("/companies/:companyId/dsp7-seats/:id/policy", async(req,res)=>{
+    const parsed = seatPolicySchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest("策略或提醒时间无效");
+    res.json(await updatePolicy(req, parsed.data));
+  });
+  router.get("/companies/:companyId/dsp7-seats/:id/notifications", async(req,res)=>{
+    const agent = await board(req);
+    const policy = seatPolicySchema.parse(agent.adapterConfig.dsp7SeatPolicy ?? defaultSeatPolicy);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ reminderMinutes:policy.reminderMinutes, escalationMinutes:policy.escalationMinutes,
+      dingtalk:policy.dingtalk ?? null, ownerUserId:seatOwnerId(agent.adapterConfig.dsp7Seat as Record<string, unknown>) });
+  });
+  router.patch("/companies/:companyId/dsp7-seats/:id/notifications", async(req,res)=>{
+    const parsed = z.object({
+      reminderMinutes:z.number().int().min(1).max(1440).optional(),
+      escalationMinutes:z.number().int().min(2).max(10080).optional(),
+      dingtalk:seatDingtalkTargetSchema.nullable().optional(),
+    }).strict().safeParse(req.body);
+    if (!parsed.success || !Object.keys(parsed.data).length) throw badRequest("请指定需要修改的通知设置");
+    res.json(await updatePolicy(req, parsed.data));
   });
   router.post("/agents/:id/dsp7-seat-auto-request",async(req,res)=>{
     const agent=await own(req);const parsed=commandSchema.safeParse(req.body.command);if(!parsed.success||parsed.data.kind!=="start"||!parsed.data.taskId)throw badRequest("自动请求无效");

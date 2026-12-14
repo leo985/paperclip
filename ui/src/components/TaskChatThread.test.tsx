@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { TaskCollaborationKind } from "@/lib/task-collaboration-kind";
 
 import type { ComponentProps, ReactElement } from "react";
 import { act, forwardRef, useImperativeHandle, type ForwardedRef } from "react";
@@ -2589,6 +2590,21 @@ describe("TaskChatThread no-live-execution-path recovery", () => {
     createdAt: new Date("2026-08-26T12:00:00.000Z"),
     updatedAt: new Date("2026-08-26T12:00:00.000Z"),
   };
+
+  it.each(["analysis", "loading"] as const)("suppresses both generic retries when the task kind is %s", kind => {
+    render(<TaskCollaborationKind.Provider value={kind}>
+      <TaskChatThread comments={[noLivePathComment]} issueStatus="blocked" onAdd={async () => {}}
+        onTryAgainNoLiveExecutionPath={vi.fn()} onRetryFailedRun={vi.fn()}
+        linkedRuns={[{ runId: "analysis-run", runtimeMode: "legacy", status: "failed",
+          errorCode: "process_lost", agentId: "seat", agentName: "Seat", adapterType: "process",
+          createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z",
+          finishedAt: "2026-08-25T18:00:02.000Z" }]} />
+    </TaskCollaborationKind.Provider>);
+    expect(container.textContent).toContain("No live execution path");
+    expect(container.textContent).toContain("process_lost");
+    expect(container.querySelector('[data-testid="task-chat-no-live-path-try-again"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-run-failed-try-again"]')).toBeNull();
+  });
 
   it("offers Try again only while the task is blocked", async () => {
     const onTryAgain = vi.fn();

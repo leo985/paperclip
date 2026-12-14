@@ -6,6 +6,9 @@ import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
+import type { AnalysisTaskStatus } from "@paperclipai/shared";
+import { analysisApi } from "@/api/analysis-executions";
+import { useTaskCollaborationKind } from "@/lib/task-collaboration-kind";
 import { authApi } from "@/api/auth";
 import { getRecentTasksStorageKey, readRecentTasks } from "@/lib/recent-tasks";
 import { UnifiedTaskDetailPage } from "./UnifiedTaskDetailPage";
@@ -34,7 +37,11 @@ afterEach(async () => {
   company.selectedCompanyId = "company";
   localStorage.clear();
 });
-async function mount(search = "", override = {}) {
+function Collaboration() {
+  return <p data-kind={useTaskCollaborationKind()}>完整原有对话、附件、属性与高级操作</p>;
+}
+async function mount(search = "", override = {}, analysis: AnalysisTaskStatus | null = null) {
+  vi.spyOn(analysisApi, "statusForTask").mockResolvedValue({ analysis });
   vi.spyOn(authApi, "getSession").mockResolvedValue(null);
   vi.spyOn(issuesApi, "markRead").mockResolvedValue({
     id: "task",
@@ -86,7 +93,7 @@ async function mount(search = "", override = {}) {
                 <>
                   <Location />
                   <UnifiedTaskDetailPage
-                    collaboration={<p>完整原有对话、附件、属性与高级操作</p>}
+                    collaboration={<Collaboration />}
                   />
                 </>
               }
@@ -141,6 +148,15 @@ it("preserves historical comment and file deep links", async () => {
   expect(node.textContent).not.toContain("统一详情内容");
   expect(issuesApi.markRead).not.toHaveBeenCalled();
 });
+it("opens the same execution surface from the former collaboration URL for an Agent delivery task", async () => {
+  const node = await mount("?detailView=collaboration", {
+    description: '<!-- DELIVERY-WORKFLOW {"jira_key":"JIRA-1"} -->',
+    assigneeAgentId: "seat",
+  });
+  expect(node.textContent).toContain("统一详情内容");
+  expect(node.textContent).not.toContain("完整原有对话");
+  expect(node.querySelector('[aria-label="任务详情视图"]')).toBeNull();
+});
 it("does not mistake a shared detail section anchor for a historic deep link", async () => {
   const node = await mount("#task-detail-overview");
   expect(node.textContent).toContain("统一详情内容");
@@ -152,4 +168,30 @@ it("does not show task controls for another selected organization", async () => 
     "不属于所选组织",
   );
   expect(node.textContent).not.toContain("统一详情内容");
+});
+
+it.each([true, false])("shows the P3 recovery action for the current access level (manager=%s)", async (canManage) => {
+  const status = { state: "interrupted", phase: "P3", error: "Process lost -- server may have restarted", canManage };
+  const node = await mount("?detailView=collaboration", {}, status);
+  await vi.waitFor(() => expect(node.querySelector('[data-kind="analysis"]')).not.toBeNull());
+  const summary = node.querySelector('[aria-label="当前分析状态"]');
+  expect(summary?.textContent).toContain("P3");
+  expect(summary?.textContent).toContain("平台已失去对这次运行的跟踪");
+  expect(summary?.querySelector("a")?.textContent).toBe(canManage ? "前往任务详情核验并恢复分析" : "查看中断详情，需组织管理员恢复");
+  expect(summary?.querySelector("a")?.getAttribute("href")).toBe("/issues/DSP-1");
+});
+
+it("stops polling when a running analysis is published", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const node = await mount("?detailView=collaboration", {}, { state: "running", phase: "P3", error: null, canManage: false });
+    vi.mocked(analysisApi.statusForTask).mockResolvedValue({ analysis: { state: "published", phase: "P4", error: null, canManage: false } });
+    await act(async () => vi.advanceTimersByTimeAsync(5100));
+    expect(node.textContent).toContain("已登记正式发布");
+    expect(analysisApi.statusForTask).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(11000));
+    expect(analysisApi.statusForTask).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -14,6 +14,10 @@ import {
 import { eq } from "drizzle-orm";
 import {
   activityLog,
+  analysisExecutions,
+  companySecrets,
+  companyMemberships,
+  deliveryConnections,
   agents,
   companies,
   createDb,
@@ -26,7 +30,9 @@ import {
 } from "@paperclipai/db";
 import {
   DEFAULT_DELIVERY_TEMPLATE,
+  type AnalysisDelivery,
   type DeliveryPlan,
+  type DeliveryStageRecord,
 } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
@@ -34,8 +40,13 @@ import {
 } from "../__tests__/helpers/embedded-postgres.js";
 const mocks = vi.hoisted(() => ({
   source: vi.fn(),
+  sync: vi.fn(),
   prior: vi.fn(),
   account: "owner",
+}));
+vi.mock("../services/delivery-source-operations.js", async (original) => ({
+  ...(await original<typeof import("../services/delivery-source-operations.js")>()),
+  createDeliverySourceOperations: () => ({ sync: mocks.sync }),
 }));
 vi.mock("../services/delivery-automatic-source.js", () => ({
   readAutomaticDeliverySource: mocks.source,
@@ -68,9 +79,11 @@ vi.mock("../services/delivery-seat-assignment.js", async (original) => ({
       ]),
     ),
 }));
-import { reconcileDeliveryWorkflow } from "../services/delivery-workflows.js";
+import { deliveryProgressOnly, publishedAnalysisVersion, reconcileDeliveryWorkflow } from "../services/delivery-workflows.js";
 import { MissingJiraPriorEvidence } from "../services/delivery-prior-jira.js";
 import { deliveryWorkflowRoutes } from "./delivery-workflows.js";
+import { analysisExecutionRoutes } from "./analysis-executions.js";
+import { sweepPublishedAnalysisDelivery } from "../services/delivery-analysis-handoff.js";
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)(
   "automatic delivery plan and authorization",
@@ -104,6 +117,7 @@ const support = await getEmbeddedPostgresTestSupport();
         next();
       });
       a.use(deliveryWorkflowRoutes(db));
+      a.use(analysisExecutionRoutes(db));
       a.use((e: any, _req: any, res: any, _next: any) =>
         res.status(e.status ?? 500).json({ error: e.message }),
       );
@@ -181,6 +195,7 @@ const support = await getEmbeddedPostgresTestSupport();
     beforeEach(() => {
       mocks.account = "owner";
       mocks.source.mockReset();
+      mocks.sync.mockReset();
       mocks.prior.mockReset();
       mocks.prior.mockImplementation(async (_db, _c, _p, prior) => ({
         ...prior,
@@ -310,6 +325,31 @@ const support = await getEmbeddedPostgresTestSupport();
         .send(payload);
       expect(reply.status, reply.text).toBe(409);
       expect(await db.select().from(issues)).toHaveLength(0);
+    });
+    it("starts a new instance after cancellation, retaining the old instance and task identities", async () => {
+      const { input } = await fixture();
+      const api = request(app());
+      async function start() {
+        const preview = await api.post(base + "/plan").send(input);
+        expect(preview.body.ready, preview.text).toBe(true);
+        const response = await api.post(base + "/automatic-start").send({
+          plan: input, expectedDigest: preview.body.digest, requestId: randomUUID(), authorized: true,
+        });
+        expect(response.status, response.text).toBe(201);
+        return response.body;
+      }
+      const first = await start();
+      expect((await api.post(base + "/" + first.id + "/cancel").send({})).status).toBe(200);
+      const second = await start();
+      expect(second.id).not.toBe(first.id);
+      expect(second.stages[0].taskId).not.toBe(first.stages[0].taskId);
+      expect(second.stages[0].jiraKey).toBe(first.stages[0].jiraKey);
+      expect((await api.get(base + "/" + first.id)).body.state).toBe("cancelled");
+      expect((await api.post(base + "/plan").send(input)).body.ready).toBe(false);
+      for (const flow of [first, second]) {
+        await db.delete(deliveryWorkflows).where(eq(deliveryWorkflows.id, flow.id));
+        await db.delete(issues).where(eq(issues.id, flow.stages[0].taskId));
+      }
     });
     it("fails closed across company and administrator boundaries", async () => {
       const { input } = await fixture();
@@ -589,6 +629,73 @@ const support = await getEmbeddedPostgresTestSupport();
       await expect(assertDeliveryTaskMutation(db,{...issue,id:randomUUID()},{status:"done"})).resolves.toBeUndefined();
       await db.update(deliveryWorkflows).set({state:"cancelled"}).where(eq(deliveryWorkflows.id,id));
       reply=await request(app(c,false,"worker")).get(base+"/pending-actions");expect(reply.body.actions).toEqual([]);
+    });
+    it("recognizes only authorized progress across a daily snapshot and a pending retry", async () => {
+      const {input} = await fixture();
+      const [snapshot] = await db.select().from(deliverySnapshots).where(eq(deliverySnapshots.id,input.snapshotId));
+      const before = structuredClone(snapshot.plan);
+      before.monthlyChildIssues = {jiraOrigin: "http://jira.example", issues: {}};
+      const current = structuredClone(before);
+      current.fingerprint = "new";
+      const api = request(app());
+      const preview = await api.post(base + "/plan").send(input);
+      const flow = await api.post(base + "/automatic-start").send({
+        plan: input, requestId: randomUUID(), expectedDigest: preview.body.digest, authorized: true,
+      });
+      expect(flow.status).toBe(201);
+      const stage = flow.body.stages.find((s: {jiraKey?: string}) => s.jiraKey === before.items[0].key);
+      expect(deliveryProgressOnly(before,current,[stage])).toBe(false);
+      current.items[0].status = "处理中";
+      expect(deliveryProgressOnly(before,current,[{...stage,runId:null,resumeCount:0}])).toBe(false);
+      current.reportMonths = ["2026-12"];
+      expect(deliveryProgressOnly(before,current,[{...stage,runId:null,resumeCount:1}])).toBe(true);
+      const finished = structuredClone(current);
+      finished.items[0].status = "已完成";
+      const recovering = {...stage, stage:"coding", executionMode:"agent", intent:undefined, state:"pending", runId:null, resumeCount:1};
+      expect(deliveryProgressOnly(before,finished,[recovering])).toBe(true);
+      for (const change of [{resumeCount:0},{executionMode:"human"},{intent:"code-review"}]) {
+        expect(deliveryProgressOnly(before,finished,[{...recovering,...change}])).toBe(false);
+      }
+      const parent = { ...before.items[0], key:before.mains[0].key, parentKey:null, status:"待受理", assignee:"old" };
+      before.items.push(parent);
+      current.items.push({...parent, assignee:"new", status:"研发中"});
+      expect(deliveryProgressOnly(before,current,[{...stage,resumeCount:1}])).toBe(true);
+      for (const field of [{status:"已取消"}, {title:"changed scope"}, {type:"changed type"}]) {
+        const conflict = structuredClone(current);
+        Object.assign(conflict.items.at(-1)!, field);
+        expect(deliveryProgressOnly(before,conflict,[{...stage,resumeCount:1}])).toBe(false);
+      }
+      current.items[0].assignee = "other";
+      expect(deliveryProgressOnly(before,current,[{...stage,resumeCount:1}])).toBe(false);
+    });
+    it("reactivates only a source-blocked automatic workflow after compatible changes", async () => {
+      const {input} = await fixture();
+      const api = request(app());
+      const preview = await api.post(base + "/plan").send(input);
+      const response = await api.post(base + "/automatic-start").send({
+        plan:input, requestId:randomUUID(), expectedDigest:preview.body.digest, authorized:true,
+      });
+      expect(response.status).toBe(201);
+      const id = response.body.id;
+      const [snapshot] = await db.select().from(deliverySnapshots).where(eq(deliverySnapshots.id,input.snapshotId));
+      const plan = structuredClone(snapshot.plan);
+      plan.monthlyChildIssues = {jiraOrigin:"http://jira.example",issues:{}};
+      plan.items.push({...plan.items[0],key:plan.mains[0].key,parentKey:null,status:"待受理"});
+      await db.update(deliverySnapshots).set({plan}).where(eq(deliverySnapshots.id,snapshot.id));
+      const updated = structuredClone(plan);
+      updated.items.at(-1)!.assignee = "new-parent-owner";
+      updated.fingerprint = "1".repeat(64);
+      await db.insert(deliverySnapshots).values({...snapshot,id:randomUUID(),fingerprint:updated.fingerprint,plan:updated,
+        collectedAt:new Date(snapshot.collectedAt.getTime()+1000)});
+      const sourceBlock = "来源输入已变化或不可用，已停止自动推进。 来源输入已变化，请重新核验交付版本";
+      const read = async () => (await db.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.id,id)))[0];
+      const { stages } = await read();
+      await db.update(deliveryWorkflows).set({state:"blocked",message:"评审退回"}).where(eq(deliveryWorkflows.id,id));
+      await reconcileDeliveryWorkflow(db,id);
+      expect((await read()).state).toBe("blocked");
+      await db.update(deliveryWorkflows).set({message:sourceBlock}).where(eq(deliveryWorkflows.id,id));
+      await reconcileDeliveryWorkflow(db,id);
+      expect(await read()).toMatchObject({state:"active",message:null,stages});
     });
     it("extends a compatible legacy workflow and archives its prior acceptance", async () => {
       const { input, source } = await fixture("已完成");
@@ -968,5 +1075,177 @@ const support = await getEmbeddedPostgresTestSupport();
       expect((await stage(secondReview.key)).state).toBe("review");
       expect((await stage(firstReview.key)).branchBlocked).toBe(true);
     });
+
+    it("queues standalone publication, waits for a real design ticket, and starts one workflow", async () => {
+      const { input, source } = await fixture();
+      const [snapshot] = await db.select().from(deliverySnapshots).where(eq(deliverySnapshots.id, input.snapshotId));
+      const [latestTemplate] = await db.select().from(deliveryWorkflowTemplates).where(eq(deliveryWorkflowTemplates.projectId, p)).limit(1);
+      const definition = structuredClone(DEFAULT_DELIVERY_TEMPLATE);
+      for (const [key, policy] of Object.entries(definition.stages)) policy.enabled = key === "analysis" || key === "design";
+      definition.stages.analysis.entryChecks = ["title"];
+      Object.assign(definition.stages.design, { taskSequence: "work_only", review: "none" });
+      definition.startAfterAnalysisPublication = true;
+      await db.insert(deliveryWorkflowTemplates).values({
+        companyId: c, scopeKey: p, projectId: p, revision: (latestTemplate?.revision ?? 0) + 100,
+        definition, createdBy: "local-board",
+      });
+      const [seat] = await db.select().from(agents).where(eq(agents.id, sid));
+      const registry = seat.adapterConfig.dsp7HarnessCapabilities as { items: { roles: string[] }[] };
+      await db.update(agents).set({ adapterConfig: {
+        ...seat.adapterConfig,
+        dsp7HarnessCapabilities: { ...registry, items: registry.items.map(item => ({ ...item, roles: [...item.roles, "system-design"] })) },
+      } }).where(eq(agents.id, sid));
+      const [secret] = await db.insert(companySecrets).values({ companyId: c, name: "Test source", key: "test_source" }).returning();
+      await db.insert(deliveryConnections).values({ companyId: c, projectId: p, organizationId: "1", credentialSecretId: secret.id });
+      const id = randomUUID();
+      await db.insert(issues).values({ id, companyId: c, projectId: p, title: "Standalone analysis" });
+      const delivery = { inputDigest: "a".repeat(64), handoffDigest: "b".repeat(64) } as AnalysisDelivery;
+      await db.insert(analysisExecutions).values({
+        id, companyId: c, projectId: p, demandNo: snapshot.demandNo, seatId: sid,
+        ownerUserId: "local-board", createdBy: "local-board", requestId: randomUUID(), title: "Analysis",
+        brief: "Existing native analysis", state: "local_completed", delivery,
+      });
+      await db.insert(companyMemberships).values({
+        companyId: c, principalType: "user", principalId: "local-board", membershipRole: "admin", status: "active",
+      });
+      const published = await request(app()).post(`/companies/${c}/analysis-executions/${id}/publication`).send({
+        url: "http://jira.fingard.com:6001/browse/REQ-1", note: "已核验当前版本正式发布",
+        inputDigest: delivery.inputDigest, handoffDigest: delivery.handoffDigest, attest: true,
+      });
+      expect(published.status, published.text).toBe(200);
+
+      const readAnalysis = async () => (await db.select().from(analysisExecutions).where(eq(analysisExecutions.id, id)))[0];
+      expect((await readAnalysis()).publication?.deliveryStart?.state).toBe("pending");
+      mocks.sync.mockResolvedValueOnce({ snapshot: { ...snapshot, plan: { ...snapshot.plan, mains: [] } } });
+      await sweepPublishedAnalysisDelivery(db);
+      const waiting = (await readAnalysis()).publication!;
+      expect(waiting.deliveryStart).toMatchObject({ state: "pending", message: expect.stringContaining("等待轻舟拆分") });
+
+      source.items[0].type = "设计";
+      const first = source.items[0];
+      const second = { ...first, key: "DES-92201", parentKey: "MAIN-92201" };
+      const unselected = { ...first, key: "DES-92202", parentKey: "MAIN-92202" };
+      source.items.push(second, unselected);
+      source.parents.push(second.parentKey, unselected.parentKey);
+      const mains = [...snapshot.plan.mains, ...[second, unselected].map(item => ({
+        ...snapshot.plan.mains[0], key: item.parentKey, sourceId: item.parentKey,
+      }))];
+      const [filled] = await db.update(deliverySnapshots).set({ plan: { ...snapshot.plan, mains, items: source.items } })
+        .where(eq(deliverySnapshots.id, snapshot.id)).returning();
+      mocks.sync.mockResolvedValue({ snapshot: filled });
+      const denied = await request(app()).post(base + "/plan").send({ ...input, selectedParentKeys: [] });
+      expect(denied.status, denied.text).toBe(200);
+      await db.update(analysisExecutions).set({ publication: {
+        ...waiting, deliveryStart: { state: "pending", nextAttemptAt: 0 },
+      } }).where(eq(analysisExecutions.id, id));
+      await sweepPublishedAnalysisDelivery(db);
+      expect((await readAnalysis()).publication?.deliveryStart).toMatchObject({ state: "needs_admin" });
+      expect(await db.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.demandNo, snapshot.demandNo))).toHaveLength(0);
+
+      const saved = await request(app()).post(base + "/plan").send({
+        ...input, selectedParentKeys: [first.parentKey, second.parentKey],
+        branchDependencies: [{ parentKey: second.parentKey, afterParentKey: first.parentKey }],
+      });
+      expect(saved.status, saved.text).toBe(200);
+      await db.update(analysisExecutions).set({ publication: {
+        ...waiting, deliveryStart: { state: "pending", nextAttemptAt: 0 },
+      } }).where(eq(analysisExecutions.id, id));
+
+      await Promise.all([sweepPublishedAnalysisDelivery(db), sweepPublishedAnalysisDelivery(db)]);
+      const finalized = await readAnalysis();
+      const handoff = finalized.publication?.deliveryStart;
+      expect(handoff, JSON.stringify(handoff)).toMatchObject({ state: "started", snapshotId: snapshot.id });
+      const flows = await db.select().from(deliveryWorkflows).where(eq(deliveryWorkflows.demandNo, snapshot.demandNo));
+      expect(flows).toHaveLength(1);
+      const [flow] = flows;
+      expect(flow.requestId).toBe(id);
+      expect(flow.stages).toMatchObject([
+        { stage: "analysis", state: "done", priorCompletion: { reviewReference: "http://jira.fingard.com:6001/browse/REQ-1" } },
+        { stage: "design", jiraKey: first.key, seatId: sid, state: "pending" },
+        { stage: "design", jiraKey: second.key, seatId: sid, state: "pending" },
+      ]);
+      expect(flow.stages[2].dependsOn).toContain(flow.stages[1].taskId);
+      expect(flow.stages[1].dependsOn).toEqual([flow.stages[0].taskId]);
+      expect(flow.stages[0].priorCompletion?.version).toBe(publishedAnalysisVersion(finalized));
+      const queued = { ...waiting, deliveryStart: { state: "pending" as const, nextAttemptAt: 0 } };
+      await db.update(analysisExecutions).set({ publication: queued }).where(eq(analysisExecutions.id, id));
+      await sweepPublishedAnalysisDelivery(db);
+      expect((await readAnalysis()).publication?.deliveryStart).toEqual(handoff);
+
+      const nextId = randomUUID();
+      await db.insert(issues).values({ id: nextId, companyId: c, projectId: p, title: "新版分析" });
+      await db.insert(analysisExecutions).values({
+        ...finalized, id: nextId, revision: finalized.revision + 1, requestId: randomUUID(),
+        publication: queued, createdAt: new Date(finalized.createdAt.getTime() + 1000),
+      });
+      await db.update(deliveryWorkflows).set({ state: "completed" }).where(eq(deliveryWorkflows.id, flow.id));
+      await sweepPublishedAnalysisDelivery(db);
+      const [newer] = await db.select().from(analysisExecutions).where(eq(analysisExecutions.id, nextId));
+      expect(newer.publication?.deliveryStart).toMatchObject({ state: "needs_admin" });
+      const blockers = async () => (await request(app()).get(base + "/pending-actions?scope=company")).body.analysisStartBlockers;
+      expect(await blockers()).toContainEqual(expect.objectContaining({ taskId: nextId }));
+      for (const [message, expected] of [
+        ["发布人的交付管理权限已失效，请由管理员启动", true],
+        ["交付链已取消，如需继续请重新授权", false],
+      ] as const) {
+        await db.update(analysisExecutions).set({ publication: {
+          ...queued, deliveryStart: { state: "stopped", message },
+        } }).where(eq(analysisExecutions.id, nextId));
+        expect((await blockers()).some((blocker: { taskId: string }) => blocker.taskId === nextId)).toBe(expected);
+      }
+    });
+    it("previews independent nodes and preserves branch-local tasks when another main starts", async () => {
+      const { input, source } = await fixture();
+      const projectId = randomUUID();
+      await db.insert(projects).values({ id: projectId, companyId: c, name: "Independent review" });
+      const definition = structuredClone(DEFAULT_DELIVERY_TEMPLATE);
+      for (const stage of Object.values(definition.stages)) stage.enabled = false;
+      for (const key of ["design", "coding"] as const) {
+        definition.stages[key] = { enabled: true, workExecution: "human", workExecutorUserId: "local-board",
+          taskSequence: "work_only", review: "none", entryChecks: ["title"], start: "automatic" };
+      }
+      definition.independentNodes = [{ title: "合规复核", nodeKey: "compliance", mode: "human",
+        afterStage: "design", beforeStage: "coding", assigneeUserId: "local-board" }];
+      await db.insert(deliveryWorkflowTemplates).values({ companyId: c, projectId, scopeKey: projectId,
+        revision: 1, definition, createdBy: "local-board" });
+      const first = source.parents[0];
+      const second = "MAIN-97019";
+      const coding = source.items[0];
+      source.parents.push(second);
+      source.items.push(
+        { ...coding, key: "DES-97018", type: "系统设计" },
+        { ...coding, key: "DES-97019", type: "系统设计", parentKey: second },
+        { ...coding, key: "DEV-97019", parentKey: second },
+      );
+      const [baseline] = await db.select().from(deliverySnapshots).where(eq(deliverySnapshots.id, input.snapshotId));
+      await db.update(deliverySnapshots).set({ projectId, plan: {
+        ...baseline.plan, items: source.items, mains: source.parents.map(key => ({ key, title: key, sourceId: key })),
+      } }).where(eq(deliverySnapshots.id, input.snapshotId));
+      const api = request(app());
+      const preview = await api.post(base + "/plan").send(input).expect(200);
+      expect(preview.body.ready, preview.text).toBe(true);
+      expect(preview.body.branches[0].nodes).toEqual(expect.arrayContaining([
+        expect.objectContaining({ extensionNodeKey: "independent:" + first + ":compliance", dependsOn: ["DES-97018"] }),
+        expect.objectContaining({ jiraKey: coding.key, dependsOn: ["DES-97018", "independent:" + first + ":compliance"] }),
+      ]));
+      const started = await api.post(base + "/automatic-start").send({
+        plan: input, requestId: randomUUID(), expectedDigest: preview.body.digest, authorized: true, parentKeys: [first],
+      });
+      expect(started.status, started.text).toBe(201);
+      const firstNode = (started.body.stages as DeliveryStageRecord[]).find(stage => stage.independentNode)!;
+      const next = await api.post(base + "/plan").send(input).expect(200);
+      const appended = await api.post(base + "/automatic-start").send({
+        plan: input, requestId: randomUUID(), expectedDigest: next.body.digest, authorized: true, parentKeys: [second],
+      });
+      expect(appended.status, appended.text).toBe(201);
+      const stages = appended.body.stages as DeliveryStageRecord[];
+      const independent = stages.filter(stage => stage.independentNode);
+      expect(independent).toHaveLength(2);
+      expect(independent.find(stage => stage.parentKey === first)?.taskId).toBe(firstNode.taskId);
+      const secondNode = independent.find(stage => stage.parentKey === second)!;
+      expect(stages.find(stage => stage.jiraKey === "DEV-97019")?.dependsOn).toContain(secondNode.taskId);
+      expect(stages.find(stage => stage.jiraKey === "DEV-97019")?.dependsOn).not.toContain(firstNode.taskId);
+    }, 30_000);
+
   },
 );

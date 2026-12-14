@@ -5,11 +5,68 @@ from pathlib import Path
 import plistlib
 import subprocess
 import sys
+import tempfile
 import time
 
 from platform_support import private_directory, powershell
 from seat_profiles import config_path, service_label, service_suffix
 from seat_watchdog import INTERVAL_SECONDS, write_json
+
+
+def inspect_and_repair_helpers(config, root, runtime):
+    """Called by the online watcher's minute check under its shared upgrade lock."""
+    directory = config.parent / 'seat-watchdog'
+    def linked(path):
+        return path.is_symlink() or bool(getattr(path.lstat(), 'st_file_attributes', 0) & 0x400)
+
+    try:
+        if (runtime / 'seat-offline.json').exists() or (runtime / 'upgrade-in-progress.json').exists():
+            return 'waiting', '席位已手动下线或正在升级，恢复后自动复检。'
+        if not directory.is_dir() or linked(directory):
+            return 'manual', '未找到本席位的独立巡检目录，请用原登记用户运行 harness service install。'
+        registration = directory / 'settings.json'
+        if linked(registration) or not registration.is_file():
+            return 'manual', '巡检登记路径异常，请用原登记用户核对安装。'
+        settings = json.loads(registration.read_text(encoding='utf-8'))
+        if Path(settings['config']).resolve() != config.resolve() or Path(settings['bridge']).resolve() != root:
+            return 'manual', '巡检登记的席位或接入桥目录与当前运行环境不同，请核对原席位后更新客户端。'
+        helpers = [('seat_watchdog.py', 'watchdog.py', '心跳巡检脚本'),
+                   ('seat_remote_upgrade.py', 'remote_upgrade.py', '升级回执脚本')]
+        missing = []
+        for source, name, label in helpers:
+            target = directory / name
+            if target.is_symlink() or (target.exists() and (linked(target) or not target.is_file())):
+                return 'manual', label + '路径异常，请核对当前用户的客户端安装目录。'
+            original = root / source
+            if linked(original) or not original.is_file():
+                return 'manual', '当前客户端安装文件异常，请核对安装包。'
+            contents = original.read_bytes()
+            if not target.exists():
+                missing.append((target, contents, label))
+            elif target.stat().st_size != len(contents) or target.read_bytes() != contents:
+                return 'manual', label + '与当前安装版本不一致，请使用本席位更新命令恢复。'
+        if not missing:
+            return 'healthy', '心跳巡检和升级回执脚本均与当前安装版本一致。'
+        for target, contents, label in missing:
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
+                tmp = Path(stream.name)
+                try:
+                    stream.write(contents)
+                    stream.close()
+                    # Publish a complete missing file, without overwriting a concurrent install.
+                    try:
+                        os.link(tmp, target)
+                    except FileExistsError:
+                        pass
+                finally:
+                    tmp.unlink(missing_ok=True)
+            if target.is_symlink() or target.read_bytes() != contents:
+                return 'manual', label + '修复后复检未通过，请核对本机安装。'
+        return 'repaired', '已恢复' + '、'.join(item[2] for item in missing) + '，文件内容复检通过。'
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return 'manual', '缺少有效的巡检登记或安装文件，请用原登记用户核对安装并执行 harness service install。'
+    except (RuntimeError, OSError):
+        return 'waiting', '本次未能完成巡检文件读写，下次巡检重试；若持续出现，请核对本机目录权限。'
 
 
 def install_mac(directory):

@@ -649,6 +649,16 @@ export interface PluginObjectReferenceProviderDeclaration {
 // Plugin Manifest V1
 // ---------------------------------------------------------------------------
 
+/** A contribution that the delivery orchestrator can call. */
+export interface PluginDeliveryExtensionDeclaration {
+  key: string;
+  kind: "check" | "evidence";
+  protocolVersion: 1;
+  anchors: ["beforeAcceptance"];
+  inputContract: "build-artifact/v1";
+  configSchema: JsonSchema;
+}
+
 /**
  * The manifest shape every plugin package must export.
  * See PLUGIN_SPEC.md §10.1 for the normative definition.
@@ -699,6 +709,8 @@ export interface PaperclipPluginManifestV1 {
   database?: PluginDatabaseDeclaration;
   /** Scoped JSON API routes mounted under `/api/plugins/:pluginId/api/*`. */
   apiRoutes?: PluginApiRouteDeclaration[];
+  /** Evidence providers and checks available for delivery templates. */
+  deliveryExtensions?: PluginDeliveryExtensionDeclaration[];
   /** Environment drivers this plugin contributes. Requires `environment.drivers.register` capability. */
   environmentDrivers?: PluginEnvironmentDriverDeclaration[];
   /** Suggested company-scoped agents this plugin can provision and resolve by stable key. */

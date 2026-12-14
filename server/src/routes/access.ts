@@ -13,12 +13,16 @@ import { isIP } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";
+import { hashPassword } from "better-auth/crypto";
 import type { Request } from "express";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   assets,
+  activityLog,
   agentApiKeys,
+  authAccounts,
+  authSessions,
   authUsers,
   companies,
   companyLogos,
@@ -42,6 +46,7 @@ import {
   searchAdminUsersQuerySchema,
   updateCompanyMemberWithPermissionsSchema,
   updateCompanyMemberSchema,
+  resetCompanyMemberPasswordSchema,
   archiveCompanyMemberSchema,
   updateMemberPermissionsSchema,
   updateUserCompanyAccessSchema,
@@ -1342,7 +1347,13 @@ async function assertCanManageCompanyMember(
   if (reason) throw forbidden(reason);
 }
 
-async function addCompanyMemberRemovalAccess(
+function canResetCompanyMemberPasswords(req: Request) {
+  return req.actor.type === "board" && req.actor.source === "session" &&
+    Boolean(req.actor.userId && req.actor.isInstanceAdmin) &&
+    !getHiddenSettings().has("instance.access");
+}
+
+async function addCompanyMemberActionAccess(
   req: Request,
   db: Db,
   access: ReturnType<typeof accessService>,
@@ -1362,6 +1373,16 @@ async function addCompanyMemberRemovalAccess(
         .then((rows) => rows.map((row) => row.userId)),
     )
     : new Set<string>();
+  const hasUniquePassword = new Map<string, boolean>();
+  if (canResetCompanyMemberPasswords(req) && userIds.length) {
+    const accounts = await db
+      .select({ userId: authAccounts.userId, hasPassword: isNotNull(authAccounts.password) })
+      .from(authAccounts)
+      .where(and(inArray(authAccounts.userId, userIds), eq(authAccounts.providerId, "credential"), eq(authAccounts.issuer, "local:credential")));
+    for (const account of accounts) {
+      hasUniquePassword.set(account.userId, !hasUniquePassword.has(account.userId) && account.hasPassword === true);
+    }
+  }
   return Promise.all(
     members.map(async (member) => {
       const reason = await getProtectedMemberReason(req, access, companyId, member, {
@@ -1371,6 +1392,8 @@ async function addCompanyMemberRemovalAccess(
       });
       return {
         ...member,
+        canResetPassword: member.status === "active" && member.principalId !== req.actor.userId &&
+          !instanceAdminUserIds.has(member.principalId) && hasUniquePassword.get(member.principalId) === true,
         removal: {
           canArchive: !reason,
           reason,
@@ -4489,10 +4512,54 @@ export function accessRoutes(
       loadCompanyAccessSummary(req, access, companyId),
     ]);
     res.json({
-      members: await addCompanyMemberRemovalAccess(req, db, access, companyId, members),
+      members: await addCompanyMemberActionAccess(req, db, access, companyId, members),
       access: currentAccess,
     });
   });
+
+  router.post(
+    "/companies/:companyId/members/:memberId/reset-password",
+    validate(resetCompanyMemberPasswordSchema),
+    async (req, res) => {
+      const companyId = String(req.params.companyId);
+      const memberId = String(req.params.memberId);
+      assertCompanyAccess(req, companyId);
+      if (!canResetCompanyMemberPasswords(req)) throw forbidden("需要实例管理员登录后操作");
+      await assertInstanceAdmin(req);
+      if (!isUuidLike(memberId)) throw notFound("组织成员不存在");
+      const actorId = req.actor.userId!;
+
+      await db.transaction(async (tx) => {
+        const [member] = await tx.select().from(companyMemberships).where(and(
+          eq(companyMemberships.companyId, companyId), eq(companyMemberships.id, memberId),
+        )).for("update");
+        if (!member || member.principalType !== "user") throw notFound("组织成员不存在");
+        if (member.status !== "active" || member.principalId === actorId) throw forbidden("该成员不可重置密码");
+        const [administrator] = await tx.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
+          .where(and(eq(instanceUserRoles.userId, member.principalId), eq(instanceUserRoles.role, "instance_admin")));
+        if (administrator) throw forbidden("实例管理员请通过个人设置修改密码");
+        const accounts = await tx.select({
+          id: authAccounts.id, hasPassword: isNotNull(authAccounts.password),
+        }).from(authAccounts).where(and(
+          eq(authAccounts.userId, member.principalId), eq(authAccounts.providerId, "credential"),
+          eq(authAccounts.issuer, "local:credential"),
+        )).limit(2).for("update");
+        if (accounts.length !== 1 || accounts[0].hasPassword !== true) throw conflict("该成员没有唯一的本地密码账号");
+
+        const password = await hashPassword(req.body.credentials.password);
+        await tx.update(authAccounts).set({ password, updatedAt: new Date() })
+          .where(eq(authAccounts.id, accounts[0].id));
+        await tx.delete(authSessions).where(eq(authSessions.userId, member.principalId));
+        await tx.insert(activityLog).values({
+          companyId, actorType: "user", actorId, action: "company_member.password_reset",
+          entityType: "company_membership", entityId: memberId, details: { userId: member.principalId },
+        });
+      });
+
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true });
+    },
+  );
 
   router.get("/companies/:companyId/user-directory", async (req, res) => {
     const companyId = req.params.companyId as string;

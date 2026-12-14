@@ -20,10 +20,10 @@ function fixture(rows: unknown[][]) {
   const db: any = { select: () => { if (!rows.length) throw new Error("Unexpected query"); const result = rows.shift(); const chain: any = { then: (ok: any, no: any) => Promise.resolve(result).then(ok, no) }; for (const name of ["from", "where", "limit", "orderBy", "for"]) chain[name] = () => chain; return chain; }, update: () => ({ set: (data: any) => ({ where: async () => updates.push(data) }) }), insert: () => ({ values: async (data: any) => events.push(data) }) };
   db.transaction = (run: any) => run(db); return { db: db as Db, updates, events };
 }
-async function post(db: Db, path: string, body: unknown) {
+async function post(db: Db, path: string, body: unknown, seat = agent) {
   const app = express(); app.use(express.json()); app.use((req: any, _res, next) => { req.actor = { userId: "admin" }; next(); });
-  app.use(jiraIntakeSyncRoutes(db, async () => agent, async () => agent, platformAuthorization));
-  app.use((e: any, _req: any, res: any, _next: any) => res.status(e.status ?? 500).json({ error: e.message }));
+  app.use(jiraIntakeSyncRoutes(db, async () => seat, async () => seat, platformAuthorization));
+  app.use((e: any, _req: any, res: any, _next: any) => res.status(e.status ?? 500).json({ error: e.message, ...e.details }));
   const server = app.listen(0, "127.0.0.1"); await new Promise<void>(resolve => server.once("listening", resolve));
   try { const response = await realFetch(`http://127.0.0.1:${(server.address() as any).port}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); return { status: response.status, body: await response.json() }; }
   finally { await new Promise<void>((resolve, reject) => server.close(e => e ? reject(e) : resolve())); }
@@ -45,6 +45,20 @@ describe("Jira intake synchronization and bounded machine receipts", () => {
     const response = await post(f.db, `/agents/${seatId}/dsp7-jira-intake/authorize`, { taskId });
     expect(response).toMatchObject({ status: 200, body: { authorized: true } });
     expect(auth.allowed).toHaveBeenCalledWith(f.db, agent, "admin");
+  });
+  it("defers an automatic intake when the bridge has not loaded the dispatch yet", async () => {
+    const automaticSeat = { ...agent, adapterConfig: { ...agent.adapterConfig, dsp7JiraDispatch: { ...rule, autoIntake: true } } };
+    const details = { autoIntake: true, state: "authorized", request: raw, ownerUserId: rule.ownerUserId, jiraAssignee: rule.jiraAssignee, jiraBaseUrl: rule.jiraBaseUrl };
+    const grant = { details };
+    const f = fixture([[task], [], [grant], [grant]]);
+    const response = await post(f.db, `/agents/${seatId}/dsp7-jira-intake/authorize`, { taskId }, automaticSeat);
+    expect(response).toMatchObject({ status: 409, body: { code: "jira_intake_deferred" } });
+    expect(f.updates).toEqual([]);
+  });
+  it("does not defer a manual intake without applicant authorization", async () => {
+    const f = fixture([[task], [], []]);
+    const response = await post(f.db, `/agents/${seatId}/dsp7-jira-intake/authorize`, { taskId });
+    expect(response).toMatchObject({ status: 403, body: { error: "缺少申请人的接入授权" } });
   });
   it("accepts an attributed blocked receipt without granting generic issue writes", async () => {
     const f = fixture([[agent], [task], []]);

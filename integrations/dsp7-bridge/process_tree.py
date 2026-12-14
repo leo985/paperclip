@@ -46,13 +46,37 @@ def kill_job_member(pid):
     k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]; k.OpenProcess.restype = ctypes.c_void_p
     k.IsProcessInJob.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
     k.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]; k.CloseHandle.argtypes = [ctypes.c_void_p]
-    handle = k.OpenProcess(0x0001 | 0x0100, False, pid)
+    process_terminate = 0x0001
+    process_query_limited_information = 0x1000
+    handle = k.OpenProcess(process_terminate | process_query_limited_information, False, pid)
     if not handle: return
     try:
         member = ctypes.c_int()
         if not k.IsProcessInJob(handle, _JOB_HANDLES[0], ctypes.byref(member)): raise BridgeError('无法核对 Job 进程身份')
         if member.value and not k.TerminateProcess(handle, 1): raise BridgeError('无法停止 Job 进程')
     finally: k.CloseHandle(handle)
+
+
+def windows_process_exited(pid):
+    """Observe a specific PID without treating access denied as process exit."""
+    if type(pid) is not int or not 4 < pid <= 0xFFFFFFFF:
+        return False
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    synchronize = 0x00100000
+    error_invalid_parameter = 87
+    wait_object_0 = 0
+    handle = kernel.OpenProcess(synchronize, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == error_invalid_parameter
+    try:
+        return kernel.WaitForSingleObject(handle, 0) == wait_object_0
+    finally:
+        kernel.CloseHandle(handle)
 
 
 class ProcessTree:

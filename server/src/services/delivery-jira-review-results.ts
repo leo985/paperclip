@@ -90,19 +90,27 @@ export async function readDeliveryJiraReviewResults(db: Db, companyId: string, p
     const includesReview = [...batch].some(key => isReview(candidates.get(key)!.type));
     const url = new URL("/rest/api/2/search", origin);
     url.search = new URLSearchParams({
-      jql: `key in (${[...batch].map(key => `"${key}"`).join(",")})`,
+      jql: `key in (${[...batch].map(key => `"${key}"`).join(",")}) ORDER BY key ASC`,
       fields: `status,parent,issuetype,attachment${includesReview ? "," + resultField : ""}`,
       ...(includesReview ? { expand: "names" } : {}),
       startAt: "0",
       maxResults: "50",
     }).toString();
-    const page = await readPage(url, token, signal);
-    if (!Array.isArray(page?.issues) || page.startAt !== 0 || page.total !== batch.size || page.issues.length !== batch.size ||
-        new Set(page.issues.map(issue => issue?.key)).size !== batch.size || page.issues.some(issue => !batch.has(issue?.key)) ||
-        (includesReview && page.names?.[resultField] !== "结果描述")) {
-      throw conflict("Jira 子工单或「结果描述」字段未完整返回");
+    const issues: JiraReviewPage["issues"] = [];
+    const remaining = new Set(batch);
+    while (remaining.size) {
+      url.searchParams.set("startAt", String(issues.length));
+      const page = await readPage(new URL(url), token, signal);
+      if (!Array.isArray(page?.issues) || !page.issues.length || page.startAt !== issues.length
+          || page.total !== batch.size || (includesReview && page.names?.[resultField] !== "结果描述")) {
+        throw conflict("Jira 子工单或「结果描述」字段未完整返回");
+      }
+      for (const issue of page.issues) {
+        if (!remaining.delete(issue?.key)) throw conflict("Jira 子工单未完整返回");
+        issues.push(issue);
+      }
     }
-    for (const issue of page.issues) {
+    for (const issue of issues) {
       const fields = issue.fields;
       const candidate = candidates.get(issue.key);
       if (!fields || !candidate || fields.parent?.key !== candidate.parentKey

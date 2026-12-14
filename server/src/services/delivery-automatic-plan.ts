@@ -1,4 +1,5 @@
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { compileIndependentDeliveryNodes, wireIndependentDeliveryNodes } from "./delivery-independent-nodes.js";
+import { and, desc, ne, eq, inArray, or, sql } from "drizzle-orm";
 import {
   agents,
   analysisExecutions,
@@ -10,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import {
   DELIVERY_STAGE_LABELS,
+  independentDeliveryNodeKey,
   deliveryPriorCompletionSchema,
   type DeliveryAutomaticPlan,
   type DeliveryAutomaticPlanInput,
@@ -17,7 +19,7 @@ import {
   type DeliveryStageRecord,
   type DeliveryWorkflowConfig,
 } from "@paperclipai/shared";
-import { conflict, notFound } from "../errors.js";
+import { conflict, HttpError, notFound } from "../errors.js";
 import {
   assertTemplateReviewer,
   deliveryTemplateSettings,
@@ -26,6 +28,7 @@ import { deliveryChainAdmission } from "./delivery-chain-admission.js";
 import {
   deliveryDigest,
   deliverySeatAuthorizationDigest,
+  publishedAnalysisVersion,
   stageKind,
   stageRole,
   startDeliveryWorkflow,
@@ -35,8 +38,9 @@ import {
   deliverySeatMatchesAssignee,
 } from "./delivery-seat-assignment.js";
 import { MissingJiraPriorEvidence, UnconfirmedJiraReviewResult, readJiraPriorCompletion } from "./delivery-prior-jira.js";
-import { isHistoricalDelivery } from "./delivery-graph.js";
+import { isHistoricalDelivery, pendingDesignReworkTaskIds } from "./delivery-graph.js";
 import {
+  deliveryCompletionReviewer,
   planDeliveryWork,
   wireDeliveryWork,
   type PlannedDeliveryWork,
@@ -54,6 +58,7 @@ export async function buildAutomaticDeliveryPlan(
   db: Db,
   c: string,
   input: DeliveryAutomaticPlanInput,
+  scheduleDependenciesTogether = false,
 ) {
   const [snapshot] = await db
     .select()
@@ -73,7 +78,7 @@ export async function buildAutomaticDeliveryPlan(
   const [existing] = await db.select().from(deliveryWorkflows).where(and(
     eq(deliveryWorkflows.companyId, c),
     eq(deliveryWorkflows.projectId, project.id),
-    eq(deliveryWorkflows.demandNo, snapshot.demandNo),
+    eq(deliveryWorkflows.demandNo, snapshot.demandNo), ne(deliveryWorkflows.state, "cancelled"),
   ));
   const scoped = !!(input.entryScope || input.branchDependencies?.length || input.ignoredParentKeys?.length ||
     input.skipTestCasesParentKeys?.length || existing?.config.entryScope || snapshot.plan.mains.length > 1);
@@ -190,9 +195,10 @@ export async function buildAutomaticDeliveryPlan(
         eq(deliverySnapshots.projectId, project.id),
       ));
       const current = deliveryBranchChildIdentities(snapshot.plan.items, parentKey, skipTestCases);
+      const pendingDesignRework = pendingDesignReworkTaskIds(existing!.stages);
       if (!baseline || [...deliveryBranchChildIdentities(baseline.plan.items, parentKey, skipTestCases)].some(([key, type]) => current.get(key) !== type) ||
         existing!.stages.some(stage => (stage.parentKey === parentKey || impactedParents.includes(stage.parentKey ?? "")) &&
-          (stage.repairReused || stage.automaticRepairGenerated || stage.branchBlocked || stage.review?.decision === "reject" ||
+          (pendingDesignRework.has(stage.taskId) || stage.repairReused || stage.automaticRepairGenerated || stage.branchBlocked || stage.review?.decision === "reject" ||
             (stage.parentKey !== parentKey && isHistoricalDelivery(stage))))) {
         branches.push({
           parentKey, ...testCaseScope, state: "blocked", nodes: [], excluded: [],
@@ -201,7 +207,7 @@ export async function buildAutomaticDeliveryPlan(
         continue;
       }
     }
-    const waiting: DeliveryAutomaticPlan["blockers"] = afterParentKey &&
+    const waiting: DeliveryAutomaticPlan["blockers"] = afterParentKey && !(scheduleDependenciesTogether && !existing) &&
       (!entryConfig || !deliveryBranchVerified(snapshot.plan, entryConfig, existing!.stages, afterParentKey))
       ? [{ code: "branch_dependency_wait", message: "等待前置主工单 " + afterParentKey + " 交付核验" }] : [];
     const belongs = (key: string) => source.items.some(item => item.key === key && item.parentKey === parentKey);
@@ -322,22 +328,12 @@ async function buildBranchPlan(
         desc(analysisExecutions.id),
       )
       .limit(1);
-    if (
-      analysis?.state === "published" &&
-      analysis.publication &&
-      analysis.delivery &&
-      analysis.publication.inputDigest === analysis.delivery.inputDigest &&
-      analysis.publication.handoffDigest === analysis.delivery.handoffDigest
-    ) {
+    const version = analysis && publishedAnalysisVersion(analysis);
+    if (version && analysis.publication) {
       const prior = deliveryPriorCompletionSchema.safeParse({
         stage: "analysis",
         jiraKey: null,
-        version: deliveryDigest({
-          id: analysis.id,
-          revision: analysis.revision,
-          delivery: analysis.delivery,
-          publication: analysis.publication,
-        }),
+        version,
         artifactReferences: [analysis.publication.url],
         reviewReference: analysis.publication.url,
       });
@@ -359,7 +355,7 @@ async function buildBranchPlan(
   const nodes: DeliveryAutomaticPlan["nodes"] = [];
   for (const node of planned) {
     const row = source.items.find((i) => i.key === node.key);
-    const original = previous.find(stage => stage.jiraKey === node.key);
+    const original = previous.find(stage => stage.nodeType !== "extension" && stage.jiraKey === node.key);
     if (original) {
       nodes.push({
         stage: node.stage, jiraKey: node.key, title: row?.title ?? DELIVERY_STAGE_LABELS[node.stage],
@@ -378,6 +374,8 @@ async function buildBranchPlan(
     );
     let verificationNote: string | undefined;
     let testResult: string | undefined;
+    if (node.requirementsReview && row && completedDeliverySource(row.status))
+      blockers.push({code:"prior_evidence",jiraKey:row.key,message:"需求符合性评审须使用待执行的真实评审单以核对当前版本"});
     if (row && completedDeliverySource(row.status)) {
       const count = input.passedTests?.find(
         (t) => t.jiraKey === row.key,
@@ -430,8 +428,8 @@ async function buildBranchPlan(
                 seats,
                 project.id,
                 assignment,
-                stageKind(node.stage),
-                stageRole(node.stage, node.intent),
+                stageKind(node.stage, node.requirementsReview),
+                stageRole(node.stage, node.intent, node.requirementsReview),
               );
       } else
         candidates = seats.filter((s) => {
@@ -456,7 +454,9 @@ async function buildBranchPlan(
             return false;
           }
         });
-      const requested =
+      if (node.requirementsReview) candidates = candidates.filter(s =>
+        (s.adapterConfig.dsp7SeatPresence as {capabilities?: string[]} | undefined)?.capabilities?.includes("requirements-coverage-v1"));
+      const requested = (node.requirementsReview ? node.seatId : undefined) ||
         input.workSeats?.find((s) => s.jiraKey === node.key)?.seatId ||
         config.reviewTasks?.find((s) => s.jiraKey === node.key)?.seatId ||
         (!node.key ? input.analysisSeatId : undefined);
@@ -498,33 +498,12 @@ async function buildBranchPlan(
         const review = config.reviewTasks?.find((t) => t.jiraKey === node.key);
         if (review) review.seatId = node.seatId;
       }
-      if (node.stage === "functional-test" && !input.environmentReference && !missingEnvironmentCheck)
-        blockers.push({
-          code: "environment",
-          jiraKey: node.key ?? undefined,
-          message: "请提供功能测试的环境发布记录链接",
-        });
     } else node.seatId = "";
+    const policy = template.definition.stages[node.stage];
+    const owner = seatOwnerId(seats.find(s => s.id === node.seatId)?.adapterConfig.dsp7Seat as Record<string, unknown>);
+    const { required: completionReview, userId: reviewer } = deliveryCompletionReviewer(node, policy, owner);
     if (!prior) {
-      const policy = template.definition.stages[node.stage];
-      const owner = seatOwnerId(
-        seats.find((s) => s.id === node.seatId)?.adapterConfig
-          .dsp7Seat as Record<string, unknown>,
-      );
-      const reviewer =
-        node.executionMode === "human"
-          ? node.executorUserId ||
-            (node.reviewWorkKeys && policy.review === "specified_user"
-              ? policy.reviewerUserId
-              : owner)
-          : policy.review === "specified_user"
-            ? policy.reviewerUserId
-            : owner;
-      if (
-        node.executionMode === "human" ||
-        (policy.review !== "none" &&
-          (policy.taskSequence !== "work_then_review" || node.reviewWorkKeys))
-      ) {
+      if (completionReview) {
         try {
           if (!reviewer) throw conflict("人工执行或评审缺少组织成员");
           await assertTemplateReviewer(db, c, reviewer);
@@ -569,12 +548,7 @@ async function buildBranchPlan(
       mode: prior ? "reuse" : node.executionMode === "human" ? "human" : "seat",
       seatId: node.seatId,
       startMode: template.definition.stages[node.stage].start,
-      completionReview:
-        node.executionMode === "human" ||
-        (template.definition.stages[node.stage].review !== "none" &&
-          (template.definition.stages[node.stage].taskSequence !==
-            "work_then_review" ||
-            !!node.reviewWorkKeys)),
+      completionReview: !prior && completionReview,
       evidenceVersion: priorVersions[`${node.stage}:${node.key}`],
       verificationNote,
       passedTests: prior?.passedTests,
@@ -595,26 +569,48 @@ async function buildBranchPlan(
         ...n,
         taskId: String(index),
         jiraKey: n.key,
+        parentKey: n.key ? source.items.find(item => item.key === n.key)?.parentKey ?? undefined : undefined,
         dependsOn: [],
       }) as unknown as DeliveryStageRecord,
   );
   wireDeliveryWork(records, template.definition, sharedAnalysis ? ["analysis"] : []);
+  const extensionByKey = new Map<string, DeliveryAutomaticPlan["nodes"][number]>();
+  try {
+    const independent = compileIndependentDeliveryNodes(records, template.definition.independentNodes ?? []);
+    for (const entry of independent) {
+      await assertTemplateReviewer(db, c, entry.definition.assigneeUserId, { requiresWriteAccess: true });
+      const original = previous.find(stage => stage.independentNode &&
+        independentDeliveryNodeKey(stage.parentKey, stage.independentNode.nodeKey) === entry.key);
+      extensionByKey.set(entry.key, {
+        extensionNodeKey: entry.key, jiraKey: null, stage: entry.definition.beforeStage,
+        title: entry.definition.title, executor: entry.definition.assigneeUserId,
+        mode: original?.state === "done" ? "reuse" : "human",
+        dependsOn: entry.dependsOn.map(id => nodes[Number(id)]?.jiraKey ?? "analysis"),
+        seatId: "", startMode: "automatic", completionReview: false, seatChoices: [],
+      });
+    }
+    wireIndependentDeliveryNodes(independent, new Map(independent.map(entry => [entry.key, entry.key])));
+  } catch (error) {
+    if (!(error instanceof HttpError) || error.status !== 409) throw error;
+    blockers.push({ code: "independent_node", message: error.message });
+  }
+  const planNodeForId = (id: string) => extensionByKey.get(id) ?? nodes[Number(id)];
   for (const [index, node] of nodes.entries()) {
     node.dependsOn = (records[index].dependsOn ?? []).map(
-      (id) => nodes[Number(id)]?.jiraKey ?? "analysis",
+      (id) => planNodeForId(id)?.extensionNodeKey ?? planNodeForId(id)?.jiraKey ?? "analysis",
     );
-    if (!previous.some(stage => stage.jiraKey === node.jiraKey) && node.mode === "reuse") {
+    if (!previous.some(stage => stage.nodeType !== "extension" && stage.jiraKey === node.jiraKey) && node.mode === "reuse") {
       const dependencies = records[index].dependsOn ?? [];
       const historicalVerification = node.jiraKey && config.historicalVerifications?.[node.jiraKey];
       if (!historicalVerification && dependencies.some(id =>
-        id === "analysis" ? sharedAnalysis?.state !== "done" : nodes[Number(id)].mode !== "reuse"
+        id === "analysis" ? sharedAnalysis?.state !== "done" : planNodeForId(id)?.mode !== "reuse"
       )) {
         blockers.push({
           code: "prior_dependency",
           jiraKey: node.jiraKey ?? undefined,
           message: (node.jiraKey ?? "需求分析") + " 已完成但前置节点尚未完成，须先核对来源与成果一致性",
         });
-      } else if (!node.verificationNote && dependencies.some(id => nodes[Number(id)]?.verificationNote)) {
+      } else if (!node.verificationNote && dependencies.some(id => planNodeForId(id)?.verificationNote)) {
         node.verificationNote = "前置节点核验后复核已有交付";
         node.executor = "等待前置核验";
       }
@@ -637,19 +633,26 @@ async function buildBranchPlan(
         message: "Agent 评审须匹配不同于被审工作单的独立席位",
       });
   }
+  if (extensionByKey.size) {
+    const position = nodes.findIndex(node => node.stage === "coding");
+    nodes.splice(position, 0, ...extensionByKey.values());
+  }
   if (previous.length) {
-    const before = new Map(previous.map(stage => [stage.jiraKey, stage]));
-    const keyForId = new Map(existing?.stages.map(stage => [stage.taskId, stage.jiraKey ?? "analysis"]));
+    const savedKey = (stage: DeliveryStageRecord) => stage.independentNode
+      ? independentDeliveryNodeKey(stage.parentKey, stage.independentNode.nodeKey) : stage.jiraKey ?? "analysis";
+    const before = new Map(previous.map(stage => [savedKey(stage), stage]));
+    const keyForId = new Map(existing?.stages.map(stage => [stage.taskId, savedKey(stage)]));
     const affected = new Set<string>();
     for (const node of nodes) {
-      const old = before.get(node.jiraKey);
+      const nodeKey = node.extensionNodeKey ?? node.jiraKey ?? "analysis";
+      const old = before.get(nodeKey);
       if (!old) continue;
       const oldInputs = (old.dependsOn ?? []).map(id => keyForId.get(id))
         // Explicit cross-main dependencies are kept separately in the plan.
-        .filter(key => key === "analysis" || before.has(key ?? null));
+        .filter(key => key === "analysis" || before.has(key ?? ""));
       if (deliveryDigest(oldInputs) === deliveryDigest(node.dependsOn) && !node.dependsOn.some(key => affected.has(key))) continue;
       node.revalidate = true;
-      affected.add(node.jiraKey!);
+      affected.add(nodeKey);
       if (isHistoricalDelivery(old))
         blockers.push({ code: "prior_scope", jiraKey: node.jiraKey!, message: node.jiraKey + " 的历史交付受影响，请先在正式来源核对适用范围" });
     }
@@ -704,6 +707,7 @@ export async function startAutomaticDeliveryWorkflow(
   c: string,
   actor: string,
   input: DeliveryAutomaticStartInput,
+  fromPublication?: { version: string; savedPlanDigest: string | null },
 ) {
   const inputDigest = deliveryDigest({
     plan: input.plan,
@@ -728,8 +732,12 @@ export async function startAutomaticDeliveryWorkflow(
       throw conflict("请求编号已用于其他启动配置");
     return same;
   }
-  const built = await buildAutomaticDeliveryPlan(db, c, input.plan);
+  const built = await buildAutomaticDeliveryPlan(db, c, input.plan, !!fromPublication);
   const { plan, sourceDigest } = built;
+  if (fromPublication && (built.existing || !("branchPlans" in built) ||
+    !input.parentKeys?.length || input.parentKeys.some(key =>
+      built.branchPlans?.get(key)?.priorVersions["analysis:null"] !== fromPublication.version)))
+    throw conflict("分析版本或交付链状态已变化，请核对最新条目");
   if (plan.digest !== input.expectedDigest)
     throw conflict("来源、席位或交付计划已变化，请重新生成并确认计划");
   if ("branchPlans" in built && built.branchPlans) {
@@ -758,6 +766,7 @@ export async function startAutomaticDeliveryWorkflow(
       previousIgnored: built.scope?.ignoredParentKeys,
       ignoredParentKeys: built.newlyIgnored,
       jiraOrigin: built.sourceOrigin,
+      publication: fromPublication,
       branches: keys.map((key, index) => {
         const branch = plan.branches!.find(candidate => candidate.parentKey === key)!;
         return { key, config: plans[index].config, excluded: branch.excluded,

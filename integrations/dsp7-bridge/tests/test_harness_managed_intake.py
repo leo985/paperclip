@@ -44,7 +44,7 @@ class HarnessManagedIntakeTests(unittest.TestCase):
             raise AssertionError((method, path))
         b = SimpleNamespace(cfg={'database': str(self.root / 'bridge.sqlite3'), 'web_jira_intake_enabled': True,
                                  'company_id': 'company', 'agent_id': 'seat'},
-                            db=self.db, root=self.root, pc=SimpleNamespace(request=api),
+                            platform_dispatches={}, db=self.db, root=self.root, pc=SimpleNamespace(request=api),
                             jira_issue=Mock(return_value=self.issue), register=Mock(),
                             pilot=Mock(return_value={'details': {}}))
         with patch('seats.identity', return_value={'seat_id': 'seat', 'machine_id': 'machine'}), \
@@ -78,13 +78,36 @@ class HarnessManagedIntakeTests(unittest.TestCase):
         self.assertNotIn('source_repo', details)
         self.assertNotIn('source_workspace_id', details)
 
+    def test_config_reload_after_dispatch_poll_keeps_the_intake_on_the_automatic_path(self):
+        from jira_dispatch import tick
+        request = {'version': 4, 'status_source': 'seat_rule', 'seat_id': 'seat',
+                   'jira_key': 'TEST-1', 'project_id': self.project}
+        task = {'id': 'task', 'status': 'backlog', 'projectId': self.project,
+                'description': '<!-- DSP7-JIRA-INTAKE ' + json.dumps(request) + ' -->'}
+        cfg = {'database': str(self.root / 'bridge.sqlite3'), 'web_jira_intake_enabled': True,
+               'company_id': 'company', 'agent_id': 'seat'}
+        b = SimpleNamespace(cfg=cfg.copy(), db=self.db, pc=SimpleNamespace(request=Mock(return_value=[task])))
+        api = Mock()
+        api.request.return_value = {'tasks': [{'taskId': 'task', 'authorizationId': 'grant'}]}
+        with patch('jira_dispatch.rule_for'), patch('jira_dispatch.identity'), patch('jira_dispatch.seat_api', return_value=api):
+            tick(b)
+        b.cfg = cfg.copy()  # Seat heartbeat can reload the persisted configuration here.
+        api.reset_mock()
+        with patch('seats.identity', return_value={'seat_id': 'seat'}), patch('seats.verify_runtime'), \
+             patch('seats.seat_api', return_value=api), \
+             patch('jira_dispatch.verify', side_effect=JiraIntakeDeferred('Jira temporarily unavailable')) as verify:
+            jira_intake.process_requests(b)
+        verify.assert_called_once_with(b, 'task', start=True)
+        api.request.assert_not_called()
+
     def test_deferred_and_transient_checks_leave_intake_in_the_queue(self):
         request = {'version': 4, 'status_source': 'seat_rule', 'seat_id': 'seat',
                    'jira_key': 'TEST-1', 'project_id': self.project}
         task = {'id': 'task', 'status': 'backlog',
                 'description': '<!-- DSP7-JIRA-INTAKE ' + json.dumps(request) + ' -->'}
         b = SimpleNamespace(cfg={'database': str(self.root / 'bridge.sqlite3'), 'web_jira_intake_enabled': True,
-                                 'company_id': 'company', 'agent_id': 'seat', '_platform_dispatches': {'task': 'grant'}},
+                                 'company_id': 'company', 'agent_id': 'seat'},
+                            platform_dispatches={'task': 'grant'},
                             db=self.db, pc=SimpleNamespace(request=Mock(return_value=[task])))
         for error in (JiraIntakeDeferred('席位已暂停接单'), TransientApiError('API HTTP 503')):
             with self.subTest(error=type(error).__name__), \

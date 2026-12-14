@@ -1,5 +1,5 @@
 import { api } from "./client";
-import type { AnalysisExecution, AnalysisDecision, AnalysisPendingAction, AnalysisQingzhouOptions, AnalysisTaskDetail } from "@paperclipai/shared";
+import type { AnalysisExecution, AnalysisDecision, AnalysisPendingAction, AnalysisQingzhouOptions, AnalysisTaskDetail, AnalysisTaskStatus } from "@paperclipai/shared";
 export type AnalysisDetail = AnalysisTaskDetail;
 const base = (c: string) => `/companies/${c}/analysis-executions`;
 export const analysisApi = {
@@ -23,8 +23,10 @@ export const analysisApi = {
     >(base(c) + "/seats"),
   detail: (c: string, id: string) =>
     api.get<AnalysisDetail>(base(c) + "/" + id),
-  forTask: (c: string, id: string) =>
-    api.get<{ analysis: AnalysisDetail | null }>(base(c) + "/by-task/" + encodeURIComponent(id)),
+  statusForTask: (c: string, id: string) =>
+    api.get<{ analysis: AnalysisTaskStatus | null }>(base(c) + "/by-task/" + encodeURIComponent(id) + "/status"),
+  forTask: (c: string, id: string, decisionId?: string | null) =>
+    api.get<{ analysis: AnalysisDetail | null }>(base(c) + "/by-task/" + encodeURIComponent(id) + (decisionId ? "?decisionId=" + encodeURIComponent(decisionId) : "")),
   create: (c: string, input: unknown) =>
     api.post<AnalysisExecution>(base(c), input),
   dispatch: (c: string, id: string, requestId: string) =>

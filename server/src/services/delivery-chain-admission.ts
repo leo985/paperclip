@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, ne, eq } from "drizzle-orm";
 import { analysisExecutions, deliveryWorkflows, type Db, type deliverySnapshots } from "@paperclipai/db";
 import { DELIVERY_ENTRY_CHECKS, DELIVERY_STAGES, matchesDeliveryWorkType, type DeliveryAdmission, type DeliveryChainAdmission, type DeliveryPlan, type DeliveryTemplateSnapshot } from "@paperclipai/shared";
 import { deliveryAdmission, latestDeliverySnapshots } from "./delivery-admission.js";
@@ -31,7 +31,7 @@ export async function deliveryChainAdmission(db: Db, snapshot: typeof deliverySn
   analysis?: Pick<typeof analysisExecutions.$inferSelect, "state"> | null;
   latestSnapshotIds?: ReadonlySet<string>;
 } = {}): Promise<DeliveryChainAdmission> {
-  const flow = context.flow !== undefined ? context.flow : (await db.select().from(deliveryWorkflows).where(and(eq(deliveryWorkflows.companyId, snapshot.companyId), eq(deliveryWorkflows.projectId, snapshot.projectId), eq(deliveryWorkflows.demandNo, snapshot.demandNo))).limit(1))[0];
+  const flow = context.flow !== undefined ? context.flow : (await db.select().from(deliveryWorkflows).where(and(eq(deliveryWorkflows.companyId, snapshot.companyId), eq(deliveryWorkflows.projectId, snapshot.projectId), eq(deliveryWorkflows.demandNo, snapshot.demandNo), ne(deliveryWorkflows.state, "cancelled"))).limit(1))[0];
   if (flow) {
     const template = flow.config.template ?? null;
     return { state: "admitted", ready: true, template, startStage: template ? DELIVERY_STAGES.find(stage => template.definition.stages[stage].enabled) ?? null : null, checks: [], reasons: ["条目已进入交付链；后续阶段条件与阻塞在对应阶段核验"] };

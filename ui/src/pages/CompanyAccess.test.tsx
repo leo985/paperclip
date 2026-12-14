@@ -9,6 +9,7 @@ import { CompanyAccess, CompanyAccessLegacyRoute } from "./CompanyAccess";
 const listMembersMock = vi.hoisted(() => vi.fn());
 const listJoinRequestsMock = vi.hoisted(() => vi.fn());
 const updateMemberMock = vi.hoisted(() => vi.fn());
+const resetMemberPasswordMock = vi.hoisted(() => vi.fn());
 const archiveMemberMock = vi.hoisted(() => vi.fn());
 const listAgentsMock = vi.hoisted(() => vi.fn());
 const listIssuesMock = vi.hoisted(() => vi.fn());
@@ -23,6 +24,8 @@ vi.mock("@/api/access", () => ({
     listJoinRequests: (companyId: string, status: string) => listJoinRequestsMock(companyId, status),
     updateMember: (companyId: string, memberId: string, input: unknown) =>
       updateMemberMock(companyId, memberId, input),
+    resetMemberPassword: (companyId: string, memberId: string, password: string) =>
+      resetMemberPasswordMock(companyId, memberId, password),
     updateMemberPermissions: vi.fn(),
     updateMemberAccess: vi.fn(),
     archiveMember: (companyId: string, memberId: string, input: unknown) =>
@@ -137,6 +140,7 @@ describe("CompanyAccess", () => {
           principalId: "user-2",
           status: "active",
           membershipRole: "operator",
+          canResetPassword: true,
           createdAt: "2026-04-10T00:00:00.000Z",
           updatedAt: "2026-04-10T00:00:00.000Z",
           user: {
@@ -215,6 +219,33 @@ describe("CompanyAccess", () => {
     container.remove();
     document.body.innerHTML = "";
     vi.clearAllMocks();
+  });
+
+  it("shows password reset only for eligible members and checks the second password", async () => {
+    resetMemberPasswordMock.mockResolvedValue({ ok: true });
+    const root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><CompanyAccess /></QueryClientProvider>);
+    });
+    await flushReact();
+    const buttons = [...container.querySelectorAll("button")].filter(button => button.textContent === "重置密码");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].closest("tr")?.textContent).toContain("Board User");
+    await act(async () => buttons[0].click());
+    const form = document.querySelector<HTMLFormElement>('[role="dialog"] form')!;
+    form.querySelector<HTMLInputElement>('[name="password"]')!.value = "fixture-new-password";
+    const confirmation = form.querySelector<HTMLInputElement>('[name="confirmation"]')!;
+    confirmation.value = "different-fixture-password";
+    const submit = () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await act(async () => { submit(); });
+    expect(form.textContent).toContain("两次输入的密码不一致");
+    expect(resetMemberPasswordMock).not.toHaveBeenCalled();
+    confirmation.value = "fixture-new-password";
+    await act(async () => { submit(); });
+    expect(resetMemberPasswordMock).toHaveBeenCalledWith("company-1", "member-2", "fixture-new-password");
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => root.unmount());
   });
 
   it("renders a compact member table without redundant explanatory copy", async () => {

@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { WorkbenchActionCard } from "@/pages/Workbench";
+import { WorkbenchActionCard } from "@/components/WorkbenchActionCard";
 
 const meta: Meta<typeof WorkbenchActionCard> = {
   title: "Delivery/Workbench Action",

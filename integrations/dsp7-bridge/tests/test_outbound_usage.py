@@ -41,6 +41,22 @@ class OutboundUsageTest(unittest.TestCase):
             self.assertEqual(result['exitCode'],1);self.assertNotIn('usage',result)
 
 class ReceiptOutboxTest(unittest.TestCase):
+    def test_failed_windows_acl_probe_retains_receipt_without_reading_credentials(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run = root/'outbound'/str(uuid.uuid4())
+            run.mkdir(parents=True)
+            path = run/'usage-receipt.json'
+            original = {'runId':run.name, 'lease':'lease', 'model':'model', 'usage':{}}
+            path.write_text(json.dumps(original))
+            bridge = SimpleNamespace(cfg={'database':str(root/'bridge.db'),'agent_id':'seat','seat_credential_file':str(root/'credential')})
+            for failure in [subprocess.CalledProcessError(1, 'powershell'), RuntimeError('ACL timeout')]:
+                with patch('outbound.identity',return_value={}), patch('seats.identity',return_value={}), patch('seats.credential_private',side_effect=failure), patch('seats.read_json') as credentials:
+                    flush_exit_receipts(bridge)
+                    credentials.assert_not_called()
+                self.assertEqual(json.loads(path.read_text()), original)
+
     def test_checkpoints_are_cumulative_immutable_and_ignore_missing_or_regressing_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
@@ -56,6 +72,28 @@ class ReceiptOutboxTest(unittest.TestCase):
                 self.assertEqual(collect_usage_checkpoint(folder,'run','lease','cwd',sequence,previous)[0],1)
             files=list((folder/'usage-checkpoints').glob('*.json'));self.assertEqual(len(files),1)
             self.assertEqual(json.loads(files[0].read_text())['usage']['inputTokens'],100)
+
+    def test_new_tree_proof_precedes_unrelated_usage_backlog(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run_id = str(uuid.uuid4())
+            folder = root/'outbound'/run_id
+            folder.mkdir(parents=True)
+            proof = {'isolation': 'windows-job'}
+            exit_file = folder/'exit-receipt.json'
+            exit_file.write_text(json.dumps({'runId':run_id,'lease':'lease','treeProof':proof}))
+            usage = folder/'usage-receipt.json'
+            usage.write_text(json.dumps({'runId':run_id,'lease':'lease','model':'claude','usage':{}}))
+            bridge = SimpleNamespace(cfg={'database':str(root/'bridge.db'),'agent_id':'seat'})
+            api = Mock()
+            api.request.side_effect = [{'received': True, 'executionStopVerified': True}, BridgeError('offline')]
+            with patch('outbound.identity',return_value={}), patch('outbound.seat_api',return_value=api):
+                flush_exit_receipts(bridge, just_exited=folder)
+            first = api.request.call_args_list[0]
+            self.assertTrue(first.args[1].endswith('/stopped'))
+            self.assertEqual(first.args[2]['treeProof'],proof)
+            self.assertFalse(exit_file.exists())
+            self.assertTrue(usage.exists())
 
     def test_only_explicit_acknowledgement_removes_receipts(self):
         with tempfile.TemporaryDirectory() as temp:

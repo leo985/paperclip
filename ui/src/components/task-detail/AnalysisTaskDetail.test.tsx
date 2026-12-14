@@ -122,7 +122,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   access.canManage = true;
 });
-async function mount(detail = fixture()) {
+async function mount(detail = fixture(), decisionId?: string) {
   const node = document.createElement("div");
   document.body.append(node);
   const root = createRoot(node),
@@ -133,6 +133,7 @@ async function mount(detail = fixture()) {
         <QueryClientProvider client={cache}>
           <AnalysisTaskDetail
             detail={value}
+            decisionId={decisionId}
             listHref="/DSP/analysis-executions?projectId=project&page=2"
             platformDeliverables={<p>平台附件与成果</p>}
           />
@@ -160,6 +161,37 @@ function type(node: Element, value: string) {
   node.dispatchEvent(new Event("input", { bubbles: true }));
 }
 describe("analysis in the unified task detail", () => {
+  it("opens only the linked question and shows saved, delivered and subsequent run evidence separately", async () => {
+    const detail = fixture();
+    detail.run!.status = "running";
+    detail.execution.state = "waiting";
+    const question = detail.decisions[0];
+    detail.decisions.push({ ...question, id: "second", key: "Q2" });
+    const { node, render } = await mount(detail, question.id);
+    expect(node.querySelectorAll("textarea")).toHaveLength(1);
+    expect(node.querySelector('a[href*="decisionId=second"]')).toBeTruthy();
+    question.status = "answered";
+    question.answer = "沿用当前规则";
+    await render();
+    expect(node.querySelector("textarea")).toBeNull();
+    expect(node.textContent).toContain("答复已保存，等待席位领取");
+    question.status = "delivered";
+    question.ackedAt = "2026-11-23T01:00:00Z";
+    await render();
+    expect(node.textContent).not.toContain("已上报继续执行");
+    detail.execution.state = "running";
+    detail.execution.updatedAt = "2026-11-23T01:00:01Z";
+    await render();
+    expect(node.textContent).toContain("已上报继续执行");
+  });
+  it("makes an open question from a replaced run read only", async () => {
+    const detail = fixture();
+    detail.execution.activeRunId = "replacement";
+    detail.run = { id: "replacement", status: "running", error: null };
+    const { node } = await mount(detail, detail.decisions[0].id);
+    expect(node.querySelector("textarea")).toBeNull();
+    expect(node.textContent).toContain("所属运行已结束或已更换");
+  });
   it("preserves snapshot, errors, questions, revision and records within the shared sections", async () => {
     const dispatch = vi.spyOn(analysisApi, "dispatch");
     const { node } = await mount();

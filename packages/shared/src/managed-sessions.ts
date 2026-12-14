@@ -39,6 +39,10 @@ export interface ManagedContent {
   manifest: ManagedManifest; complete: boolean;
 }
 export interface ManagedTimelineEvent { id: string; eventType: string; occurredAt: string; observedAt: string; payload: Record<string, unknown>; }
+/** Older collectors reported Claude's optional session title as a coverage gap. */
+export function isLegacyClaudeTitleCoverage(event: Pick<ManagedTimelineEvent, "eventType" | "payload">): boolean {
+  return event.eventType === "coverage" && event.payload.reason === "未支持的来源记录类型：custom-title";
+}
 export interface ManagedSessionDetail {
   quality:{observedAt:string;windowDays:number;defects:Array<{key:string;createdAt:string;severity:string}>;source:string}|null;
   health:string; session: ManagedSession; streams: Array<{ streamId: string; ackSequence: number }>;

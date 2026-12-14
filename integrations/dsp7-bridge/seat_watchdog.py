@@ -136,6 +136,10 @@ def check(directory, now=None):
             else:
                 cfg = read_json(config)
                 result = probe(config, cfg, settings, now)
+                if sys.platform == 'win32' and result['condition'] == 'upgrading':
+                    marker = read_json(runtime / 'upgrade-in-progress.json')
+                    if marker.get('windowsTransaction') and marker.get('agentId') == cfg.get('agent_id'):
+                        result['action'] = 'restore_windows_update'
                 if result['condition'] in ('service_stopped', 'heartbeat_stale'):
                     try:
                         previous = read_json(directory / 'attempt.json')
@@ -165,13 +169,28 @@ def main():
     directory = Path(__file__).resolve().parent
     try:
         result = check(directory)
+        if result.get('action') == 'restore_windows_update':
+            settings = read_json(directory / 'settings.json')
+            config = Path(settings['config'])
+            cfg = read_json(config)
+            marker = Path(cfg['database']).parent / 'upgrade-in-progress.json'
+            if marker.is_file():
+                bundle = Path(read_json(marker)['newBridge'])
+                library = Path.home() / '.local/share/paperclip/bridge'
+                if bundle.parent != library or bundle.resolve(strict=True) != bundle:
+                    raise ValueError('Invalid recovery package path')
+                subprocess.run([settings['python'], str(bundle / 'windows_seat_update.py'), str(config)],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=240)
         updater = directory / 'remote_upgrade.py'
-        if updater.is_file() and result.get('condition') in ('healthy', 'starting', 'upgrading'):
+        if updater.is_file():
             import importlib.util
             spec = importlib.util.spec_from_file_location('paperclip_seat_remote_upgrade', updater)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
-            module.check(directory)
+            if result.get('condition') in ('healthy', 'starting', 'upgrading'):
+                module.check(directory)
+            elif retry_pending := getattr(module, 'retry_pending', None):
+                retry_pending(directory)
     except (OSError, ValueError, KeyError, TypeError) as error:
         # No credentials, HTTP bodies or arbitrary exception text in logs.
         write_json(directory / 'status.json', {'condition': 'check_failed', 'error_type': type(error).__name__})

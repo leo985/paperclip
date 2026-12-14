@@ -5,15 +5,33 @@ import shlex
 import subprocess
 import sys
 
+def prepare_windows_launcher(root):
+    from platform_support import private_directory
+    from seat_profiles import windows_task_root
+    import tempfile
+    directory = private_directory(windows_task_root())
+    target = directory / 'launcher.py'
+    payload = (root / 'windows_seat_launcher.py').read_bytes()
+    if target.is_file() and target.read_bytes() == payload:
+        return
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
+        stream.write(payload)
+        temporary = Path(stream.name)
+    try:
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def install_windows_service(root, executable=None, run_powershell=None):
     """Start an existing matching task without requiring permission to rewrite it."""
     import json
     from platform_support import powershell
-    from seat_profiles import service_suffix,windows_watch_arguments
+    from seat_profiles import service_suffix, windows_task_arguments, windows_task_root
     run_powershell=run_powershell or powershell
     python=Path(executable or sys.executable).with_name('pythonw.exe')
     if not python.is_file():raise RuntimeError('Python 安装缺少 pythonw.exe；请修复 Python 安装')
-    env=dict(os.environ,PAPERCLIP_WATCH_PYTHON=str(python),PAPERCLIP_WATCH_SCRIPT=str(root/'watch_windows.py'),PAPERCLIP_WATCH_ROOT=str(root),PAPERCLIP_TASK_SUFFIX=service_suffix(),PAPERCLIP_WATCH_ARGUMENTS=windows_watch_arguments(root))
+    env=dict(os.environ, PAPERCLIP_WATCH_PYTHON=str(python), PAPERCLIP_WATCH_ROOT=str(windows_task_root()), PAPERCLIP_TASK_SUFFIX=service_suffix(), PAPERCLIP_WATCH_ARGUMENTS=windows_task_arguments())
     lookup="""$ErrorActionPreference='Stop';
 $user=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
 $name='Zhiyan-Seat-Bridge-'+$user+$env:PAPERCLIP_TASK_SUFFIX;
@@ -23,7 +41,7 @@ function Is-CurrentUser($value){if($value -eq $user){return $true};try{return ([
 $matches=$false;
 if($existing){
 $logon=@($existing.Triggers | Where-Object {$_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $_.Enabled -ne $false -and (Is-CurrentUser $_.UserId)}).Count -gt 0;
-$matches=@($existing.Actions).Count -eq 1 -and $existing.Actions.Execute -eq $env:PAPERCLIP_WATCH_PYTHON -and $existing.Actions.Arguments -eq $argument -and $existing.Actions.WorkingDirectory -eq $env:PAPERCLIP_WATCH_ROOT -and (Is-CurrentUser $existing.Principal.UserId) -and $logon;
+$matches=$existing.Principal.RunLevel -eq 'Limited' -and $existing.Principal.LogonType -eq 'Interactive' -and @($existing.Actions).Count -eq 1 -and $existing.Actions.Execute -eq $env:PAPERCLIP_WATCH_PYTHON -and $existing.Actions.Arguments -eq $argument -and $existing.Actions.WorkingDirectory -eq $env:PAPERCLIP_WATCH_ROOT -and (Is-CurrentUser $existing.Principal.UserId) -and $logon;
 };
 """
     result=run_powershell(lookup+"@{exists=[bool]$existing;matches=[bool]$matches;enabled=[bool]($existing -and $existing.Settings.Enabled);running=[bool]($existing -and $existing.State -eq 'Running')}|ConvertTo-Json -Compress",env=env)
@@ -56,6 +74,7 @@ def main():
     if sys.platform=='darwin':
         subprocess.run([sys.executable,str(root/'install_launchagent.py')],check=True)
     elif sys.platform=='win32':
+        prepare_windows_launcher(root)
         install_windows_service(root)
     elif sys.platform=='linux':
         from seat_profiles import config_path,service_suffix

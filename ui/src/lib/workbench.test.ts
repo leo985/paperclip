@@ -13,6 +13,18 @@ function project(extra: Partial<Parameters<typeof workbenchActions>[0]> = {}) {
 }
 
 describe("workbench responsibilities and action identity", () => {
+  it("shows automatic delivery blockers in the organization queue for the matching project", () => {
+    const delivery = {
+      actions: [],
+      managedTaskIds: [],
+      analysisStartBlockers: [{ taskId: "a", projectId: "p", title: "需求分析", reason: "缺少 Jira 设计单", createdAt: "2026-12-13" }],
+    };
+    expect(project({ delivery })).toEqual([]);
+    expect(project({ delivery, scope: "company", projectId: "other" })).toEqual([]);
+    expect(project({ delivery, scope: "company", projectId: "p" })).toEqual([
+      expect.objectContaining({ kind: "recovery", taskId: "a", href: "/issues/a", reason: "缺少 Jira 设计单" }),
+    ]);
+  });
   it("defaults to personal actions and restricts administrator tabs and stored scope", () => {
     expect(workbenchTab(new URLSearchParams(), true)).toBe("pending");
     expect(workbenchTab(new URLSearchParams("scope=company"), true)).toBe("organization");
@@ -31,7 +43,7 @@ describe("workbench responsibilities and action identity", () => {
   it("counts multiple questions independently but deduplicates the same current question", () => {
     const actions = project({ analysis: [decision, { ...decision, id: "duplicate" }, { ...decision, id: "review", key: "P3-review", kind: "review" }] });
     expect(actions).toHaveLength(2); expect(actions.map(action => action.actionLabel)).toEqual(["回答业务问题", "评审分析结果"]);
-    expect(actions[0].href).toBe("/issues/a");
+    expect(actions[0].href).toBe("/issues/a?decisionId=decision");
   });
   it("does not make another person's analysis into the administrator's personal todo", () => {
     expect(project({ analysis: [{ ...decision, ownerUserId: "other" }] })).toHaveLength(0);

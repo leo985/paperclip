@@ -27,6 +27,9 @@ interface TaskMessageScrollerProps {
   /** Value that changes whenever content that could grow the thread updates. */
   contentKey: unknown;
   className?: string;
+  label?: string;
+  onReachStart?: () => void;
+  onFollowChange?: (following: boolean) => void;
 }
 
 /**
@@ -45,7 +48,7 @@ interface TaskMessageScrollerProps {
  * the glide cancels it and treats the user as unpinned. Content-driven follow
  * while pinned stays instant, so no reflow/jump happens during streaming.
  */
-export function TaskMessageScroller({ children, contentKey, className }: TaskMessageScrollerProps) {
+export function TaskMessageScroller({ children, contentKey, className, label, onReachStart, onFollowChange }: TaskMessageScrollerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const navigation = useTaskChatScrollNavigation();
   const initialPositionApplied = useRef(false);
@@ -128,6 +131,8 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
   const reconcileContent = useCallback(() => {
     const el = ref.current;
     if (!el) return;
+    // Hidden tab panels have no layout. Keep the visible row anchor until they reopen.
+    if (el.closest("[hidden]")) return;
     // Clicking latest is an explicit follow intent. If content or the composer
     // changes during its glide, finish at the new bottom instead of restoring
     // the old reading anchor and cancelling the browser's smooth scroll.
@@ -145,6 +150,7 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
   }, [rememberAnchor, scrollToBottom, hidePill]);
 
   const handleScroll = useCallback(() => {
+    if (ref.current?.closest("[hidden]")) return;
     rememberAnchor();
     showScrollbarWhileScrolling();
     // A growing composer shrinks this viewport. Some browsers dispatch the
@@ -166,12 +172,16 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
       }
       return;
     }
+    onFollowChange?.(pinned);
+    if (!pinned && ref.current && ref.current.scrollTop <= PIN_THRESHOLD_PX) onReachStart?.();
     pinnedRef.current = pinned;
     if (pinned) hidePill();
     else showPill();
   }, [
     rememberAnchor,
     followViewportResize,
+    onReachStart,
+    onFollowChange,
     isPinned,
     hidePill,
     showPill,
@@ -187,6 +197,7 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
       hidePill();
       return;
     }
+    onFollowChange?.(true);
     easingRef.current = true;
     if (typeof el.scrollTo === "function" && !motionDisabled()) {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
@@ -197,7 +208,7 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
       pinnedRef.current = true;
       hidePill();
     }
-  }, [isPinned, hidePill]);
+  }, [isPinned, hidePill, onFollowChange]);
 
   // A user gesture during the smooth glide cancels the re-follow: stop
   // treating scroll events as easing and consider the user unpinned.
@@ -262,6 +273,9 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
   return (
     <div className="relative min-h-0 flex-1">
       <div
+        aria-label={label}
+        role={label ? "region" : undefined}
+        tabIndex={label ? 0 : undefined}
         ref={ref}
         onScroll={handleScroll}
         // Keep the viewport tied to the flex-sized wrapper vertically —

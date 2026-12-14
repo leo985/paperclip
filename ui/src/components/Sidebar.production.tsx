@@ -58,7 +58,7 @@ function LegacySidebar() {
   const [workOpen, setWorkOpen] = useState(true);
   const [companyOpen, setCompanyOpen] = useState(true);
   const { selectedCompanyId, selectedCompany } = useCompany();
-  const { collapsed, peeking } = useSidebar();
+  const { isMobile, collapsed, peeking } = useSidebar();
   const rail = collapsed && !peeking;
   const inboxBadge = useInboxBadge(selectedCompanyId);
   const { data: experimentalSettings } = useQuery({
@@ -160,7 +160,7 @@ function LegacySidebar() {
               collapsed rail, where the old header icon was dropped entirely.
               Cmd/Ctrl+K remains the keyboard path (command palette). */}
           <SidebarNavItem to="/search" label={uiText("Search")} icon={Search} />
-          <SidebarNavItem to="/dashboard" label={uiText("Dashboard")} icon={LayoutDashboard} liveCount={liveRunCount} />
+          <SidebarNavItem to={isMobile ? "/m" : "/dashboard"} label={uiText("Dashboard")} icon={LayoutDashboard} liveCount={liveRunCount} />
           <SidebarNavItem
             to="/inbox"
             label={uiText("Inbox")}

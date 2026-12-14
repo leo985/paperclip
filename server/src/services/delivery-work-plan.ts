@@ -7,8 +7,31 @@ export interface PlannedDeliveryWork {
   intent?: DeliveryStageRecord["intent"];
   executionMode?: "human";
   reviewWorkKeys?: string[];
+  requirementsReview?: true;
   executorUserId?: string;
 }
+export function deliveryCompletionReviewer(
+  node: PlannedDeliveryWork,
+  policy: DeliveryTemplateDefinition["stages"]["design"],
+  seatOwner?: string | null,
+) {
+  const seatReview = node.executionMode !== "human" && !!node.reviewWorkKeys?.length;
+  const confirmation = seatReview ? policy.seatReviewConfirmation : undefined;
+  if (confirmation) {
+    return {
+      required: confirmation.mode !== "none",
+      userId: confirmation.mode === "specified_user" ? confirmation.userId : seatOwner,
+      seatReviewConfirmation: confirmation.mode !== "none",
+    };
+  }
+  const userId = node.executionMode === "human"
+    ? node.executorUserId || (node.reviewWorkKeys && policy.review === "specified_user" ? policy.reviewerUserId : seatOwner)
+    : policy.review === "specified_user" ? policy.reviewerUserId : seatOwner;
+  const required = node.executionMode === "human" || (!node.requirementsReview &&
+    policy.review !== "none" && (policy.taskSequence !== "work_then_review" || !!node.reviewWorkKeys));
+  return { required, userId, seatReviewConfirmation: false };
+}
+
 /** Explicit bindings prevent title matching or silently skipping a missing review. */
 export function planDeliveryWork(config: DeliveryWorkflowConfig, definition: DeliveryTemplateDefinition, items: DeliveryWorkItem[], deferSeats = false, incompletePreview = false, sharedAnalysis = false): PlannedDeliveryWork[] {
   const result: PlannedDeliveryWork[] = [];
@@ -44,15 +67,24 @@ export function planDeliveryWork(config: DeliveryWorkflowConfig, definition: Del
       new Set(b.workKeys).size === work.length && b.workKeys.length === work.length && work.every(w => b.workKeys.includes(w.key!)));
     const exclusiveCoverage = new Set(covered).size === covered.length && covered.length === work.length && work.every(w => covered.includes(w.key!));
     if (!fullStageReviews && !exclusiveCoverage) throw conflict("评审必须覆盖本阶段全部工作单；不允许遗漏或交叉覆盖");
+    // An explicit Jira marker lets two review tickets of the same type cover the same design.
+    const conformanceKeys = new Set(items.filter(item => item.type === "设计需求符合性评审" ||
+      item.title.startsWith("【需求符合性评审】")).map(item => item.key));
+    const dualReview = stage === "design" && policy.requirementsReviewSeatId;
+    if (dualReview && !policy.reuseDesignReview && !work.every(node =>
+      [true, false].every(conformance => bindings.some(binding =>
+        conformanceKeys.has(binding.jiraKey) === conformance && binding.workKeys.includes(node.key!)))))
+      throw conflict("每张设计单须同时绑定技术评审单和需求符合性评审单；后者使用工单标题前缀【需求符合性评审】");
     for (const binding of bindings) {
       const source = items.find(i => i.key === binding.jiraKey && i.parentKey);
       const reviewed = work.filter(w => binding.workKeys.includes(w.key!));
       if (!source || !matchesDeliveryWorkType(stage, true, source.type) || binding.workKeys.some(key => items.find(i => i.key === key)?.parentKey !== source.parentKey)) throw conflict("评审单类型或所属主工单不匹配，请明确绑定真实评审子单");
-      const manual=deliveryReviewExecution(stage,policy)==="human";
-      const reviewerSeat = config.workSeats?.find(s => s.jiraKey === binding.jiraKey)?.seatId || binding.seatId || policy.reviewSeatId || (manual || stage !== "coding" ? reviewed[0].seatId : "");
+      const requirementsReview = !!dualReview && (!!policy.reuseDesignReview || conformanceKeys.has(binding.jiraKey));
+      const manual = !requirementsReview && deliveryReviewExecution(stage,policy)==="human";
+      const reviewerSeat = (requirementsReview ? policy.requirementsReviewSeatId : undefined) || config.workSeats?.find(s => s.jiraKey === binding.jiraKey)?.seatId || binding.seatId || policy.reviewSeatId || (manual || stage !== "coding" ? reviewed[0].seatId : "");
       if (!deferSeats && !reviewerSeat && !manual) throw conflict("请为 Agent 评审单选择独立评审席位");
       if (!deferSeats && !manual && reviewed.some(w => w.executionMode !== "human" && w.seatId === reviewerSeat)) throw conflict("Agent 评审必须使用不同于被审工作单的独立席位");
-      result.push({stage, key:binding.jiraKey, seatId:reviewerSeat, intent:stage === "coding" ? "code-review" : stage === "design" ? "design-review" : "test-case-review", ...(manual ? {executionMode:"human" as const,executorUserId:policy.reviewExecutorUserId || (policy.review === "specified_user" ? policy.reviewerUserId : undefined) || (policy.workExecution === "human" ? policy.workExecutorUserId : undefined)} : {}), reviewWorkKeys:[...binding.workKeys]});
+      result.push({stage, ...(requirementsReview ? {requirementsReview: true as const} : {}), key:binding.jiraKey, seatId:reviewerSeat, intent:stage === "coding" ? "code-review" : stage === "design" ? "design-review" : "test-case-review", ...(manual ? {executionMode:"human" as const,executorUserId:policy.reviewExecutorUserId || (policy.review === "specified_user" ? policy.reviewerUserId : undefined) || (policy.workExecution === "human" ? policy.workExecutorUserId : undefined)} : {}), reviewWorkKeys:[...binding.workKeys]});
     }
   }
   const keys=result.flatMap(w => w.key ? [w.key] : []);
@@ -63,7 +95,7 @@ export function planDeliveryWork(config: DeliveryWorkflowConfig, definition: Del
 export function wireDeliveryWork(stages: DeliveryStageRecord[], definition: DeliveryTemplateDefinition, sharedUpstream: string[] = []) {
   let upstream = sharedUpstream;
   for(const kind of DELIVERY_STAGES) {
-    const group=stages.filter(s=>s.stage===kind);
+    const group=stages.filter(s=>s.nodeType!=="extension"&&s.stage===kind);
     if(!group.length)continue;
     const work=group.filter(s=>!s.reviewWorkKeys);
     for(const [index,stage] of work.entries())stage.dependsOn=kind==="coding"&&definition.codingExecution==="serial"&&index>0?[work[index-1].taskId]:[...upstream];

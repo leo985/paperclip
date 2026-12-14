@@ -119,6 +119,11 @@ export const analysisQuestionSchema = z
   .strict();
 export type AnalysisSnapshot = z.infer<typeof analysisSnapshotSchema>;
 export type AnalysisDelivery = z.infer<typeof analysisDeliverySchema>;
+export type AnalysisDeliveryStart =
+  | { state: "pending"; nextAttemptAt: number; message?: string }
+  | { state: "started"; workflowId: string; snapshotId: string }
+  | { state: "stopped" | "needs_admin"; message: string };
+
 export interface AnalysisExecution {
   id: string;
   companyId: string;
@@ -144,6 +149,7 @@ export interface AnalysisExecution {
     verifiedBy: string;
     verifiedAt: string;
     method: "manual-attestation";
+    deliveryStart?: AnalysisDeliveryStart;
     inputDigest: string;
     handoffDigest: string;
   } | null;
@@ -180,6 +186,13 @@ export interface AnalysisPendingAction {
   title: string;
   prompt: string;
   createdAt: string;
+}
+
+export interface AnalysisTaskStatus {
+  state: string;
+  phase: string | null;
+  error: string | null;
+  canManage: boolean;
 }
 
 /** Task details retain the analysis record's own visibility and lifecycle. */

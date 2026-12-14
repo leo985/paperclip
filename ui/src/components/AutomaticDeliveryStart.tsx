@@ -2,26 +2,20 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   DELIVERY_STAGE_LABELS,
+  DELIVERY_STAGES,
+  independentDeliveryNodeKey,
   type DeliveryAutomaticPlan,
   type DeliveryAutomaticPlanInput,
   type DeliverySnapshot,
   type DeliveryWorkflow,
 } from "@paperclipai/shared";
+import { newDeliveryRequestId } from "@/lib/delivery-request-id";
 import { deliveryPlanPreviewQuery, deliveryWorkflowApi } from "@/api/delivery-workflows";
 import { DeliveryPlanDependencyChart, type PlanExecutionStages } from "./DeliveryPlanDependencyChart";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 const field =
   "w-full rounded-md border border-border bg-background p-2 text-sm";
-function newPlanRequestId() {
-  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
-}
-
 function draftForSnapshot(input: DeliveryAutomaticPlanInput, snapshot: DeliverySnapshot): DeliveryAutomaticPlanInput {
   if (input.snapshotId === snapshot.id) return input;
   const parents = new Set(snapshot.plan.mains.map(main => main.key));
@@ -45,12 +39,14 @@ export function AutomaticDeliveryStart({
   environmentReference = "",
   workflow,
   readOnly = false,
+  generateIfMissing = true,
 }: {
   companyId: string;
   snapshot: DeliverySnapshot;
   environmentReference?: string;
   workflow?: DeliveryWorkflow;
   readOnly?: boolean;
+  generateIfMissing?: boolean;
 }) {
   const qc = useQueryClient();
   const [selectedParentKeys, setSelectedParentKeys] = useState<string[] | null>(null);
@@ -64,7 +60,7 @@ export function AutomaticDeliveryStart({
     input: DeliveryAutomaticPlanInput;
   } | null>(null);
   const [authorized, setAuthorized] = useState(false);
-  const [requestId, setRequestId] = useState(newPlanRequestId);
+  const [requestId, setRequestId] = useState(newDeliveryRequestId);
   const loaded = useRef(false);
   const [startedDigest, setStartedDigest] = useState<string | null>(null);
   const savedQuery = deliveryPlanPreviewQuery(companyId, snapshot.id);
@@ -88,7 +84,7 @@ export function AutomaticDeliveryStart({
       setDraft(nextDraft);
       setSelectedParentKeys(nextDraft.selectedParentKeys ?? null);
       setAuthorized(false);
-      setRequestId(newPlanRequestId());
+      setRequestId(newDeliveryRequestId());
       setStartedDigest(null);
     },
   });
@@ -100,10 +96,10 @@ export function AutomaticDeliveryStart({
       const nextDraft = draftForSnapshot(saved.data.input, snapshot);
       setDraft(nextDraft);
       setSelectedParentKeys(nextDraft.selectedParentKeys ?? null);
-    } else {
+    } else if (generateIfMissing) {
       preview.mutate({ input: draft, initial: true });
     }
-  }, [readOnly, saved.isSuccess, saved.isFetchedAfterMount, saved.data]);
+  }, [readOnly, generateIfMissing, saved.isSuccess, saved.isFetchedAfterMount, saved.data]);
   const plan = result?.plan;
   const ignoredParents = draft.ignoredParentKeys ?? [];
   const testCasesSkipped = draft.skipTestCasesParentKeys ?? [];
@@ -117,7 +113,11 @@ export function AutomaticDeliveryStart({
   const environmentBlockers = includedBranches?.flatMap(branch => branch.blockers) ?? plan?.blockers ?? [];
   const newTestKeys = relevantNodes.flatMap(node =>
     node.stage === "functional-test" && node.mode !== "reuse" && node.jiraKey ? [node.jiraKey] : []);
-  const needsEnvironment = newTestKeys.length > 0 || environmentBlockers.some(blocker => blocker.code === "environment");
+  const stagePolicies = plan?.template.definition.stages;
+  const firstStage = stagePolicies ? DELIVERY_STAGES.find(stage => stagePolicies[stage].enabled) : undefined;
+  const templateRequiresEnvironment = !!firstStage && !!stagePolicies?.[firstStage].entryChecks?.includes("environment_reference");
+  const environmentRequired = environmentBlockers.some(blocker => blocker.code === "environment")
+    || (templateRequiresEnvironment && (!includedBranches || includedBranches.length > 0));
   const allBlockers = [...new Map((plan?.branches?.flatMap(branch => branch.blockers) ?? plan?.blockers ?? [])
     .map(blocker => [JSON.stringify(blocker), blocker])).values()];
   const sourceUpdated = !!result && result.input.snapshotId !== snapshot.id;
@@ -212,7 +212,7 @@ export function AutomaticDeliveryStart({
                             ? [...selectedParents, branch.parentKey]
                             : selectedParents.filter(key => key !== branch.parentKey));
                           setAuthorized(false);
-                          setRequestId(newPlanRequestId());
+                          setRequestId(newDeliveryRequestId());
                         }}
                       />
                       本次启动 {branch.parentKey}
@@ -287,12 +287,14 @@ export function AutomaticDeliveryStart({
               <PlanFindings blockers={plan.blockers} excluded={plan.excluded} />
             </>
           )}
-          {needsEnvironment && (
+          {(newTestKeys.length > 0 || environmentRequired) && (
             <label className="block space-y-2 text-sm">
-              测试环境发布记录链接
+              测试环境发布记录链接{!environmentRequired && "（选填）"}
               <p className="text-muted-foreground">
                 {newTestKeys.length > 0 && `${newTestKeys.join("、")} 需要执行功能测试。`}
-                填写能查到测试环境和已部署构建版本的链接，例如测试环境部署记录或对应的 CI 发布记录。
+                {environmentRequired
+                  ? "当前计划要求提供测试环境和已部署构建版本的记录。"
+                  : "已有测试环境发布记录时可以填写。功能测试执行时仍需核对实际环境和待测版本。"}
               </p>
               <Input
                 type="url"
@@ -425,9 +427,10 @@ export function AutomaticDeliveryStart({
           disabled={saved.isPending || preview.isPending || start.isPending}
           onClick={() => preview.mutate({
             input: { ...draft, ...(selectedParentKeys === null ? {} : { selectedParentKeys }) },
+            ...(plan ? {} : { initial: true }),
           })}
         >
-          重新生成计划
+          {plan || generateIfMissing ? "重新生成计划" : "生成交付计划"}
         </Button>
         <Button
           disabled={
@@ -459,10 +462,13 @@ function workflowPlanExecution(workflow: DeliveryWorkflow, source: DeliverySnaps
   const byTask = new Map(workflow.stages.map(stage => [stage.taskId, stage]));
   const issues = new Map(source.items.map(item => [item.key, item]));
   const branches = new Map<string, DeliveryAutomaticPlan["nodes"]>();
-  const stages = new Map(workflow.stages.map(stage => [stage.jiraKey ?? "analysis", stage]));
+  const keyForStage = (stage: DeliveryWorkflow["stages"][number]) => stage.independentNode
+    ? independentDeliveryNodeKey(stage.parentKey, stage.independentNode.nodeKey)
+    : stage.jiraKey ?? "analysis";
+  const stages = new Map(workflow.stages.map(stage => [keyForStage(stage), stage]));
   const parentOf = (stage: DeliveryWorkflow["stages"][number]) => stage.parentKey ?? issues.get(stage.jiraKey ?? "")?.parentKey;
   for (const [index, stage] of workflow.stages.entries()) {
-    if (!stage.jiraKey) continue;
+    if (!stage.jiraKey && !stage.independentNode) continue;
     const parentKey = parentOf(stage) ?? "交付节点";
     const rows = branches.get(parentKey) ?? [];
     const ancestors = stage.dependsOn ?? workflow.stages.slice(0, index).map(previous => previous.taskId);
@@ -470,12 +476,14 @@ function workflowPlanExecution(workflow: DeliveryWorkflow, source: DeliverySnaps
       const previous = byTask.get(taskId);
       if (!previous) return [];
       const parent = parentOf(previous);
-      return [parent && parent !== parentKey ? parent : previous.jiraKey ?? "analysis"];
+      return [parent && parent !== parentKey ? parent : keyForStage(previous)];
     }))];
     rows.push({
-      stage: stage.stage, jiraKey: stage.jiraKey, title: issues.get(stage.jiraKey)?.title || stage.jiraKey,
+      stage: stage.stage, jiraKey: stage.jiraKey,
+      ...(stage.independentNode ? { extensionNodeKey: keyForStage(stage) } : {}),
+      title: stage.independentNode?.title ?? issues.get(stage.jiraKey ?? "")?.title ?? stage.jiraKey ?? DELIVERY_STAGE_LABELS[stage.stage],
       dependsOn, mode: stage.priorCompletion ? "reuse" : stage.executionMode === "human" ? "human" : "seat",
-      seatId: stage.seatId, executor: issues.get(stage.jiraKey)?.assignee || (stage.executionMode === "human" ? "人工办理" : "已分派"),
+      seatId: stage.seatId, executor: issues.get(stage.jiraKey ?? "")?.assignee || (stage.executionMode === "human" ? "人工办理" : "已分派"),
       startMode: stage.startMode ?? "automatic", completionReview: !!stage.requiresReview, seatChoices: [],
     });
     branches.set(parentKey, rows);
@@ -513,8 +521,8 @@ function PlanNodes({ nodes }: { nodes: DeliveryAutomaticPlan["nodes"] }) {
           <th className="p-2 text-left">前置节点</th>
         </tr></thead>
         <tbody>{nodes.map(node => (
-          <tr key={`${node.stage}:${node.jiraKey}`} className="border-t border-border">
-            <td className="p-2">{node.jiraKey ?? DELIVERY_STAGE_LABELS[node.stage]} · {node.title}</td>
+          <tr key={node.extensionNodeKey ?? `${node.stage}:${node.jiraKey}`} className="border-t border-border">
+            <td className="p-2">{node.extensionNodeKey ? "独立办理" : node.jiraKey ?? DELIVERY_STAGE_LABELS[node.stage]} · {node.title}</td>
             <td className="p-2">
               {node.revalidate ? "重新核验" : node.verificationNote ? "历史交付待核验" : node.mode === "reuse" ? "复用已有交付" : node.mode === "human" ? "人工执行" : "席位执行"} · {node.executor}
               {node.mode === "seat" && !node.seatId && node.jiraAssignee !== undefined && (
@@ -528,7 +536,7 @@ function PlanNodes({ nodes }: { nodes: DeliveryAutomaticPlan["nodes"] }) {
               {node.testResult && <p>Jira 结果描述：{node.testResult}</p>}
               {node.passedTests !== undefined && <p>已全部通过 {node.passedTests} 项测试</p>}
             </td>
-            <td className="p-2">{node.dependsOn.join("、") || "无"}</td>
+            <td className="p-2">{node.dependsOn.map(id => nodes.find(entry => entry.extensionNodeKey === id)?.title ?? id).join("、") || "无"}</td>
           </tr>
         ))}</tbody>
       </table>

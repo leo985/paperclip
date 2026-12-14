@@ -6,7 +6,6 @@ validation failure never silently falls back to the source directory.
 """
 from __future__ import annotations
 import hashlib
-import json
 from pathlib import Path
 from pilot import BridgeError, agent_entry_instructions
 
@@ -22,7 +21,7 @@ def launch_mode(cfg):
 
 
 def inspect_harness(root):
-    """Read local structure only; never return configuration values or keys."""
+    """Validate the routed directory and its Harness entry points."""
     try:
         root = Path(root).expanduser().resolve(strict=True)
         if not root.is_dir() or not (root / 'harness/bin/harness').is_file():
@@ -30,25 +29,7 @@ def inspect_harness(root):
         guide = root / 'CLAUDE.md'
         if not guide.is_file() or not guide.read_text(encoding='utf-8').strip():
             raise BridgeError('Harness CLAUDE.md 缺失或为空，请先更新 Harness 工程')
-        skills = root / '.claude/skills'
-        if not skills.is_dir() or not any(skills.glob('*/SKILL.md')):
-            raise BridgeError('Harness .claude/skills 缺失或没有技能，请先更新 Harness 工程')
-        present = []
-        for relative in ('.claude/settings.json', '.claude/settings.local.json', '.mcp.json'):
-            file = root / relative
-            if not file.exists():
-                continue
-            try:
-                value = json.loads(file.read_text(encoding='utf-8'))
-                if not isinstance(value, dict):
-                    raise ValueError()
-                if relative == '.mcp.json' and not isinstance(value.get('mcpServers', {}), dict):
-                    raise ValueError()
-            except (OSError, UnicodeError, ValueError):
-                raise BridgeError(f'Harness {relative} 无法读取为有效 JSON；内容不会上报') from None
-            present.append(relative)
-        return {'root': str(root), 'guideSha256': hashlib.sha256(guide.read_bytes()).hexdigest(),
-                'projectFiles': present}
+        return {'root': str(root), 'guideSha256': hashlib.sha256(guide.read_bytes()).hexdigest()}
     except BridgeError:
         raise
     except (OSError, UnicodeError):
@@ -86,7 +67,7 @@ def native_args(args, context):
     if context['mode'] != ROOT_MODE:
         return list(args)
     # Native cd-to-Harness discovery must not be narrowed to user-only settings
-    # or platform-only MCPs. Keep platform MCPs as additional configurations.
+    # or explicit MCP-only mode. Local supplemental settings are left intact.
     out = []; i = 0
     native_files = {str((Path(context['cwd']) / '.claude' / name).resolve())
                     for name in ('settings.json', 'settings.local.json')}

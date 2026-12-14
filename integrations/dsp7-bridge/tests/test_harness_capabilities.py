@@ -5,10 +5,16 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from harness_capabilities import inspect, repository_identity, choose_directory, main
+from harness_capabilities import inspect, repository_identity, choose_directory, git, main
 from pilot import BridgeError
 
 class CapabilityInspectionTest(unittest.TestCase):
+    def test_git_decodes_utf8_output_and_ignores_non_utf8_diagnostics_on_success(self):
+        stdout = 'D:/项目/设计 Harness\n'.encode('utf-8')
+        with patch('harness_capabilities.subprocess.run', return_value=Mock(returncode=0, stdout=stdout, stderr=b'\xaf')) as run:
+            self.assertEqual(git(Path('D:/work'), 'rev-parse', '--show-toplevel'), 'D:/项目/设计 Harness')
+        self.assertNotIn('text', run.call_args.kwargs)
+
     def test_credentials_never_enter_repository_identity(self):
         self.assertEqual(repository_identity('https://user:private-key@git.example.com/team/harness.git?token=secret'), 'git.example.com/team/harness')
         self.assertEqual(repository_identity('git@git.example.com:team/harness.git'), 'git.example.com/team/harness')

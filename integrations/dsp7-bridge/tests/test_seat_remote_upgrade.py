@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,7 +21,7 @@ class RemoteUpgradeTests(unittest.TestCase):
         (self.root / 'bridge-version.json').write_text(json.dumps({'sha256': 'a' * 64}))
 
     def check(self, request=REQUEST, outcome='installed'):
-        with patch.object(remote, 'api', side_effect=lambda config, action, body=None: {'request': request} if action == 'poll' else {}) as api, patch.object(remote, 'run_upgrade', return_value=outcome) as run:
+        with patch.object(remote, 'api', side_effect=lambda config, action, body=None: {'request': request} if action == 'poll' else {}) as api, patch.object(remote, 'run_upgrade', return_value={'status': outcome}) as run:
             result = remote.check(self.root, now=1000)
         return result, api, run
 
@@ -55,6 +56,51 @@ class RemoteUpgradeTests(unittest.TestCase):
         result, api, run = self.check({**REQUEST, 'status': 'claimed'})
         self.assertEqual(result['condition'], 'failed'); run.assert_not_called()
         self.assertEqual(api.call_args.args[2]['status'], 'failed')
+        self.assertEqual(api.call_args.args[2]['diagnostic']['events'], ['attempt_interrupted'])
+
+    def test_failed_output_is_classified_without_uploading_raw_text(self):
+        entry = self.root / 'harness_entry.py'
+        entry.touch()
+        error = '升级失败阶段：核验本机空闲状态。Windows 拒绝访问（0x80070005）\nBearer private-token /private/path'
+        child = subprocess.CompletedProcess([], 2, b'', error.encode())
+        with patch.object(remote.subprocess, 'run', return_value=child) as run:
+            outcome = remote.run_upgrade({'python': sys.executable}, self.config,
+                                         {'quick_setup': {'bridge': str(self.root)}}, DIGEST)
+        self.assertEqual(run.call_args.kwargs['env']['PYTHONIOENCODING'], 'utf-8')
+        self.assertEqual(outcome, {'status': 'failed', 'diagnostic': {
+            'events': ['idle_check', 'permission_denied'], 'exitCode': 2, 'windowsError': '0x80070005',
+        }})
+
+    def test_pending_failure_is_retried_without_replaying_upgrade(self):
+        outcome = remote.failed('launcher_update')
+        request = dict(REQUEST)
+
+        def api(config, action, body=None):
+            if action == 'poll':
+                return {'request': request}
+            if action == 'claim':
+                request['status'] = 'claimed'
+                return {}
+            raise OSError('disconnected')
+
+        with patch.object(remote, 'api', side_effect=api), patch.object(remote, 'run_upgrade', return_value=outcome) as run:
+            self.assertEqual(remote.check(self.root, now=1000)['condition'], 'check_failed')
+            run.assert_called_once()
+        (self.runtime / 'upgrade-in-progress.json').touch()
+        with patch.object(remote, 'api', side_effect=lambda config, action, body=None: {'request': request} if action == 'poll' else {}) as api, patch.object(remote, 'run_upgrade') as run:
+            result = remote.retry_pending(self.root)
+        self.assertEqual(result['condition'], 'failed')
+        self.assertNotIn('pending_result', result)
+        self.assertEqual(api.call_args.args[2], {
+            'requestId': REQUEST['requestId'], 'targetSha256': DIGEST, **outcome,
+        })
+        run.assert_not_called()
+
+    def test_retry_only_mode_does_not_claim_an_upgrade(self):
+        with patch.object(remote, 'api') as api, patch.object(remote, 'run_upgrade') as run:
+            self.assertEqual(remote.retry_pending(self.root)['condition'], 'waiting_for_heartbeat')
+        api.assert_not_called()
+        run.assert_not_called()
 
     def test_busy_result_defers_existing_request(self):
         result, api, run = self.check(outcome='deferred')

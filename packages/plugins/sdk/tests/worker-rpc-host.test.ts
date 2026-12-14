@@ -5,7 +5,8 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { pluginManifestV1Schema } from "@paperclipai/shared";
 
 import { definePlugin } from "../src/define-plugin.js";
 import {
@@ -17,6 +18,7 @@ import {
   isJsonRpcNotification,
   parseMessage,
   PLUGIN_RPC_ERROR_CODES,
+  JSONRPC_ERROR_CODES,
   serializeMessage,
   type JsonRpcNotification,
   type JsonRpcResponse,
@@ -299,7 +301,7 @@ describe("worker invocation scope propagation", () => {
   });
 });
 
-describe("worker configChanged cross-tenant guard", () => {
+describe("worker request validation", () => {
   // Spin up a worker-rpc-host wired to in-memory streams and expose a
   // request/response `callWorker` plus `initialize`/`stop` helpers.
   function makeWorker(plugin: ReturnType<typeof definePlugin>) {
@@ -315,7 +317,7 @@ describe("worker configChanged cross-tenant guard", () => {
       stdout: workerToHost,
     });
 
-    function callWorker(method: string, params: unknown) {
+    function callWorker(method: string, params: unknown, invocation?: PluginInvocationContext) {
       const id = `host-${nextRequestId++}`;
       const result = new Promise<unknown>((resolve, reject) => {
         pending.set(id, (response) => {
@@ -330,7 +332,9 @@ describe("worker configChanged cross-tenant guard", () => {
           resolve((response as { result?: unknown }).result);
         });
       });
-      hostToWorker.write(serializeMessage(createRequest(method, params, id)));
+      const request = createRequest(method, params, id);
+      if (invocation) request.paperclipInvocation = invocation;
+      hostToWorker.write(serializeMessage(request));
       return result;
     }
 
@@ -484,6 +488,132 @@ describe("worker configChanged cross-tenant guard", () => {
     } finally {
       stop();
     }
+  });
+
+  describe("delivery extension RPC", () => {
+    const companyId = "10000000-0000-4000-8000-000000000001";
+    const manifest = {
+      id: "paperclip.delivery-test",
+      apiVersion: 1,
+      version: "1.0.0",
+      displayName: "Delivery test",
+      description: "Fixture for a delivery check",
+      author: "Paperclip",
+      categories: ["automation"],
+      capabilities: ["delivery.checks.provide"],
+      entrypoints: { worker: "dist/worker.js" },
+      deliveryExtensions: [{
+        key: "build-scan",
+        kind: "check",
+        protocolVersion: 1,
+        anchors: ["beforeAcceptance"],
+        inputContract: "build-artifact/v1",
+        configSchema: { type: "object" },
+      }],
+    };
+    const input = {
+      phase: "start",
+      kind: "check",
+      protocolVersion: 1,
+      runId: "10000000-0000-4000-8000-000000000002",
+      operationId: "10000000-0000-4000-8000-000000000003",
+      workflowId: "10000000-0000-4000-8000-000000000004",
+      projectId: "10000000-0000-4000-8000-000000000005",
+      companyId,
+      bindingId: "release-scan",
+      contributionKey: "build-scan",
+      inputDigest: "a".repeat(64),
+      artifact: { source: "ci", id: "build-1", version: "v2" },
+      config: {},
+      deadlineAt: "2099-01-01T00:00:00Z",
+    };
+    const scope = { id: "host-delivery-invocation", scope: { companyId } };
+
+    it("validates capability, key uniqueness, and the supported anchor during install", () => {
+      expect(pluginManifestV1Schema.safeParse(manifest).success).toBe(true);
+      expect(pluginManifestV1Schema.safeParse({ ...manifest, capabilities: ["delivery.evidence.provide"] }).success).toBe(false);
+      expect(pluginManifestV1Schema.safeParse({ ...manifest, deliveryExtensions: [...manifest.deliveryExtensions, ...manifest.deliveryExtensions] }).success).toBe(false);
+      expect(pluginManifestV1Schema.safeParse({
+        ...manifest,
+        deliveryExtensions: [{ ...manifest.deliveryExtensions[0], anchors: ["afterAcceptance"] }],
+      }).success).toBe(false);
+    });
+
+    it("dispatches start and poll only for the declared contribution and host company", async () => {
+      const pending = { status: "pending" as const, externalOperationId: "scan-1", pollAfterSeconds: 15 };
+      const evaluate = vi.fn().mockResolvedValue(pending);
+      const worker = makeWorker(definePlugin({
+        async setup() {},
+        onEvaluateDeliveryExtension: evaluate,
+      }));
+      try {
+        await expect(worker.callWorker("initialize", { manifest, config: {} })).resolves.toMatchObject({
+          supportedMethods: expect.arrayContaining(["evaluateDeliveryExtension"]),
+        });
+        await expect(worker.callWorker("evaluateDeliveryExtension", input)).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED });
+        await expect(worker.callWorker("evaluateDeliveryExtension", { ...input, contributionKey: "unknown" }, scope)).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED });
+        await expect(worker.callWorker("evaluateDeliveryExtension", { ...input, phase: "poll" }, scope)).rejects.toMatchObject({ code: JSONRPC_ERROR_CODES.INVALID_PARAMS });
+        await expect(worker.callWorker("evaluateDeliveryExtension", { ...input, deadlineAt: "2000-01-01T00:00:00Z" }, scope)).rejects.toThrow(/deadline expired/);
+        expect(evaluate).not.toHaveBeenCalled();
+
+        await expect(worker.callWorker("evaluateDeliveryExtension", input, scope)).resolves.toEqual(pending);
+        const poll = { ...input, phase: "poll", externalOperationId: "scan-1" };
+        evaluate.mockResolvedValueOnce({ ...pending, externalOperationId: "different-scan" });
+        await expect(worker.callWorker("evaluateDeliveryExtension", poll, scope)).rejects.toThrow(/operation ID/);
+
+        const result = {
+          status: "passed",
+          observedVersion: "v2",
+          evidence: [{ source: "ci", objectId: "report-1", artifactVersion: "v2", version: "report-rev-8", observedAt: "2026-12-14T08:00:00Z" }],
+          summary: "Passed",
+        };
+        evaluate.mockResolvedValueOnce(result);
+        await expect(worker.callWorker("evaluateDeliveryExtension", poll, scope)).resolves.toEqual(result);
+        expect(evaluate).toHaveBeenLastCalledWith(poll);
+
+        evaluate.mockResolvedValueOnce({ ...result, evidence: [{...result.evidence[0], artifactVersion: "v1"}] });
+        await expect(worker.callWorker("evaluateDeliveryExtension", poll, scope)).rejects.toThrow(/artifact version/);
+        evaluate.mockResolvedValueOnce({ ...result, observedVersion: "v1" });
+        await expect(worker.callWorker("evaluateDeliveryExtension", poll, scope)).rejects.toThrow(/artifact version/);
+        evaluate.mockResolvedValueOnce({ ...result, evidence: [] });
+        await expect(worker.callWorker("evaluateDeliveryExtension", poll, scope)).rejects.toThrow();
+      } finally {
+        worker.stop();
+      }
+    });
+
+    it("accepts evidence availability results without treating them as checks", async () => {
+      const result = { status: "unavailable", summary: "Report has not been published" };
+      const evaluate = vi.fn().mockResolvedValue(result);
+      const worker = makeWorker(definePlugin({
+        async setup() {},
+        onEvaluateDeliveryExtension: evaluate,
+      }));
+      try {
+        const evidenceManifest = {
+          ...manifest,
+          capabilities: ["delivery.evidence.provide"],
+          deliveryExtensions: [{ ...manifest.deliveryExtensions[0], kind: "evidence" }],
+        };
+        await worker.callWorker("initialize", { manifest: evidenceManifest, config: {} });
+        const evidenceInput = { ...input, kind: "evidence" };
+        await expect(worker.callWorker("evaluateDeliveryExtension", evidenceInput, scope)).resolves.toEqual(result);
+        await expect(worker.callWorker("evaluateDeliveryExtension", input, scope)).rejects.toMatchObject({
+          code: PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED,
+        });
+      } finally {
+        worker.stop();
+      }
+    });
+
+    it("fails initialization when a declaration has no worker handler", async () => {
+      const worker = makeWorker(definePlugin({ async setup() {} }));
+      try {
+        await expect(worker.callWorker("initialize", { manifest, config: {} })).rejects.toThrow(/onEvaluateDeliveryExtension/);
+      } finally {
+        worker.stop();
+      }
+    });
   });
 });
 

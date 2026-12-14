@@ -1,3 +1,7 @@
+import { QRCodeSVG } from "qrcode.react";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { applyCompanyPrefix } from "@/lib/company-routes";
+import { WorkbenchActionCard, actionLabels } from "@/components/WorkbenchActionCard";
 import { lazy, Suspense, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { projectsApi } from "@/api/projects";
@@ -6,37 +10,23 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useWorkbench } from "@/hooks/useWorkbench";
 import { Link, useLocation, useSearchParams } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
-import { timeAgo } from "@/lib/timeAgo";
-import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
-import type { WorkbenchAction, WorkbenchActionKind, WorkbenchTab } from "@/lib/workbench";
+import type { WorkbenchActionKind, WorkbenchTab } from "@/lib/workbench";
 import { ManagementWorkItem } from "@/components/ManagementWorkItem";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 const Notifications = lazy(() => import("./Inbox").then(m => ({ default: m.Inbox })));
 const Diagnostics = lazy(() => import("./Dashboard").then(m => ({ default: m.Dashboard })));
-const actionLabels: Record<WorkbenchActionKind, string> = { work: "待人工办理", question: "待回答", review: "待评审", approval: "待审批", recovery: "待恢复与核实", local: "待本机确认", assignment: "待安排负责人" };
 
 export function Workbench() {
   const { selectedCompanyId } = useCompany();
   return selectedCompanyId ? <CompanyWorkbench key={selectedCompanyId} companyId={selectedCompanyId} /> : <p className="p-4 text-sm text-muted-foreground">请先选择组织。</p>;
 }
 
-export function WorkbenchActionCard({ action, userNames, returnHref }: { action: WorkbenchAction; userNames: Map<string, string>; returnHref: string }) {
-  const owner = action.ownerUserId ? userNames.get(action.ownerUserId) ?? "人员信息待同步" : "待组织管理员安排";
-  const state = action.taskId ? createIssueDetailLocationState("工作台", returnHref, "issues") : undefined;
-  return <article className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4">
-    <p className="text-xs font-medium text-primary">{actionLabels[action.kind]}{action.row?.issue.identifier ? ` · ${action.row.issue.identifier}` : ""}</p>
-    <h3 className="text-sm font-semibold"><Link state={state} to={action.href}>{action.title}</Link></h3>
-    <p className="line-clamp-3 whitespace-pre-wrap break-words text-sm text-muted-foreground">{action.reason}</p>
-    <p className="text-xs text-muted-foreground">处理负责人：{owner} · {timeAgo(action.createdAt)}{action.row?.seat ? ` · ${action.row.seat.name}${action.row.seat.online ? "" : "（离线）"}` : ""}</p>
-    {action.affectedTasks && <details className="text-sm"><summary className="cursor-pointer">受影响任务（{action.affectedTasks.length}）</summary><ul className="space-y-2 pt-2">{action.affectedTasks.map(row => <li key={row.issue.id}><Link state={createIssueDetailLocationState("工作台", returnHref, "issues")} className="underline" to={`/issues/${row.issue.identifier ?? row.issue.id}`}>{row.issue.identifier} · {row.issue.title}</Link></li>)}</ul></details>}
-    <Button className="mt-auto self-start" variant="outline" size="sm" asChild><Link state={state} to={action.href}>{action.actionLabel}</Link></Button>
-  </article>;
-}
-
 function CompanyWorkbench({ companyId }: { companyId: string }) {
   const work = useWorkbench(companyId);
+  const { selectedCompany } = useCompany();
+  const mobilePath = applyCompanyPrefix("/m", selectedCompany?.issuePrefix);
   const [params, setParams] = useSearchParams();
   const location = useLocation();
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -58,7 +48,14 @@ function CompanyWorkbench({ companyId }: { companyId: string }) {
   return <div className="space-y-5">
     <header className="flex flex-wrap items-center justify-between gap-4">
       <div className="space-y-2"><h1 className="text-2xl font-semibold">工作台</h1><p className="text-sm text-muted-foreground">处理需要你操作的事项，查看任务进展与组织风险。</p></div>
-      <div className="flex flex-wrap items-center gap-2"><Button variant="outline" size="sm" onClick={work.refresh}>刷新</Button><Button variant="outline" size="sm" asChild><Link to={taskHref("all")}>查看 AI 任务</Link></Button></div>
+      <div className="flex flex-wrap items-center gap-2"><Popover>
+        <PopoverTrigger asChild><Button variant="ghost" size="sm">手机工作台</Button></PopoverTrigger>
+        <PopoverContent align="end" aria-label="手机工作台入口" className="space-y-3">
+          <p className="text-sm font-medium">用手机扫码打开工作台</p>
+          <QRCodeSVG value={new URL(mobilePath, window.location.origin).href} marginSize={4} title="手机工作台网址二维码" className="mx-auto h-auto w-full" />
+          <Link className="text-sm underline" to={mobilePath}>在当前浏览器打开</Link>
+        </PopoverContent>
+      </Popover><Button variant="outline" size="sm" onClick={work.refresh}>刷新</Button><Button variant="outline" size="sm" asChild><Link to={taskHref("all")}>查看 AI 任务</Link></Button></div>
     </header>
     <nav aria-label="工作台视图" className="flex flex-wrap gap-2">{tabs.map(([tab, label]) => <Button key={tab} variant={work.tab === tab ? "secondary" : "ghost"} aria-pressed={work.tab === tab} onClick={() => changeTab(tab)}>{label}{tab === work.tab && (tab === "pending" || tab === "organization") ? ` · ${work.complete ? "" : "≥"}${work.actions.length}` : ""}</Button>)}</nav>
     {work.tab !== "notifications" && work.tab !== "diagnostics" && <div className="flex flex-wrap items-center gap-3"><label htmlFor="workbench-project" className="text-sm">项目</label><Select value={projectId} onValueChange={value => patch({ projectId: value === "all" ? "" : value })}><SelectTrigger id="workbench-project" className="w-56"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">全部项目</SelectItem><SelectItem value="__none__">未关联项目</SelectItem>{projectId !== "all" && projectId !== "__none__" && !selected && <SelectItem value={projectId}>所选项目暂不可用</SelectItem>}{projects.data?.map(project => <SelectItem key={project.id} value={project.id}>{project.name}{project.archivedAt ? "（已归档）" : ""}</SelectItem>)}</SelectContent></Select><p className="text-xs text-muted-foreground">{work.scope === "company" ? "组织范围；组织待办不等于你的个人待办" : "个人范围；直接指派给你或由你负责的席位任务"}</p></div>}

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { StatusBadge } from "./StatusBadge";
-import type { ManagedSessionDetail, ManagedTimelineEvent } from "@paperclipai/shared";
+import { isLegacyClaudeTitleCoverage, type ManagedSessionDetail, type ManagedTimelineEvent } from "@paperclipai/shared";
 
 const phaseStates: Record<string, string> = {
   started: "执行中", observed: "已观察", reopened: "已重开",
@@ -32,6 +32,19 @@ export function executionPhaseRows(events: ManagedTimelineEvent[]) {
     return { ...group, latest, status, evidence, passed, start, durationMs: start && closed ? Math.max(0, Date.parse(latest.occurredAt) - Date.parse(start.occurredAt)) : null };
   });
 }
+
+export function latestExecutionPhase(rows: ReturnType<typeof executionPhaseRows>) {
+  return rows.reduce<(typeof rows)[number] | undefined>(
+    (latest, row) => !latest || Date.parse(row.latest.occurredAt) >= Date.parse(latest.latest.occurredAt) ? row : latest,
+    undefined,
+  );
+}
+
+export function executionPhaseStateLabel(phase: ReturnType<typeof executionPhaseRows>[number]) {
+  return phase.status === "passed" && !phase.passed
+    ? "通过上报待核验"
+    : phaseStates[phase.status] ?? "阶段状态未知";
+}
 export function HarnessExecutionSummary({ detail }: { detail: ManagedSessionDetail }) {
   const { timing } = detail;
   const metrics = [
@@ -48,9 +61,9 @@ export function HarnessExecutionSummary({ detail }: { detail: ManagedSessionDeta
 export function HarnessExecutionOverview({ detail }: { detail: ManagedSessionDetail }) {
   const [selection, setSelection] = useState<string | null>(null);
   const rows = executionPhaseRows(detail.phases);
-  const latest = rows.reduce<(typeof rows)[number] | undefined>((current, row) => !current || Date.parse(row.latest.occurredAt) >= Date.parse(current.latest.occurredAt) ? row : current, undefined);
+  const latest = latestExecutionPhase(rows);
   const selected = rows.find(row => row.key === selection) ?? latest;
-  const label = (row: (typeof rows)[number]) => row.status === "passed" && !row.passed ? "通过上报待核验" : phaseStates[row.status] ?? "阶段状态未知";
+  const label = executionPhaseStateLabel;
   return <section aria-label="Harness 执行流程" className="min-w-0 space-y-4">
     <div><h3 className="font-semibold">执行流程</h3><p className="text-xs text-muted-foreground">按本轮实际阶段上报排列；选择阶段查看门禁与证据。不同流程版本分别展示，不预设研发或测试阶段。</p></div>
     {!selected ? <p className="rounded-md bg-muted p-4 text-sm text-muted-foreground">尚未采集到 Harness 阶段事件。可切换查看已采集对话；不会根据对话或运行结束推测阶段完成。</p> : <>
@@ -65,6 +78,8 @@ export function HarnessExecutionOverview({ detail }: { detail: ManagedSessionDet
         <details className="text-sm"><summary className="cursor-pointer">阶段事件历史（{selected.events.length}）</summary><ol className="mt-3 space-y-2">{selected.events.map(event => <li key={event.id}><p className="text-xs text-muted-foreground">{stamp(event.occurredAt)} · {phaseStates[String(event.payload.status)] ?? "阶段状态未知"}</p><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{JSON.stringify(event.payload, null, 2)}</pre></li>)}</ol></details>
       </section>
     </>}
-    <details className="text-sm"><summary className="cursor-pointer">全部阶段与采集事件（{detail.phases.length}）</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{JSON.stringify(detail.phases, null, 2)}</pre></details>
+    <details className="text-sm"><summary className="cursor-pointer">全部阶段与采集事件（{detail.phases.length}）</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{JSON.stringify(detail.phases.map(event => isLegacyClaudeTitleCoverage(event)
+      ? { ...event, payload: { ...event.payload, reason: "会话标题未采集" } }
+      : event), null, 2)}</pre></details>
   </section>;
 }

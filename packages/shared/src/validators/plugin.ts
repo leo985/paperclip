@@ -26,6 +26,11 @@ import {
   ROUTINE_TRIGGER_SIGNING_MODES,
   ISSUE_SURFACE_VISIBILITIES,
 } from "../constants.js";
+import {
+  DELIVERY_EXTENSION_CAPABILITIES,
+  deliveryExtensionKeySchema,
+  deliveryExtensionKindSchema,
+} from "../delivery-extensions.js";
 import { routineVariableSchema } from "./routine.js";
 import { externalObjectProviderKeySchema, externalObjectTypeSchema } from "./external-object.js";
 
@@ -791,6 +796,14 @@ export const pluginManifestV1Schema = z.object({
   tools: z.array(pluginToolDeclarationSchema).optional(),
   database: pluginDatabaseDeclarationSchema.optional(),
   apiRoutes: z.array(pluginApiRouteDeclarationSchema).optional(),
+  deliveryExtensions: z.array(z.object({
+    key: deliveryExtensionKeySchema,
+    kind: deliveryExtensionKindSchema,
+    protocolVersion: z.literal(1),
+    anchors: z.tuple([z.literal("beforeAcceptance")]),
+    inputContract: z.literal("build-artifact/v1"),
+    configSchema: jsonSchemaSchema,
+  }).strict()).min(1).max(20).optional(),
   environmentDrivers: z.array(pluginEnvironmentDriverDeclarationSchema).optional(),
   agents: z.array(pluginManagedAgentDeclarationSchema).optional(),
   projects: z.array(pluginManagedProjectDeclarationSchema).optional(),
@@ -924,6 +937,26 @@ export const pluginManifestV1Schema = z.object({
         code: z.ZodIssueCode.custom,
         message: "Capability 'webhooks.receive' is required when webhooks are declared",
         path: ["capabilities"],
+      });
+    }
+  }
+
+  const deliveryExtensionKeys = new Set<string>();
+  for (const [index, extension] of (manifest.deliveryExtensions ?? []).entries()) {
+    if (deliveryExtensionKeys.has(extension.key)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Delivery extension keys must be unique",
+        path: ["deliveryExtensions", index, "key"],
+      });
+    }
+    deliveryExtensionKeys.add(extension.key);
+    const capability = DELIVERY_EXTENSION_CAPABILITIES[extension.kind];
+    if (!manifest.capabilities.includes(capability)) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Capability '${capability}' is required for '${extension.key}'`,
+        path: ["deliveryExtensions", index, "kind"],
       });
     }
   }

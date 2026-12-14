@@ -115,6 +115,21 @@ class HarnessAutoRegistrationTest(unittest.TestCase):
         with self.assertRaises((BridgeError, OSError)): refresh(self.b)
         self.api.request.assert_called_once()
 
+    def test_first_analysis_enrollment_uses_the_selected_profile(self):
+        current, _ = self.default_development()
+        current = {**self.current, 'root': current['root']}
+        self.b.cfg['harness_seat_kind'] = 'analysis'
+        self.path.write_text(json.dumps(self.b.cfg))
+        self.api.request.side_effect = [
+            {'version': 1, 'revision': 0, 'items': []},
+            {'version': 1, 'revision': 1, 'items': [{**current, 'id': 'analysis'}]},
+        ]
+        with patch('harness_auto_registration.inspect', return_value=current) as inspect:
+            self.assertEqual(refresh(self.b), 1)
+        self.assertEqual(inspect.call_args.args, (current['root'], 'analysis', 'default'))
+        self.assertEqual(self.api.request.call_args.args[2]['capability'], current)
+        self.assertEqual(json.loads(self.path.read_text())['harness_capabilities']['items'][0]['profile'], 'dsp')
+
     def test_first_enrollment_busy_or_missing_skills_keeps_empty_registry(self):
         current, _ = self.default_development()
         with patch('harness_auto_registration.inspect', side_effect=BridgeError('missing native skill')):

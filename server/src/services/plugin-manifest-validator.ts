@@ -13,6 +13,7 @@ import { pluginManifestV1Schema } from "@paperclipai/shared";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { PLUGIN_API_VERSION } from "@paperclipai/shared";
 import { badRequest } from "../errors.js";
+import { assertValidPluginConfigSchema } from "./plugin-config-validator.js";
 
 // ---------------------------------------------------------------------------
 // Supported manifest API versions
@@ -122,10 +123,17 @@ export function pluginManifestValidator(): PluginManifestValidator {
       const result = pluginManifestV1Schema.safeParse(input);
 
       if (result.success) {
-        return {
-          success: true,
-          manifest: result.data as PaperclipPluginManifestV1,
-        };
+        const manifest = result.data as PaperclipPluginManifestV1;
+        for (const [index, extension] of (manifest.deliveryExtensions ?? []).entries()) {
+          try {
+            assertValidPluginConfigSchema(extension.configSchema);
+          } catch {
+            const message = "Delivery extension configSchema cannot be compiled";
+            const path = ["deliveryExtensions", index, "configSchema"];
+            return { success: false, errors: `${path.join(".")}: ${message}`, details: [{ path, message }] };
+          }
+        }
+        return { success: true, manifest };
       }
 
       const details = result.error.issues.map((issue) => ({

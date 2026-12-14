@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,13 +42,13 @@ INTEGRATION_INSTRUCTIONS = """接口联调必须加载 Harness 的 dsp-integrati
 
 class BridgeError(RuntimeError): pass
 
-def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 class TransientApiError(BridgeError):
     """A transport interruption for callers that can safely replay a request."""
 
 class JiraIntakeDeferred(BridgeError):
     """Keep a pending Jira intake queued until its current gates allow work."""
 
+def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 def digest(value): return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 def read_json(path):
     try:
@@ -151,21 +152,44 @@ class Api:
             cause = getattr(error, 'reason', error)
             raise TransientApiError(f'API 网络异常（{type(cause).__name__}）') from None
 
+_harness_import_lock = threading.RLock()
+
+
 def load_module(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec)
-    # Harness scripts import sibling modules; loading by file alone does not
-    # give them the search path that running the script directly would provide.
-    search_path=list(sys.path)
-    sys.path.insert(0,str(Path(path).resolve().parent))
-    sys.modules[name]=module
-    try:spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(name,None)
-        raise
-    finally:sys.path[:]=search_path
+    # A watcher and its receiver load Harness siblings concurrently. Keep an
+    # in-flight import's search list stable while switching Harness directories.
+    with _harness_import_lock:
+        original = sys.path
+        sys.path = [str(Path(path).resolve().parent), *original]
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+        finally:
+            sys.path = original
     return module
 
 def processes_for_run(run_id):
+    cfg = read_json(DEFAULT_CONFIG) if DEFAULT_CONFIG.is_file() else {}
+    if cfg.get('runtime_kind')=='deepseek':
+        from platform_support import process_table,windows_argv
+        python=cfg['seat_runtime']['sdkPython']
+        entry=str(Path(__file__).with_name('deepseek_terminal.py'))
+        expected=[python,'-I',entry,'--session-id',run_id]
+        found=[]
+        for pid,process in process_table().items():
+            if sys.platform=='win32':
+                argv=windows_argv(process['command'])
+                if argv and argv[0]=='' and process.get('image'):argv[0]=process['image']
+                if len(argv)==5 and argv[1]==expected[1] and argv[3:]==expected[3:] and all(
+                        os.path.normcase(argv[i])==os.path.normcase(expected[i]) for i in (0,2)):
+                    found.append(pid)
+            elif process['command']==' '.join(expected):
+                found.append(pid)
+        return sorted(found)
     if sys.platform=='win32':
         from platform_support import process_table,windows_argv,matches_claude
         executable=(read_json(DEFAULT_CONFIG).get('seat_runtime') or {}).get('claudeCommand')
@@ -245,12 +269,29 @@ def jira_fingerprint(issue):
     f=issue['fields']
     return digest({k:f.get(k) for k in ('summary','description','issuetype','parent','attachment')})
 
+def harness_seat_kind(root):
+    declaration = root / 'harness/seat.json'
+    if not declaration.exists():
+        return 'development'
+    if not declaration.is_file() or not declaration.resolve().is_relative_to(root.resolve()):
+        raise BridgeError('Harness 席位声明不可读或越界')
+    if read_json(declaration) != {'version': 1, 'kind': 'analysis'}:
+        raise BridgeError('Harness 席位声明无效或版本不受支持')
+    return 'analysis'
+
+
 class Bridge:
     def __init__(self,config_path=DEFAULT_CONFIG,agent=False):
         self.config_path=Path(config_path);self.cfg=read_json(self.config_path)
+        self.platform_dispatches={}
         self.root=Path(self.cfg['harness_root']).resolve()
-        self.jc=load_module('dsp7_jira_confirmation',self.root/'harness/scripts/jira_confirmation.py')
-        self.notify=load_module('dsp7_dingtalk_notify',self.root/'harness/scripts/dingtalk_notify.py')
+        self.seat_kind = self.cfg.get('harness_seat_kind', 'development')
+        if self.seat_kind == 'analysis':
+            if harness_seat_kind(self.root) != 'analysis':
+                raise BridgeError('已登记的分析 Harness 缺少席位声明，请检查工程版本与路径')
+        else:
+            self.jc=load_module('dsp7_jira_confirmation',self.root/'harness/scripts/jira_confirmation.py')
+            self.notify=load_module('dsp7_dingtalk_notify',self.root/'harness/scripts/dingtalk_notify.py')
         path=Path(self.cfg['database']);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
         self.db=sqlite3.connect(path,timeout=20);self.db.row_factory=sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL');self.db.execute('PRAGMA busy_timeout=20000')
@@ -290,6 +331,14 @@ class Bridge:
             c=read_json(credential)
             if c['companyId']!=self.cfg['company_id']:raise BridgeError('服务身份 company 不匹配')
             self.pc=Api(self.cfg['paperclip_url'].rstrip('/')+'/api',c['token'])
+    def __getattr__(self, name):
+        if self.__dict__.get('seat_kind') == 'analysis':
+            if name == 'jc':
+                raise BridgeError('分析席位使用需求分析评审流程，请在研发席位处理 Jira 工单确认')
+            if name == 'notify':
+                raise BridgeError('分析席位使用平台通知，请在席位详情配置通知')
+        raise AttributeError(name)
+
     def jira_config(self):
         if self.cfg.get('jira_dispatch_credentials'):
             if not getattr(self,'_jira_credentials',None):
@@ -731,14 +780,14 @@ Jira: {self.jira_config()[0]}/browse/{pilot['jira_key']}
     def _tick(self):
         if (Path(self.cfg['database']).parent/'upgrade-in-progress.json').exists():return []
         latest=read_json(self.config_path)
-        if any(latest.get(k)!=self.cfg.get(k) for k in ('agent_id','company_id','database','harness_root','paperclip_url','credential_file')):
+        if any(latest.get(k)!=self.cfg.get(k) for k in ('agent_id','company_id','database','harness_root','harness_seat_kind','paperclip_url','credential_file')):
             return [{'configuration_error':'接入身份或运行路径已变化，请重启本机接入桥'}]
         self.cfg=latest
         errors=[]
         from jira_dispatch import tick as dispatch_tick
         try:dispatch_tick(self)
         except (BridgeError,ValueError,OSError) as e:
-            self.cfg['_platform_dispatches']={}
+            self.platform_dispatches={}
             errors.append({'platform_dispatch_error':str(e)})
         from seat_control import tick as seat_tick
         try:seat_tick(self)
@@ -750,14 +799,16 @@ Jira: {self.jira_config()[0]}/browse/{pilot['jira_key']}
         from jira_intake import process_requests
         try:process_requests(self)
         except (BridgeError,ValueError,OSError) as e:errors.append({"web_intake_error":str(e)})
-        for row in self.db.execute('SELECT jira_key FROM pilots WHERE enabled=1').fetchall():
+        for row in self.db.execute("SELECT jira_key FROM pilots WHERE enabled=1 OR status='dispatch_block_pending'").fetchall():
             pilot=self.pilot(row['jira_key'])
             try:
                 from jira_dispatch import monitor
                 finishing=monitor(self,pilot)
                 if not finishing and self.pilot(pilot['jira_key'])['enabled']:self.tick_pilot(self.pilot(pilot['jira_key']))
             except BridgeError as e:
-                message=str(e);self.update(pilot['jira_key'],last_error=message)
+                message=str(e)
+                if self.pilot(pilot['jira_key'])['status']!='dispatch_block_pending':
+                    self.update(pilot['jira_key'],last_error=message)
                 errors.append({'jira_key':pilot['jira_key'],'error':message})
         try:
             from managed_sessions import drain
@@ -987,6 +1038,9 @@ def main():
             if args.command=='once':result={'errors':b.tick()}
             else:
                 from command_receiver import start_receiver
+                if sys.platform == 'win32':
+                    from windows_seat_update import confirm_candidate
+                    confirm_candidate(b)
                 receiver_stop=start_receiver(b.config_path)
                 print(json.dumps({'status':'watching','at':now()},ensure_ascii=False),flush=True)
                 base_delay=max(10,int(b.cfg.get('poll_seconds',20)));delay=base_delay

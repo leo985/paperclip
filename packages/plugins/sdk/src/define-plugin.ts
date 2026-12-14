@@ -49,6 +49,7 @@
  * ```
  */
 
+import type { DeliveryExtensionInvocation, DeliveryExtensionResult } from "@paperclipai/shared";
 import type { PluginContext } from "./types.js";
 import type {
   PluginEnvironmentAcquireLeaseParams,
@@ -326,6 +327,9 @@ export interface PluginDefinition {
    * access, capabilities, and checkout policy.
    */
   onApiRequest?(input: PluginApiRequestInput): Promise<PluginApiResponse>;
+
+  /** Run or poll a manifest-declared delivery extension. */
+  onEvaluateDeliveryExtension?(input: DeliveryExtensionInvocation): Promise<DeliveryExtensionResult>;
 
   /**
    * Called when Paperclip scans issue/comment/document content and asks this

@@ -11,12 +11,12 @@ export async function readAutomaticDeliverySource(
   plan: DeliveryPlan,
 ) {
   const parents = [...new Set(plan.mains.map((m) => m.key))].sort();
+  if (!parents.length) throw conflict("当前条目尚无主工单。请先完成需求分析、拆分主工单并同步条目来源");
   if (
-    !parents.length ||
     parents.length > 20 ||
     parents.some((k) => !/^[A-Z][A-Z0-9_]*-\d+$/.test(k))
   )
-    throw conflict("来源缺少有效主工单或超出自动读取范围");
+    throw conflict("来源主工单编号无效或超出自动读取范围");
   const { origin, token } = await deliveryJiraCredentials(
     db,
     companyId,

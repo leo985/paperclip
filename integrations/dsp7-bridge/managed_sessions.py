@@ -23,6 +23,8 @@ import uuid
 
 PART_BYTES=32768
 BATCH_BYTES=256*1024
+TERMINAL_BLOCK_BYTES=16*1024
+TERMINAL_SCAN_BYTES=1024*1024
 PARSER_VERSION=1
 MAX_LINE=128*1024*1024
 SECRET_KEY=re.compile(r'(?:api[_-]?key|appsecret|access[_-]?token|password|passwd|authorization|secret|pat[_-]?token)',re.I)
@@ -54,6 +56,8 @@ def connect(cfg):
       CREATE TABLE IF NOT EXISTS sessions(run_id TEXT PRIMARY KEY,task_id TEXT NOT NULL,server_id TEXT,info TEXT NOT NULL,collection_paused INTEGER NOT NULL DEFAULT 0,upload_paused INTEGER NOT NULL DEFAULT 0,ended INTEGER NOT NULL DEFAULT 0,finalized INTEGER NOT NULL DEFAULT 0,last_error TEXT,last_policy REAL NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS streams(run_id TEXT,stream_id TEXT,sequence INTEGER NOT NULL DEFAULT 0,acked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(run_id,stream_id));
       CREATE TABLE IF NOT EXISTS outbox(run_id TEXT,stream_id TEXT,sequence INTEGER,event_id TEXT UNIQUE,event TEXT NOT NULL,acked_at REAL,PRIMARY KEY(run_id,stream_id,sequence));
+      CREATE INDEX IF NOT EXISTS outbox_pending_work ON outbox(run_id) WHERE acked_at IS NULL AND stream_id!='terminal';
+      CREATE INDEX IF NOT EXISTS outbox_pending_terminal ON outbox(run_id) WHERE acked_at IS NULL AND stream_id='terminal';
       CREATE TABLE IF NOT EXISTS cursors(run_id TEXT,path TEXT,generation TEXT,offset INTEGER,identity TEXT,prefix TEXT,PRIMARY KEY(run_id,path));
       CREATE TABLE IF NOT EXISTS revisions(run_id TEXT,stream_id TEXT,content_id TEXT,revision TEXT,PRIMARY KEY(run_id,stream_id,content_id));
       CREATE TABLE IF NOT EXISTS metadata(run_id TEXT,key TEXT,value TEXT,PRIMARY KEY(run_id,key));
@@ -68,6 +72,9 @@ class Redactor:
         self.values.update(v for k,v in self.rules.get('secret_values',{}).items() if isinstance(v,str) and len(v)>=5)
         # Load only registered settings env for exact-value masking; never queue settings.
         settings=(cfg.get('seat_runtime') or {}).get('claudeSettingsFile')
+        if cfg.get('runtime_kind')=='deepseek':
+            from deepseek_seat import local_settings
+            self.values.add(local_settings(Path(cfg['database']).parent)['apiKey'])
         if settings:
             try:
                 for k,v in json.loads(Path(settings).read_text()).get('env',{}).items():
@@ -229,10 +236,33 @@ class Collector:
                 else:self.coverage('未支持的可见消息块：'+str(btype)[:80],stream,offset)
         elif typ=='system' and record.get('subtype') in ('compact_boundary','microcompact_boundary'):
             self.content(stream,'compact:'+generation+':'+str(offset),'compaction',dump(record.get('compactMetadata') or {'subtype':record.get('subtype')}),parent=parent,at=at)
-        elif typ in ('system','progress','summary','file-history-snapshot','queue-operation','last-prompt'):
+        elif typ in ('system','progress','summary','file-history-snapshot','queue-operation','last-prompt','custom-title'):
             # Internal bookkeeping is not automatically user-visible content.
             if typ=='system' and isinstance(record.get('content'),str):self.content(stream,'control:'+generation+':'+str(offset),'control',record['content'],parent=parent,at=at)
         else:self.coverage('未支持的来源记录类型：'+str(typ)[:80],stream,offset)
+    def terminal_block(self, source, first):
+        # A complete line is the minimum privacy and UTF-8 boundary. Keep excluded
+        # and malformed lines isolated so a single line cannot hide its neighbors.
+        def isolated(raw):
+            try:
+                return self.redactor.excluded(self.terminal_text(raw.decode('utf-8')))
+            except UnicodeDecodeError:
+                return True
+
+        if len(first)>=TERMINAL_BLOCK_BYTES or isolated(first):
+            return first
+        block=bytearray(first)
+        while len(block)<TERMINAL_BLOCK_BYTES:
+            position=source.tell()
+            line=source.readline(TERMINAL_BLOCK_BYTES-len(block))
+            if not line:
+                break
+            if not line.endswith(b'\n') or isolated(line):
+                source.seek(position)
+                break
+            block.extend(line)
+        return bytes(block)
+
     def read_source(self,file,stream,parser,final=False):
         if not file.is_file() or file.is_symlink():return
         stat=file.stat();key=str(file.resolve());identity=str(stat.st_dev)+':'+str(stat.st_ino)+':'+str(getattr(stat,'st_birthtime_ns',0))
@@ -252,12 +282,15 @@ class Collector:
                     self.db.execute('UPDATE cursors SET offset=? WHERE run_id=? AND path=?',(offset,self.run_id,key))
                     return
             count=0
-            while count<500:
+            scan_start=source.tell()
+            while count<500 and (stream!='terminal' or source.tell()-scan_start<TERMINAL_SCAN_BYTES):
                 begin=source.tell();line=source.readline(MAX_LINE+1)
                 if not line:break
                 if len(line)>MAX_LINE:
                     self.coverage('单行超过 128 MiB，暂停该来源；未跳过',stream,begin);break
                 if not line.endswith(b'\n') and not final:break
+                if stream=='terminal':
+                    line=self.terminal_block(source,line)
                 record_bytes=self.queued_bytes
                 self.db.execute('SAVEPOINT source_record')
                 try:
@@ -288,7 +321,8 @@ class Collector:
             self.db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?,?,?,?)',(self.run_id,str(file.resolve()),generation,offset,identity,sha(prefix)))
     def sources(self):
         projects=Path(os.environ.get('CLAUDE_CONFIG_DIR',str(Path.home()/'.claude')))/'projects'
-        mains=list(projects.glob('*/'+self.run_id+'.jsonl'))
+        mains=([self.folder/'deepseek-messages.jsonl'] if self.cfg.get('runtime_kind')=='deepseek'
+               else list(projects.glob('*/'+self.run_id+'.jsonl')))
         result=[]
         if len(mains)==1:
             main=mains[0]
@@ -296,16 +330,20 @@ class Collector:
             for sub in sorted((main.parent/self.run_id/'subagents').glob('*.jsonl')):
                 if sub.resolve().is_relative_to((main.parent/self.run_id).resolve()):result.append((sub,'sub:'+sub.stem,lambda line,stream,gen,pos:self.parse_record(json.loads(line),stream,gen,pos)))
         elif len(mains)>1:self.coverage('原生会话来源不唯一')
-        result.append((self.folder/'terminal.log','terminal',self.parse_terminal))
         result.append((self.folder/'collector-hooks.jsonl','hooks',self.parse_hook))
         state=Path(self.info['state_path'])
         effort=state.parent/'effort'/'events.jsonl'
         result.append((effort,'harness',self.parse_effort))
         result.append((state.parent/'platform-events.jsonl','gates',self.parse_gate))
+        result.append((self.folder/'terminal.log','terminal',self.parse_terminal))
         return result
-    def parse_terminal(self,line,stream,generation,offset):
+    @staticmethod
+    def terminal_text(line):
         text=re.sub(r'\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])','',line)
         text=re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]','',text)
+        return text
+    def parse_terminal(self,line,stream,generation,offset):
+        text=self.terminal_text(line)
         # Only text with a complete line is emitted; secrets split across PTY writes stay together.
         self.content(stream,generation+':'+str(offset),'terminal',text,offset=offset,generation=generation)
     def parse_hook(self,line,stream,generation,offset):
@@ -365,14 +403,14 @@ class Collector:
                         self.setmeta('current_state','waiting')
                         self.setmeta('waiting_resume',status=='resuming')
                 except (OSError,ValueError):pass
-            from pilot import atomic_json, read_json
+            from pilot import BridgeError, atomic_json, read_json
             progress=self.meta('work_progress')
             if progress and progress!=self.meta('published_work_progress'):
                 atomic_json(self.folder/'work-progress.json',progress)
                 self.setmeta('published_work_progress',progress)
             startup=None
             try:startup=read_json(self.folder/'startup-observation.json').get('reason')
-            except (OSError,ValueError):pass
+            except BridgeError:pass
             if startup:self.setmeta('current_state','waiting')
             if time.time()-self.meta('last_runtime_pulse',0)>=15:
                 observation={'queuedBytes':queued,'policy':'full-visible-redacted-v1','sourceFiles':len(self.sources()),'queueWarning':queued>=self.quota*.8,'waitingResume':self.meta('waiting_resume',False)}
@@ -381,9 +419,9 @@ class Collector:
                     if startup:observation['startupReason']=startup
                     try:
                         launch=read_json(self.folder/'session.json').get('claude_launch_options')
-                        if launch and launch.get('source') in ('local','seat','unattended_default') and 'extraArgs' in launch:
+                        if isinstance(launch,dict) and launch.get('source') in ('local','seat','unattended_default') and 'extraArgs' in launch:
                             observation['launchOptions']=launch
-                    except (OSError,ValueError):pass
+                    except BridgeError:pass
                 self.event('collector','observation',observation)
                 self.event('clock','execution',{'state':self.meta('current_state','unknown'),'source':'last explicit runtime boundary'})
                 self.setmeta('last_runtime_pulse',time.time())
@@ -407,18 +445,66 @@ class Collector:
     def status(self,error=None):
         row=self.row();streams=self.db.execute('SELECT stream_id,sequence,acked FROM streams WHERE run_id=?',(self.run_id,)).fetchall()
         info={'sessionId':row['server_id'],'policy':'full-visible-redacted-v1','pendingEvents':sum(s['sequence']-s['acked'] for s in streams),'collectionPaused':bool(row['collection_paused']),'uploadPaused':bool(row['upload_paused']),'finalized':bool(row['finalized']),'updatedAt':now(),'error':error,'capacityPaused':self.meta('capacity_paused',False),'sourceScanComplete':self.meta('scan_complete',False)}
+        if error and getattr(self,'upload_failure',None):
+            info['uploadFailure']=self.upload_failure
         from pilot import atomic_json
         atomic_json(self.folder/'collection-status.json',info)
+    def pending_batch(self):
+        # Both partial indexes walk pending rowids in insertion order, including
+        # queues created by older bridges. Each stream belongs to exactly one lane.
+        work=self.db.execute("""SELECT event FROM outbox WHERE run_id=? AND acked_at IS NULL
+                                AND stream_id!='terminal' ORDER BY rowid LIMIT 100""",(self.run_id,)).fetchall()
+        terminal=self.db.execute("""SELECT event FROM outbox WHERE run_id=? AND acked_at IS NULL
+                                    AND stream_id='terminal' ORDER BY rowid LIMIT 100""",(self.run_id,)).fetchall()
+        # Reserve early space for both lanes even when byte limits cut a batch short.
+        rows=work[:1]+terminal[:1]+work[1:80]+terminal[1:20]+work[80:]+terminal[20:]
+        events=[]
+        size=0
+        for row in rows[:100]:
+            event=json.loads(row['event'])
+            size+=len(json.dumps(event,ensure_ascii=False).encode())+2
+            if size>BATCH_BYTES-2048:
+                break
+            events.append(event)
+        return events
+
     def upload(self,max_batches=3):
+        from platform_support import fcntl
+        with (self.folder/'collector-upload.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            self.upload_locked(max_batches)
+
+    def upload_locked(self,max_batches):
         from pilot import Bridge
         from seats import seat_api,identity
         bridge=Bridge(Path(self.info['config_path']));api=seat_api(bridge);ident=identity(bridge);row=self.row()
+        self.upload_failure=None
+        def post(path,body):
+            started=time.monotonic()
+            try:
+                return api.request('POST',path,body)
+            except Exception as exc:
+                # The HTTP wrapper can include response bodies in its message.
+                # Only whitelist numeric status and exception type for diagnostics.
+                cause=exc.__cause__ or exc.__context__ or exc
+                code=getattr(cause,'code',None)
+                self.upload_failure={
+                    'runId':self.run_id,'endpoint':path.rsplit('/',1)[-1],
+                    'batchSize':len(body.get('events',[])),
+                    'elapsedMs':round((time.monotonic()-started)*1000),
+                    'errorType':type(getattr(cause,'reason',cause)).__name__,
+                    'httpStatus':code if isinstance(code,int) else None,
+                }
+                raise
         if not row['server_id']:
-            result=api.request('POST','/agents/'+self.cfg['agent_id']+'/managed-sessions',{**ident,'protocolVersion':1,'runId':self.run_id,'nativeSessionId':self.run_id,'taskId':row['task_id']})
+            result=post('/agents/'+self.cfg['agent_id']+'/managed-sessions',{**ident,'protocolVersion':1,'runId':self.run_id,'nativeSessionId':self.run_id,'taskId':row['task_id']})
             with self.db:self.db.execute('UPDATE sessions SET server_id=? WHERE run_id=?',(result['sessionId'],self.run_id))
             row=self.row()
         endpoint='/agents/'+self.cfg['agent_id']+'/managed-sessions/'+row['server_id']
-        receipt=api.request('POST',endpoint+'/receipts',ident)
+        receipt=post(endpoint+'/receipts',ident)
         if receipt.get('deleted'):
             with self.db:
                 for table in ('outbox','revisions','metadata','cursors'):
@@ -438,14 +524,9 @@ class Collector:
             self.status();return
         if receipt['uploadPaused']:self.status();return
         for _ in range(max_batches):
-            rows=self.db.execute('SELECT event FROM outbox WHERE run_id=? AND acked_at IS NULL ORDER BY rowid LIMIT 100',(self.run_id,)).fetchall()
-            events=[];size=0
-            for item in rows:
-                data=json.loads(item['event']);length=len(item['event'].encode())
-                if size+length>BATCH_BYTES-2048:break
-                events.append(data);size+=length
+            events=self.pending_batch()
             if not events:break
-            response=api.request('POST',endpoint+'/events',{**ident,'protocolVersion':1,'events':events})
+            response=post(endpoint+'/events',{**ident,'protocolVersion':1,'events':events})
             with self.db:
                 for stream in response['streams']:
                     self.db.execute('UPDATE outbox SET acked_at=? WHERE run_id=? AND stream_id=? AND sequence<=? AND acked_at IS NULL',(time.time(),self.run_id,stream['streamId'],stream['ackSequence']))
@@ -453,7 +534,7 @@ class Collector:
         pending=self.db.execute('SELECT 1 FROM outbox WHERE run_id=? AND acked_at IS NULL LIMIT 1',(self.run_id,)).fetchone()
         if self.row()['ended'] and self.meta('scan_complete',False) and not pending:
             streams=[{'streamId':s['stream_id'],'sequence':s['sequence']} for s in self.db.execute('SELECT stream_id,sequence FROM streams WHERE run_id=?',(self.run_id,))]
-            api.request('POST',endpoint+'/finalize',{**ident,'streams':streams})
+            post(endpoint+'/finalize',{**ident,'streams':streams})
             with self.db:self.db.execute('UPDATE sessions SET finalized=1 WHERE run_id=?',(self.run_id,))
         with self.db:
             self.db.execute('UPDATE sessions SET last_error=NULL WHERE run_id=?',(self.run_id,))
@@ -504,6 +585,9 @@ def drain(bridge):
                             collector.coverage('采集器恢复补采，请核对源端结束与缺口')
                             collector.event('collector','lifecycle',{'state':'exited','boundary':'recovered_after_interruption'})
                             collector.db.execute('UPDATE sessions SET ended=1 WHERE run_id=?',(collector.run_id,))
+                elif available and not collector.row()['ended'] and not collector.row()['finalized']:
+                    # The supervisor can outlive its collector. Resume from committed cursors.
+                    collector.scan()
             collector.upload(1)
         except Exception:collector.status('等待补传；请检查服务器连接、设备权限或采集规则')
         finally:collector.db.close()

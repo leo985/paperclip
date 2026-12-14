@@ -19,6 +19,19 @@ it("ordinary seat owners cannot dispatch upgrades",async()=>{mocks.admin=false;a
 it("unsupported clients require bootstrap and cannot dispatch",async()=>{await show({...seat,presence:{...seat.presence,capabilities:[]}});expect(button("下发客户端升级")?.disabled).toBe(true);expect(container.textContent).toContain("请先在原电脑按下方步骤更新一次");});
 it("queued requests expose explicit cancellation",async()=>{mocks.status.mockResolvedValue({requestId:"request",targetSha256:"b".repeat(64),status:"queued",message:"等待"});await show();await act(async()=>button("取消升级请求")!.click());expect(mocks.cancel).toHaveBeenCalledWith("company","seat","request","b".repeat(64));});
 
+it("shows the failed request log in a collapsed section beside the status", async () => {
+  mocks.status.mockResolvedValue({
+    requestId: "upgrade-request", targetSha256: "b".repeat(64), status: "failed", message: "本机升级失败，已收到升级日志",
+    diagnostic: { events: ["task_start", "permission_denied"], exitCode: 2, windowsError: "0x80070005" },
+  });
+  await show();
+  const details = [...container.querySelectorAll("details")].find(item => item.querySelector("summary")?.textContent === "查看升级日志");
+  expect(details?.open).toBe(false);
+  expect(details?.textContent).toContain("启动计划任务失败");
+  expect(details?.textContent).toContain("退出码 2 · 0x80070005");
+  expect(details?.textContent).toContain("upgrade-request");
+});
+
 async function expand() {
   await act(async () => button("更新客户端")!.click());
   return container.querySelector("select")!;

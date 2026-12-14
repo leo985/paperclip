@@ -27,7 +27,7 @@ describe("read-only delivery routes",()=>{
    const input=fixture(),plan=normalizeDeliverySnapshot(input),snapshotId="22222222-2222-4222-8222-222222222222";
    const snapshot={id:snapshotId,projectId:input.projectId,demandNo:plan.demandNo,plan};
    const task={id:"task",title:"title",status:"done",runStatus:"running",description:'<!-- DSP7-JIRA-INTAKE '+JSON.stringify({project_id:input.projectId,jira_key:"ATSES-2"})+' -->'};
-   const ok=appFor([[snapshot],[{id:input.projectId}],[{id:"analysis",state:"waiting"}],[task,{...task,id:"wrong-project",description:task.description.replace(input.projectId,companyId)},{...task,id:"bad-json",description:"<!-- DSP7-JIRA-INTAKE broken -->"}],[],[],[]]);
+   const ok=appFor([[snapshot],[{id:input.projectId}],[{id:"analysis",state:"waiting"}],[task,{...task,id:"wrong-project",description:task.description.replace(input.projectId,companyId)},{...task,id:"bad-json",description:"<!-- DSP7-JIRA-INTAKE broken -->"}],[],[],[],[{config:{}}]]);
    const r=await request(ok.app).get(base+"/entries/"+snapshotId);expect(r.status).toBe(200);expect(r.body.tasks).toEqual([expect.objectContaining({id:"task",jiraKey:"ATSES-2",status:"done",runStatus:"running"})]);expect(r.body.tasks[0]).not.toHaveProperty("description");expect(r.body.analyses[0].state).toBe("waiting");expect(ok.writes).toEqual([]);
    expect((await request(appFor([[]]).app).get(base+"/entries/"+snapshotId)).status).toBe(404);
  });
@@ -64,7 +64,7 @@ describe("read-only delivery routes",()=>{
  });
  it("reuses duplicates and audits new snapshots without dispatch",async()=>{
    const input=fixture(),fingerprint=normalizeDeliverySnapshot(input).fingerprint;
-   const prior=appFor([[{id:input.projectId}],[{id:"prior"}]]);const r=await request(prior.app).post(base+"/import").send({...input,fingerprint});expect(r.body.existing).toBe(true);expect(prior.writes).toEqual([]);
+   const prior=appFor([[{id:input.projectId}],[{id:"prior",plan:normalizeDeliverySnapshot(input)}]]);const r=await request(prior.app).post(base+"/import").send({...input,fingerprint});expect(r.body.existing).toBe(true);expect(prior.writes).toEqual([]);
    const fresh=appFor([[{id:input.projectId}],[]]);const saved=await request(fresh.app).post(base+"/import").send({...input,fingerprint});expect(saved.status).toBe(200);expect(fresh.writes).toHaveLength(2);expect(fresh.writes[1]).toMatchObject({action:"delivery.snapshot.imported",details:{executionGranted:false}});
  });
 });

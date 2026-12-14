@@ -3,9 +3,10 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, budgetPolicies, companies, costEvents, createDb, heartbeatRuns, issues, seatExecutionPermits } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import * as budgets from "./budgets.js";
 import { seatPermitService } from "./seat-execution-permits.js";
 import { seatOccupancy } from "./seat-concurrency.js";
 const support = await getEmbeddedPostgresTestSupport();
@@ -69,6 +70,30 @@ const support = await getEmbeddedPostgresTestSupport();
     time += 60_001;expect(await service.renew(f)).toMatchObject({ alive: false, reason: "permit_expired" });
     time -= 60_000;expect((await service.renew(f)).alive).toBe(false);
   });
+  it("rejects a renewal when verification crosses the original deadline", async () => {
+    const f = await seed(), started = Date.now();
+    const clock = vi.fn(() => started);
+    const service = seatPermitService(db, clock);
+    await service.issue(f);
+    clock.mockReturnValueOnce(started + 59_900).mockReturnValue(started + 60_001);
+    expect(await service.renew(f)).toMatchObject({alive: false, reason: "permit_expired"});
+  });
+  it("preserves the existing deadline on an unavailable eligibility check and accepts a verified retry", async () => {
+    const f = await seed(), service = seatPermitService(db);
+    await service.issue(f);
+    const read = () => db.select().from(seatExecutionPermits).where(eq(seatExecutionPermits.runId, f.runId));
+    const [before] = await read();
+    const unavailable = vi.spyOn(budgets, "budgetService").mockImplementationOnce(() => { throw new Error("read interrupted"); });
+    try {
+      await expect(service.renew(f)).rejects.toMatchObject({ status: 503 });
+      const [after] = await read();
+      expect(after.expiresAt).toEqual(before.expiresAt);
+      expect(after.revokedAt).toBeNull();
+    } finally {
+      unavailable.mockRestore();
+    }
+    expect((await service.renew(f)).alive).toBe(true);
+  });
   it("revokes on manual pause and permits a durable exit receipt without claiming full stop verification", async () => {
     const f = await seed(), service = seatPermitService(db);await service.issue(f);
     await db.update(agents).set({ status: "paused", pauseReason: "manual" }).where(eq(agents.id, f.agentId));
@@ -129,5 +154,70 @@ finally:
     ]);
     await db.insert(costEvents).values({ companyId: f.companyId, agentId: f.agentId, provider: "test", model: "test", costCents: 2, occurredAt: new Date() });
     expect((await service.renew(f)).alive).toBe(false);
+  });
+  it("accepts a fresh Windows restart after a terminated delivery run's original permit expires", async () => {
+    const f = await seed();
+    const started = Date.now();
+    let checked = started;
+    const service = seatPermitService(db, () => checked);
+    await service.issue(f);
+    const proof = (booted: number) => ({
+      protocolVersion: 1 as const,
+      runId: f.runId,
+      isolation: "windows-restart" as const,
+      bootedAt: new Date(booted).toISOString(),
+      observedAt: new Date(checked).toISOString(),
+    });
+    await db.update(seatExecutionPermits).set({
+      executionRoute: { capability: { root: "D:\\Harness" } } as typeof seatExecutionPermits.$inferSelect.executionRoute,
+    }).where(eq(seatExecutionPermits.runId, f.runId));
+    checked += 70_000;
+    await expect(service.observeExit(f, proof(started + 66_000))).rejects.toThrow("原交付运行已结束");
+    await db.update(heartbeatRuns).set({
+      status: "cancelled",
+      finishedAt: new Date(started + 20_000),
+      contextSnapshot: { issueId: f.taskId, deliveryWorkflowId: randomUUID() },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await expect(service.observeExit(f, proof(started + 50_000))).rejects.toThrow("Windows 重启");
+    await expect(service.observeExit({ ...f, lease: randomUUID() }, proof(started + 66_000))).rejects.toThrow("不匹配");
+    expect(await service.observeExit(f, proof(started + 66_000))).toMatchObject({ executionStopVerified: true });
+    expect(await service.observeExit(f, proof(started + 66_000))).toMatchObject({ executionStopVerified: true });
+    const [stored] = await db.select().from(seatExecutionPermits).where(eq(seatExecutionPermits.runId, f.runId));
+    expect(stored?.treeStopProof).toMatchObject({ isolation: "windows-restart", runId: f.runId });
+    expect(stored?.revokedAt).toBeInstanceOf(Date);
+  });
+  it("verifies the original Windows supervisor exit without accepting a different run, machine, or stale observation", async () => {
+    const f = await seed(), started = Date.now();
+    let checked = started;
+    const service = seatPermitService(db, () => checked);
+    await service.issue(f);
+    await db.update(seatExecutionPermits).set({
+      executionRoute: { capability: { root: "D:\\Harness" } } as typeof seatExecutionPermits.$inferSelect.executionRoute,
+    }).where(eq(seatExecutionPermits.runId, f.runId));
+    const timestamp = (ms: number) => new Date(ms).toISOString();
+    const proof = {
+      protocolVersion: 1 as const, runId: f.runId, isolation: "windows-job-supervisor-exit" as const,
+      supervisorPid: 1234, wrapperPid: 1235, claudePid: 1236, supervisorStartedAt: timestamp(started + 1000),
+      firstObservedAt: timestamp(started + 69_700), observedAt: timestamp(started + 70_000),
+    };
+    checked += 70_000;
+    await expect(service.observeExit(f, proof)).rejects.toThrow("原交付运行已结束");
+    await db.update(heartbeatRuns).set({
+      status: "cancelled", finishedAt: new Date(started + 10_000),
+      contextSnapshot: { issueId: f.taskId, deliveryWorkflowId: randomUUID() },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await expect(service.observeExit(f, { ...proof, runId: randomUUID() })).rejects.toThrow("不属于该运行");
+    await expect(service.observeExit({ ...f, machineId: randomUUID() }, proof)).rejects.toThrow("回执与许可不匹配");
+    await expect(service.observeExit({ ...f, lease: randomUUID() }, proof)).rejects.toThrow("回执与许可不匹配");
+    await expect(service.observeExit(f, { ...proof, firstObservedAt: proof.observedAt })).rejects.toThrow("退出证据无效");
+    await expect(service.observeExit(f, { ...proof, wrapperPid: proof.supervisorPid })).rejects.toThrow("退出证据无效");
+    await expect(service.observeExit(f, { ...proof, supervisorStartedAt: proof.firstObservedAt })).rejects.toThrow("退出证据无效");
+    checked += 120_001;
+    await expect(service.observeExit(f, proof)).rejects.toThrow("近期证据");
+    checked -= 120_001;
+    expect(await service.observeExit(f, proof)).toMatchObject({ executionStopVerified: true });
+    const [stored] = await db.select().from(seatExecutionPermits).where(eq(seatExecutionPermits.runId, f.runId));
+    expect(stored?.treeStopProof).toMatchObject(proof);
+    expect(stored?.revokedAt).toBeInstanceOf(Date);
   });
 });

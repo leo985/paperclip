@@ -14,6 +14,7 @@ export const completedDeliverySource = (status: string) =>
     "完成",
     "已关闭",
     "关闭",
+    "已解决",
     "已发版",
     "已发布",
     "done",

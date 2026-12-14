@@ -49,6 +49,10 @@ class ExecutionPermit:
         if child is not None: self.terminate(child)
         if self.expired: raise BridgeError('执行许可到期，已要求停止受管进程')
 
+    def invalidate(self):
+        with self.lock:
+            self.expired = True
+
     def attach(self, child):
         with self.lock: self.child = child
         self.check()

@@ -24,6 +24,7 @@
  * @see PLUGIN_SPEC.md §10 — Package Contract
  * @see PLUGIN_SPEC.md §12 — Process Model
  */
+import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { existsSync } from "node:fs";
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -2325,6 +2326,7 @@ export function pluginLoader(
       // 5. Spawn worker process
       // ------------------------------------------------------------------
       const workerOptions: WorkerStartOptions = {
+        ...(manifest.deliveryExtensions?.length ? { deliveryBundle: { root: packageRoot, digest: distributionBundleDigest(packageRoot) } } : {}),
         entrypointPath: workerEntrypoint,
         manifest,
         config,
@@ -2356,6 +2358,9 @@ export function pluginLoader(
 
       await workerManager.startWorker(pluginId, workerOptions);
       registered.worker = true;
+      if (workerOptions.deliveryBundle) {
+        await registry.update(pluginId, { deliveryArtifactDigest: workerOptions.deliveryBundle.digest });
+      }
 
       log.info(
         { pluginId, pluginKey },

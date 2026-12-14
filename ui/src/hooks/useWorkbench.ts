@@ -7,10 +7,10 @@ import { workbenchActions, workbenchTab } from "@/lib/workbench";
 import { useManagementAccess } from "./useManagementAccess";
 import { useManagementOverview } from "./useManagementOverview";
 
-export function useWorkbench(companyId: string) {
+export function useWorkbench(companyId: string, personalTab?: "pending" | "following") {
   const [params] = useSearchParams();
   const access = useManagementAccess();
-  const tab = workbenchTab(params, access.canManage);
+  const tab = personalTab ?? workbenchTab(params, access.canManage);
   const scope = tab === "organization" || tab === "diagnostics" ? "company" : "mine";
   const work = useManagementOverview(companyId, scope);
   const analysis = useQuery({ queryKey: ["workbench-analysis-actions", companyId], queryFn: () => analysisApi.pendingActions(companyId), refetchInterval: 10000, retry: false });

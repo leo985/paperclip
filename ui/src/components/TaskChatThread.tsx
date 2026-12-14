@@ -1,3 +1,4 @@
+import { useTaskCollaborationKind } from "@/lib/task-collaboration-kind";
 import { uiTextFormat,  uiText } from "@/i18n/interface";
 import type { ActivityEvent } from "@paperclipai/shared";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
@@ -544,7 +545,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     resumeAssigneePending = false,
     onOpenSkill,
   } = props;
+  const collaborationKind = useTaskCollaborationKind();
+  const allowGenericRetry = collaborationKind === "ordinary";
   const retryFailedRunHandler =
+    !allowGenericRetry ||
     isTerminalIssueStatus(issueStatus) ||
     interactions?.some((interaction) => interaction.status === "pending") ||
     requiresExecutionReconciliation(props.recoveryAction?.cause) ||
@@ -575,6 +579,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     })
       ? undefined
       : onRetryFailedRun;
+  const analysisHistory = collaborationKind === "analysis";
   const canRetryFailedRun = Boolean(retryFailedRunHandler);
   const queryClient = useQueryClient();
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
@@ -1641,7 +1646,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? "You can retry this message now."
             : "Your message is preserved.";
         const aiRequest = interactions?.find((interaction) => interaction.kind === "connection_intent" && interaction.payload.purpose === "ai" && interaction.sourceRunId === source.id);
-        const detail = aiRequest
+        const detail = analysisHistory
+          ? `分析运行记录（${code}）。`
+          : aiRequest
           ? aiRequest.status === "pending"
             ? "The selected AI account is unavailable. Fix it in the connection card."
             : "This run stopped because its AI account was unavailable."
@@ -2038,6 +2045,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     };
   }, [
     orderedEntries,
+    analysisHistory,
     canRetryFailedRun,
     interactions,
     runs,
@@ -2860,7 +2868,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     renderMessageActions={renderMessageActions}
                     renderQueuedAction={renderQueuedAction}
                     onTryAgainNoLiveExecutionPath={
-                      issueStatus === "blocked" &&
+                      allowGenericRetry && issueStatus === "blocked" &&
                       !requiresExecutionReconciliation(
                         props.recoveryAction?.cause,
                       ) &&

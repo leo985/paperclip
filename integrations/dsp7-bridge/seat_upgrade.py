@@ -36,7 +36,7 @@ def service_file():
 
 def windows_service(script, bridge, alternative_bridge=None):
     from platform_support import powershell
-    from seat_profiles import service_suffix,windows_watch_arguments
+    from seat_profiles import service_suffix,windows_watch_arguments,windows_task_arguments
     if 'Export-ScheduledTask' in script:stage='备份旧计划任务'
     elif 'Unregister-ScheduledTask' in script:stage='停止并移除计划任务'
     elif 'Stop-ScheduledTask' in script:stage='停止计划任务'
@@ -46,8 +46,8 @@ def windows_service(script, bridge, alternative_bridge=None):
         return powershell("""$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);
 $name='Zhiyan-Seat-Bridge-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value+$env:PAPERCLIP_TASK_SUFFIX;
 $task=Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue;
-if($task){if($task.Actions.Count -ne 1 -or ($task.Actions.Arguments -ne $env:PAPERCLIP_OLD_ARGUMENTS -and $task.Actions.Arguments -ne $env:PAPERCLIP_ALT_ARGUMENTS)){throw 'Unknown seat task; refusing to replace it'};
-"""+script+'\n}', env=dict(os.environ,PAPERCLIP_TASK_SUFFIX=service_suffix(),PAPERCLIP_OLD_ARGUMENTS=windows_watch_arguments(bridge),PAPERCLIP_ALT_ARGUMENTS=windows_watch_arguments(alternative_bridge or bridge)))
+if($task){if($task.Actions.Count -ne 1 -or ($task.Actions.Arguments -ne $env:PAPERCLIP_OLD_ARGUMENTS -and $task.Actions.Arguments -ne $env:PAPERCLIP_ALT_ARGUMENTS -and $task.Actions.Arguments -ne $env:PAPERCLIP_FIXED_ARGUMENTS)){throw 'Unknown seat task; refusing to replace it'};
+"""+script+'\n}', env=dict(os.environ,PAPERCLIP_TASK_SUFFIX=service_suffix(),PAPERCLIP_FIXED_ARGUMENTS=windows_task_arguments() if 'Unregister-ScheduledTask' not in script else windows_watch_arguments(bridge),PAPERCLIP_OLD_ARGUMENTS=windows_watch_arguments(bridge),PAPERCLIP_ALT_ARGUMENTS=windows_watch_arguments(alternative_bridge or bridge)))
     except subprocess.CalledProcessError as error:
         raise upgrade_subprocess_error(stage,error) from None
 
@@ -129,7 +129,7 @@ def acquire_upgrade_lock(stream, timeout=20):
             time.sleep(.2)
 
 
-def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=False, agent_id=None):
+def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=False, agent_id=None, recover_windows=False):
     from pilot import Bridge, atomic_json, read_json
     from platform_support import fcntl, private_directory
     import uuid
@@ -150,6 +150,8 @@ def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=Fal
         b.cfg=read_json(config)
         marker=runtime/'upgrade-in-progress.json'
         pending=read_json(marker) if marker.exists() else None
+        if recover_windows and (not pending or not pending.get('windowsTransaction')):
+            return
         recovering=bool(pending)
         migration_id=None;remote=None;completed=False;keep_marker=False
         if pending:
@@ -182,6 +184,12 @@ def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=Fal
         if not recovering and not migration_id and old_bridge.resolve()==new_bridge.resolve() and b.cfg.get('execution_transport')=='outbound':
             install_cli(root,new_bridge,previous_bridge=old_bridge)
             print('本机已是网站当前版本，命令入口已重新核验。');return
+        fixed_windows = (
+            sys.platform == "win32" and not no_service and not migration_id
+            and b.cfg.get("execution_transport") == "outbound"
+            and (new_bridge / 'windows_seat_launcher.py').is_file()
+            and (not recovering or bool(pending.get("windowsTransaction")))
+        )
         file=service_file();service_exists=False
         if not no_service:
             if sys.platform=='win32':
@@ -198,6 +206,7 @@ def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=Fal
                 service_exists=True
         launcher_path=None
         paths=[config]
+        if fixed_windows:paths.append(config.parent / "bridge-version.json")
         if not service_suffix():paths.append(root/'.harness-local.json')
         if file and not no_service:paths.append(file)
         if sys.platform!='win32':paths.append(Path.home()/'.local/bin'/cli_name())
@@ -220,15 +229,28 @@ def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=Fal
             atomic_json(backup/'modes.json',{str(p):mode for p,mode in modes.items()})
             for i,(p,data) in enumerate(originals.items()):
                 if data is not None:(backup/str(i)).write_bytes(data);(backup/str(i)).chmod(0o600)
-            if sys.platform=='win32' and service_exists:
+            if sys.platform=='win32' and service_exists and not fixed_windows:
                 task_xml=windows_service('Export-ScheduledTask -TaskName $name',old_bridge).stdout
                 (backup/'scheduled-task.xml').write_text(task_xml,encoding='utf-8')
             atomic_json(backup/'files.json',{str(p):str(i) if data is not None else None for i,(p,data) in enumerate(originals.items())})
-            atomic_json(marker,{'oldBridge':str(old_bridge),'newBridge':str(new_bridge),'backup':str(backup),'migrationId':migration_id,'agentId':b.cfg['agent_id'],'noService':no_service})
+            atomic_json(marker,{'oldBridge':str(old_bridge),'newBridge':str(new_bridge),'backup':str(backup),'migrationId':migration_id,'agentId':b.cfg['agent_id'],'noService':no_service, **({'windowsTransaction': True, 'hadService': service_exists} if fixed_windows else {})})
+        nonce = uuid.uuid4().hex
+        def windows_phase(phase):
+            record = read_json(marker)
+            record['windowsPhase'] = phase
+            record['nonce'] = nonce
+            atomic_json(marker, record)
+
         had_service=(backup/'scheduled-task.xml').is_file() if sys.platform=='win32' else bool(file and originals.get(file))
         stopped=False;watch_lock=None;install_attempted=False
         if migration_id:keep_marker=True
         def stop():
+            if fixed_windows:
+                from windows_seat_update import prepare_task, wait_for_exit
+                prepare_task(old_bridge, new_bridge, backup)
+                windows_phase('pause')
+                wait_for_exit(b, old_bridge)
+                return
             if not service_exists:return
             if sys.platform=='darwin':
                 target='gui/'+str(os.getuid())+'/'+service_label()
@@ -237,6 +259,11 @@ def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=Fal
             elif sys.platform=='linux':subprocess.run(['systemctl','--user','stop','paperclip-dsp7-bridge'+service_suffix()+'.service'],check=True,capture_output=True)
             else:windows_service('Stop-ScheduledTask -TaskName $name; Unregister-ScheduledTask -TaskName $name -Confirm:$false',old_bridge,new_bridge if recovering else None)
         try:
+            if recover_windows:
+                # A crashed updater released its OS lock. Restore its original snapshot.
+                stopped = bool(pending.get('hadService') and pending.get('windowsPhase'))
+                install_attempted = Path(b.cfg.get('quick_setup', {}).get('bridge', '')) == new_bridge
+                raise RuntimeError('升级进程意外退出，恢复上一个健康版本')
             with upgrade_step('核验本机空闲状态'):assert_idle(b)
             with upgrade_step('停止旧后台服务'):stop()
             stopped=True
@@ -270,9 +297,13 @@ def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=Fal
             if file and not no_service and file.exists():file.unlink()
             fcntl.flock(watch_lock,fcntl.LOCK_UN);watch_lock.close();watch_lock=None
             if not no_service:
+                if fixed_windows:windows_phase('starting')
                 install_attempted=True
                 installed=subprocess.run([sys.executable,str(new_bridge/'install_service.py')],check=True,capture_output=True,text=True)
                 if installed.stdout.strip():print(installed.stdout.strip())
+                if fixed_windows and not (runtime / 'seat-offline.json').exists():
+                    from windows_seat_update import wait_for_candidate
+                    wait_for_candidate(runtime, nonce, (new_bridge / '.bundle-sha256').read_text().strip())
             if migration_id:
                 result=migration_request(b,'finish',migration_id)
                 if result['state']!='completed':raise RuntimeError('服务端未确认迁移完成，请重试原命令。')
@@ -293,9 +324,14 @@ def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=Fal
                     keep_marker=True
                     raise RuntimeError('迁移结果暂时无法确认，已保留原身份与恢复记录。请网络恢复后重新执行原更新命令；不要删除配置或重建席位。记录：'+str(marker)) from None
             if not completed:
+                if fixed_windows:keep_marker=True
                 if install_attempted:
                     try:
-                        if sys.platform=='win32':windows_service('Stop-ScheduledTask -TaskName $name; Unregister-ScheduledTask -TaskName $name -Confirm:$false',new_bridge)
+                        if fixed_windows:
+                            from windows_seat_update import wait_for_exit
+                            windows_phase('pause')
+                            wait_for_exit(b, new_bridge)
+                        elif sys.platform=='win32':windows_service('Stop-ScheduledTask -TaskName $name; Unregister-ScheduledTask -TaskName $name -Confirm:$false',new_bridge)
                         elif sys.platform=='linux':subprocess.run(['systemctl','--user','stop','paperclip-dsp7-bridge'+service_suffix()+'.service'],check=True,capture_output=True)
                         else:subprocess.run(['launchctl','bootout','gui/'+str(os.getuid())+'/'+service_label()],capture_output=True)
                     except Exception:
@@ -309,7 +345,14 @@ def upgrade(config, root, old_bridge, new_bridge, *, install_cli, no_service=Fal
                     else:
                         temporary=p.with_name(p.name+'.upgrade-restore')
                         temporary.write_bytes(data);temporary.chmod(modes[p]);os.replace(temporary,p)
-                if stopped and had_service:
+                if fixed_windows and stopped and service_exists:
+                    windows_phase('restored')
+                    from install_service import install_windows_service
+                    if not (runtime / 'seat-offline.json').exists():
+                        install_windows_service(old_bridge)
+                    from install_watchdog import install
+                    install(old_bridge)
+                if stopped and had_service and not fixed_windows:
                     try:
                         if sys.platform=='win32' and (backup/'scheduled-task.xml').is_file():
                             from platform_support import powershell

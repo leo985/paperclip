@@ -1,7 +1,8 @@
 import {randomUUID} from "node:crypto";
+import {inArray} from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import {beforeAll,afterAll,describe,expect,it} from "vitest";
+import {beforeAll,afterAll,describe,expect,it,vi} from "vitest";
 import {createDb,companies,agents,issues,heartbeatRuns,managedSessions,managedEvents,projects,deliverySnapshots} from "@paperclipai/db";
 import {deliveryInsightsRoutes} from "./delivery-insights.js";
 import {getEmbeddedPostgresTestSupport,startEmbeddedPostgresTestDatabase} from "../__tests__/helpers/embedded-postgres.js";
@@ -35,6 +36,68 @@ const support=await getEmbeddedPostgresTestSupport();
   expect((await request(appFor()).get(`/companies/${other}/delivery-insights`)).status).toBe(403);
   expect((await request(appFor()).get(`/companies/${cid}/delivery-insights?ownerId=other-user`)).status).toBe(403);
   expect((await request(appFor()).get(`/companies/${cid}/delivery-insights?projectId=${randomUUID()}`)).status).toBe(403);
+ });
+ it("preserves pre-week phases and clips a crossing session to the Shanghai week", async () => {
+  const monday = Date.parse("2024-06-03T00:00:00+08:00");
+  const at = (seconds: number) => new Date(monday + seconds * 1000);
+  const oldTask = randomUUID(), crossingTask = randomUUID();
+  const oldSession = randomUUID(), crossingSession = randomUUID();
+  await db.insert(issues).values([oldTask, crossingTask].map(id => ({
+    id, companyId: cid, title: "Week boundary", projectId: pid, assigneeAgentId: sid, status: "in_progress",
+  })));
+  try {
+    await db.insert(managedSessions).values([
+      {id: oldSession, taskId: oldTask, startedAt: at(-180), endedAt: at(-30)},
+      {id: crossingSession, taskId: crossingTask, startedAt: at(-20), endedAt: at(80)},
+    ].map(s => ({...s, companyId: cid, seatId: sid, runId: run, ownerUserId: "owner",
+      nativeSessionId: randomUUID(), machineId: randomUUID(), machineFingerprint: "a".repeat(64)})));
+    const event = (sessionId: string, seconds: number, eventType: string, payload: Record<string, unknown>) => ({
+      sessionId, companyId: cid, eventId: randomUUID(), streamId: "main", sequence: 200 + seconds,
+      eventType, occurredAt: at(seconds), observedAt: at(seconds), sourceGeneration: "1", sourceOffset: 0, digest: "fixture", payload,
+    });
+    await db.insert(managedEvents).values([
+      event(oldSession, -160, "phase", {phase:"P2"}), event(oldSession, -130, "execution", {state:"executing"}),
+      event(oldSession, -45, "phase", {phase:"P3"}),
+      event(crossingSession, -20, "phase", {phase:"P2"}), event(crossingSession, -19, "execution", {state:"executing"}),
+      event(crossingSession, 40, "execution", {state:"waiting"}), event(crossingSession, 50, "phase", {phase:"P3"}),
+    ]);
+    const r = await request(appFor()).get(`/companies/${cid}/delivery-insights?period=week&date=2024-06-05`);
+    expect(r.status).toBe(200);
+    expect(r.body.tasks.find((t: {taskId: string}) => t.taskId === oldTask)).toMatchObject({
+      state:"stopped", phase:{name:"P3"}, phaseTimings:[], conversation:{sessions:1},
+      executingMs:0, waitingMs:0, unknownMs:0,
+    });
+    expect(r.body.tasks.find((t: {taskId: string}) => t.taskId === crossingTask)).toMatchObject({
+      state:"stopped", phase:{name:"P3"}, executingMs:40000, waitingMs:40000, unknownMs:0,
+      phaseTimings:[{name:"P2", executingMs:40000, waitingMs:10000}, {name:"P3", executingMs:0, waitingMs:30000}],
+    });
+  } finally {
+    await db.delete(issues).where(inArray(issues.id, [oldTask, crossingTask]));
+  }
+ });
+ it("shares three database read slots across five reports and releases slots on error", async () => {
+  const app = appFor();
+  const prepared = db.select().from(agents).prepare("report_slot_fixture");
+  const proto = Object.getPrototypeOf(prepared) as typeof prepared;
+  const execute = proto.execute;
+  let active = 0, peak = 0, failNext = true;
+  const spy = vi.spyOn(proto, "execute").mockImplementation(async function (this: typeof prepared, ...args: Parameters<typeof execute>) {
+    active++;
+    peak = Math.max(peak, active);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 3));
+      if (failNext) { failNext = false; throw new Error("fixture query failure"); }
+      return await execute.apply(this, args);
+    } finally { active--; }
+  });
+  try {
+    const url = `/companies/${cid}/delivery-insights?scope=mine`;
+    const results = await Promise.all(Array.from({length:5}, () => request(app).get(url)));
+    expect(results.map(r => r.status).sort()).toEqual([200,200,200,200,500]);
+    expect((await request(app).get(url)).status).toBe(200);
+    expect(peak).toBe(3);
+    expect(active).toBe(0);
+  } finally { spy.mockRestore(); }
  });
  it("validates calendar boundaries, pages and report periods",async()=>{
   for(const query of ["date=2026-02-30","period=invalid","page=0"]){expect((await request(appFor()).get(`/companies/${cid}/delivery-insights?${query}`)).status).toBe(400);}

@@ -18,6 +18,7 @@ function fixture(
     const result = Promise.resolve(results.shift() ?? []);
     const chain = Object.assign(result, {
       from: () => chain,
+      leftJoin: () => chain,
       where: () => chain,
       orderBy: () => chain,
       limit: () => chain,
@@ -64,6 +65,17 @@ const task = {
 };
 const path = "/companies/company/analysis-executions/by-task/task";
 describe("analysis detail selection for the unified task page", () => {
+  it("returns only status fields for an interrupted visible analysis", async () => {
+    const { app, select } = fixture([[{ ...task, runStatus: "failed", phase: "P3", runError: "Process lost" }], [], [{ role: "member" }], [], [{ id: task.id }]]);
+    const response = await request(app).get(path + "/status");
+    expect(response.body).toEqual({ analysis: { state: "interrupted", phase: "P3", error: "Process lost", canManage: false } });
+    expect(select).toHaveBeenCalledTimes(5);
+    expect(response.headers["cache-control"]).toBe("no-store");
+  });
+  it("checks personal visibility before serving the status summary", async () => {
+    const { app } = fixture([[task], [], [{ role: "member" }], [], []], { userId: "other" });
+    expect((await request(app).get(path + "/status")).status).toBe(404);
+  });
   it("returns explicit absence for a generic task with no mutations", async () => {
     const { app, select } = fixture([[]]);
     const response = await request(app).get(path);
@@ -77,22 +89,31 @@ describe("analysis detail selection for the unified task page", () => {
       { id: "decision", contentDigest: "frozen", answer: "approved" },
     ];
     const run = { id: "run", status: "cancelled", error: "Stopped by owner" };
-    const { app } = fixture([[task], decisions, [run]]);
+    const { app } = fixture([[task], [], [{ role: "member" }], [], [{ id: task.id }], decisions, [run]]);
     const response = await request(app).get(path);
     expect(response.status).toBe(200);
     expect(response.body.analysis).toEqual({
       execution: { ...task, state: "interrupted" },
       decisions,
       run,
+      dispatchProblem: null,
     });
   });
+  it("includes the linked historical question beyond the recent list after checking task visibility", async () => {
+    const id = "138a5201-f29e-449e-bf9f-a59c73542171";
+    const historical = { id, status: "answered", answer: "原答复" };
+    const { app } = fixture([[task], [], [{ role: "member" }], [], [{ id: task.id }],
+      [{ id: "recent" }], [historical], [{ id: "run", status: "running" }]]);
+    const response = await request(app).get(path).query({ decisionId: id });
+    expect(response.status).toBe(200);
+    expect(response.body.analysis.decisions).toContainEqual(historical);
+  });
   it("does not turn an unauthorized analysis into a generic task", async () => {
-    const { app, select } = fixture([[task]], { userId: "other" });
+    const { app } = fixture([[task], [], [{ role: "member" }], [], []], { userId: "other" });
     expect((await request(app).get(path)).status).toBe(404);
-    expect(select).toHaveBeenCalledTimes(1);
   });
   it("allows organization managers to inspect analysis owned by someone else", async () => {
-    const { app } = fixture([[{ ...task, activeRunId: null }], []], {
+    const { app } = fixture([[{ ...task, activeRunId: null }], [], [{ role: "admin" }], []], {
       userId: "manager",
       role: "admin",
     });

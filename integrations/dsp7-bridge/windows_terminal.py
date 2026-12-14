@@ -51,11 +51,13 @@ def accept(listener,token):
 class ConPtyChild:
     def __init__(self,command,cwd,env,dimensions=(32,120)):
         from winpty import PtyProcess
+        from winpty.enums import Backend
         from platform_support import windows_git_bash
         if len(subprocess.list2cmdline(command))>=32760:raise RuntimeError('Claude startup context exceeds the Windows command-line limit; reduce the task startup context')
         env=dict(env);env.setdefault('CLAUDE_CODE_GIT_BASH_PATH',windows_git_bash())
-        # ConPTY is the Windows 10 1809+ native pseudoconsole backend.
-        self.pty=PtyProcess.spawn(command,cwd=cwd,env=env,dimensions=dimensions,backend=1)
+        # pywinpty treats integer zero as an unset backend before coercing
+        # to int. Pass the named ConPTY value as text to keep it explicit.
+        self.pty=PtyProcess.spawn(command,cwd=cwd,env=env,dimensions=dimensions,backend=str(Backend.ConPTY))
         self.pid=self.pty.pid
     @property
     def returncode(self):return None if self.pty.isalive() else self.pty.exitstatus
@@ -69,12 +71,21 @@ class ConPtyChild:
     def kill(self):self.pty.terminate(force=True)
 
 
+class ConPtyDisconnected(Exception):
+    """Terminal I/O ended independently of the Claude process."""
+    def __init__(self, operation, cause):
+        self.operation = operation
+        self.cause = cause
+        super().__init__(operation + ': ' + cause)
+
+
 class ConPtyMaster:
     def __init__(self,child):
         self.child=child;self.decoder=codecs.getincrementaldecoder('utf-8')()
         # Windows select accepts sockets only, not ConPTY/pipe handles. Drain
         # the blocking PTY reader into a socket with bounded backpressure.
         self.reader,self.writer=socket.socketpair()
+        self.read_end = 'EOF'
         self.thread=threading.Thread(target=self._pump,daemon=True);self.thread.start()
     def _pump(self):
         try:
@@ -82,20 +93,37 @@ class ConPtyMaster:
                 data=self.child.pty.read(65536)
                 if data:self.writer.sendall(data.encode('utf-8'))
                 elif not self.child.pty.isalive():break
-        except (EOFError,OSError):pass
+        except Exception as error:
+            # The reader runs in another thread. Propagate its cause with EOF.
+            self.read_end = type(error).__name__
         finally:
             try:self.writer.shutdown(socket.SHUT_WR)
             except OSError:pass
     def fileno(self):return self.reader.fileno()
     def read(self,size):return self.reader.recv(size)
+    def read_running(self, size):
+        try:
+            data = self.read(size)
+        except OSError as error:
+            raise ConPtyDisconnected('read', type(error).__name__) from error
+        if not data:
+            raise ConPtyDisconnected('read', self.read_end)
+        return data
     def write(self,data):
         text=self.decoder.decode(bytes(data))
-        if text:self.child.pty.write(text)
+        if text:
+            try:self.child.pty.write(text)
+            except (EOFError, OSError, RuntimeError) as error:
+                raise ConPtyDisconnected('write', type(error).__name__) from error
         return len(data)
-    def resize(self,rows,cols):self.child.pty.setwinsize(rows,cols)
+    def resize(self,rows,cols):
+        try:self.child.pty.setwinsize(rows,cols)
+        except (EOFError, OSError, RuntimeError) as error:
+            raise ConPtyDisconnected('resize', type(error).__name__) from error
     def close(self):
-        self.child.pty.close(force=True)
-        self.reader.close();self.writer.close()
+        try:self.child.pty.close(force=True)
+        finally:
+            self.reader.close();self.writer.close()
 
 
 def attach(run_id):

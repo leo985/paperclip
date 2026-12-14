@@ -17,7 +17,7 @@ import { useVisibilityRefetchInterval } from "@/lib/polling";
 import { Link, useLocation, useSearchParams } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
-import { managementConclusion, managementExecution, managementSeat, managementViewMatches } from "@/lib/issue-management";
+import { managementConclusion, managementExecution, managementSeat, managementViewMatches, seatConnectionLabel, seatConnectionState } from "@/lib/issue-management";
 import { useManagementIssues } from "@/hooks/useManagementIssues";
 import { useManagementScope } from "@/hooks/useManagementScope";
 import { timeAgo } from "@/lib/timeAgo";
@@ -46,6 +46,9 @@ export function IssueManagement() {
 
 function ManagementCollection({ companyId }: { companyId: string }) {
   const [params, setParams] = useSearchParams();
+  const mode = params.get("mode") ?? "table";
+  const [selected, setSelected] = useState<string[]>([]);
+  const [batchKind, setBatchKind] = useState("label");
   const { setBreadcrumbs } = useBreadcrumbs();
   const { openNewIssue } = useDialogActions();
   const { canManage, loading: accessLoading, error: accessError } = useManagementAccess();
@@ -58,17 +61,22 @@ function ManagementCollection({ companyId }: { companyId: string }) {
   const seats = useQuery({ queryKey: ["dsp7-registered-seats", companyId], queryFn: () => dsp7SeatsApi.list(companyId), refetchInterval: interval, retry: false });
   const agents = useQuery({ queryKey: queryKeys.agents.list(companyId), queryFn: () => agentsApi.list(companyId) });
   const users = useQuery({ queryKey: queryKeys.access.companyUserDirectory(companyId), queryFn: () => accessApi.listUserDirectory(companyId) });
-  const labels = useQuery({ queryKey: ["management-labels", companyId], queryFn: () => issuesApi.listLabels(companyId) });
+  const loadLabels = canManage && selected.length > 0 && batchKind === "label";
+  const labels = useQuery({ queryKey: ["management-labels", companyId], queryFn: () => issuesApi.listLabels(companyId), enabled: loadLabels });
   const live = useQuery({ queryKey: queryKeys.liveRuns(companyId), queryFn: () => heartbeatsApi.liveRunsForCompany(companyId), refetchInterval: interval, retry: false });
   const workspace = params.getAll("workspace");
   const participant = params.get("participantAgentId") || undefined;
-  const collection = useManagementIssues(companyId, participant, workspace);
+  const collection = useManagementIssues(companyId, participant, workspace, undefined, mode !== "advanced");
   useEffect(() => { setBreadcrumbs([{ label: "AI任务" }]); }, [setBreadcrumbs]);
   const all = useMemo(() => [...new Map((collection.data?.pages.flat() ?? []).map(i => [i.id, i])).values()], [collection.data]);
   const projectMap = new Map((projects.data ?? []).map(p => [p.id, p]));
-  const seatFor = (issue: CompactIssue) => managementSeat(issue, seats.data ?? []);
-  const liveIds = new Set((live.data ?? []).filter(r => r.status === "running" && r.issueId).map(r => r.issueId));
-  const executionById = new Map(all.map(issue => [issue.id, managementExecution(issue, seatFor(issue), liveIds.has(issue.id), seats.isError || live.isError ? true : seats.isPending || live.isPending ? "loading" : false)]));
+  const seatByIssue = useMemo(() => new Map(all.map(issue => [issue.id, managementSeat(issue, seats.data ?? [])])), [all, seats.data]);
+  const seatFor = (issue: CompactIssue) => seatByIssue.get(issue.id);
+  const liveIds = useMemo(() => new Set((live.data ?? []).filter(r => r.status === "running" && r.issueId).map(r => r.issueId)), [live.data]);
+  const evidenceUnavailable = seats.isError || live.isError ? true : seats.isPending || live.isPending ? "loading" : false;
+  const executionById = useMemo(() => new Map(all.map(issue => [
+    issue.id, managementExecution(issue, seatByIssue.get(issue.id), liveIds.has(issue.id), evidenceUnavailable),
+  ])), [all, seatByIssue, liveIds, evidenceUnavailable]);
   const runtimeFor = (issue: CompactIssue) => executionById.get(issue.id)!;
   const userNames = new Map((users.data?.users ?? []).flatMap(u => [[u.principalId, u.user?.name ?? u.user?.email ?? "成员"], ...(u.user ? [[u.user.id, u.user.name ?? u.user.email ?? "成员"]] : [])] as Array<[string, string]>));
   const nameFor = (id: string | null) => userNames.get(id ?? "") ?? "人员信息待同步";
@@ -82,7 +90,6 @@ function ManagementCollection({ companyId }: { companyId: string }) {
   const priority = params.get("priority") ?? "";
   const search = params.get("q") ?? "";
   const sort = params.get("sort") ?? "updated";
-  const mode = params.get("mode") ?? "table";
   const [searchDraft, setSearchDraft] = useState(search);
   useEffect(() => setSearchDraft(search), [search]);
   function patch(values: Record<string, string>) { const next = new URLSearchParams(params); for (const [key, value] of Object.entries(values)) value ? next.set(key, value) : next.delete(key); next.delete("page"); setParams(next, { replace: true }); }
@@ -100,7 +107,6 @@ function ManagementCollection({ companyId }: { companyId: string }) {
   const filtered = base.filter(i => inTab(i, tab)).sort((a, b) => sort === "title" ? a.title.localeCompare(b.title, "zh-CN") : sort === "created" ? +new Date(b.createdAt) - +new Date(a.createdAt) : +new Date(b.updatedAt) - +new Date(a.updatedAt));
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
-  const [selected, setSelected] = useState<string[]>([]);
   const filterKey = params.toString();
   useEffect(() => { setPage(1); setSelected([]); }, [filterKey, pageSize]);
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
@@ -115,7 +121,6 @@ function ManagementCollection({ companyId }: { companyId: string }) {
   const storageKey = session.data?.user.id ? `zhiyan:issue-management:${companyId}:${session.data.user.id}` : null;
   useEffect(() => { if (!storageKey) return; try { const value = JSON.parse(localStorage.getItem(storageKey) ?? "{}"); setSaved(Array.isArray(value.views) ? value.views.filter((v: SavedView) => typeof v.name === "string" && typeof v.query === "string") : []); setVisibleColumns(Array.isArray(value.columns) ? value.columns.filter((c: Column) => columns.some(([key]) => key === c)) : defaultColumns); } catch { setNotice("本机视图配置读取失败，已使用默认布局。"); } }, [storageKey]);
   function persist(views: SavedView[], cols: Column[]) { setSaved(views); setVisibleColumns(cols); if (!storageKey) return; try { localStorage.setItem(storageKey, JSON.stringify({ views, columns: cols })); } catch { setNotice("浏览器未允许保存，当前布局仍可使用。"); } }
-  const [batchKind, setBatchKind] = useState("label");
   const [batchValue, setBatchValue] = useState("");
   const [batchArmed, setBatchArmed] = useState(false);
   useEffect(() => setBatchArmed(false), [filterKey]);
@@ -141,7 +146,7 @@ function ManagementCollection({ companyId }: { companyId: string }) {
   const batchTarget = batchKind === "label" ? labels.data?.find(l => l.id === batchValue)?.name : batchKind === "project" ? batchValue === "__none__" ? "未关联项目" : projectMap.get(batchValue)?.name : nameFor(batchValue);
   const activeFilters = [["projectId", project, project === "__none__" ? "未关联项目" : projectMap.get(project)?.name ?? "所选项目"], ["owner", owner, nameFor(owner)], ["seat", seatId, seats.data?.find(s => s.agentId === seatId)?.name ?? "所选席位"], ["status", status, statuses[status]], ["priority", priority, priorities[priority]], ["execution", execution, "执行状态条件"], ["q", search, `搜索：${search}`], ["assignee", params.get("assignee"), "指定执行者"], ["participantAgentId", participant, "指定参与者"], ["workspace", workspace.join(","), "指定工作区"], ["routines", params.get("routines"), "包含周期执行任务"]].filter(([, value]) => value);
   const full = !missingStageProjection && !collection.hasNextPage && !collection.isFetching && !collection.isError && collection.isSuccess;
-  const refresh = () => { void collection.refetch(); void seats.refetch(); void live.refetch(); void projects.refetch(); void users.refetch(); void labels.refetch(); };
+  const refresh = () => { void collection.refetch(); void seats.refetch(); void live.refetch(); void projects.refetch(); void users.refetch(); if (loadLabels) void labels.refetch(); };
   if (accessLoading) return <p role="status" className="p-4 text-sm text-muted-foreground">正在确认任务访问范围…</p>;
   if (accessError) return <p role="alert" className="p-4 text-sm text-destructive">任务权限读取失败，请刷新重试。</p>;
   return <div className="space-y-4">
@@ -152,7 +157,7 @@ function ManagementCollection({ companyId }: { companyId: string }) {
         <label className="space-y-1 text-sm"><span className="block text-muted-foreground">展示范围</span><select aria-label="工单展示范围" className={selectClass} disabled={!canManage} value={personalView ? "mine" : "company"} onChange={e => patch({ scope: e.target.value })}>{canManage && <option value="company">组织工单</option>}<option value="mine">我的工单</option></select></label>
         <label className="space-y-1 text-sm"><span className="block text-muted-foreground">项目</span><select className={selectClass} value={project} onChange={e => patch({ projectId: e.target.value })}><option value="">全部项目</option><option value="__none__">未关联项目</option>{project && project !== "__none__" && !projectMap.has(project) && <option value={project}>所选项目（待核对）</option>}{projects.data?.map(p => <option key={p.id} value={p.id}>{p.name}{p.archivedAt ? "（已归档）" : ""}</option>)}</select></label>
         {canManage && <label className="space-y-1 text-sm"><span className="block text-muted-foreground">负责人</span><select className={selectClass} value={owner} onChange={e => patch({ owner: e.target.value })}><option value="">全部人员</option>{owner && !users.data?.users.some(u => (u.user?.id ?? u.principalId) === owner) && <option value={owner}>所选负责人（待同步）</option>}{users.data?.users.map(u => <option key={u.principalId} value={u.user?.id ?? u.principalId}>{u.user?.name ?? u.user?.email ?? u.principalId}</option>)}</select></label>}
-        <label className="space-y-1 text-sm"><span className="block text-muted-foreground">席位</span><select className={selectClass} value={seatId} onChange={e => patch({ seat: e.target.value })}><option value="">{canManage ? "全部席位" : "我的全部席位"}</option>{seatId && !seats.data?.some(s => s.agentId === seatId) && <option value={seatId}>所选席位（待同步）</option>}{seats.data?.filter(s => canManage || s.isMine).map(s => <option key={s.agentId} value={s.agentId}>{s.name}{s.online ? "" : "（离线）"}</option>)}</select></label>
+        <label className="space-y-1 text-sm"><span className="block text-muted-foreground">席位</span><select className={selectClass} value={seatId} onChange={e => patch({ seat: e.target.value })}><option value="">{canManage ? "全部席位" : "我的全部席位"}</option>{seatId && !seats.data?.some(s => s.agentId === seatId) && <option value={seatId}>所选席位（待同步）</option>}{seats.data?.filter(s => canManage || s.isMine).map(s => <option key={s.agentId} value={s.agentId}>{s.name}{s.online ? "" : `（${seatConnectionLabel[seatConnectionState(s)]}）`}</option>)}</select></label>
         <label className="min-w-0 basis-full space-y-1 text-sm sm:flex-1 sm:basis-64"><span className="block text-muted-foreground">关键词</span><Input value={searchDraft} onChange={e => setSearchDraft(e.target.value)} placeholder="搜索 Jira 编号、平台编号或标题" aria-label="搜索工单" /></label>
         <details className="text-sm"><summary className="cursor-pointer rounded-md border border-border px-3 py-2">更多筛选</summary><div className="mt-2 flex flex-wrap gap-2"><label>工单状态 <select className={selectClass} value={status} onChange={e => patch({ status: e.target.value })}><option value="">全部状态</option>{Object.entries(statuses).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label><label>优先级 <select className={selectClass} value={priority} onChange={e => patch({ priority: e.target.value })}><option value="">全部优先级</option>{Object.entries(priorities).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label><label>执行状态 <select className={selectClass} value={execution} onChange={e => patch({ execution: e.target.value })}><option value="">全部执行状态</option>{[["running", "有活动执行"], ["waiting", "等待人工"], ["offline", "席位离线"], ["queued", "等待调度"], ["registered", "已登记待核验"], ["local", "等待本机连接"], ["error", "执行异常 / 中断"], ["unknown", "状态待核验 / 读取失败"], ["ended", "工单已结束"]].map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label><label className="flex items-center gap-2"><input type="checkbox" checked={params.get("routines") === "1"} onChange={e => patch({ routines: e.target.checked ? "1" : "" })} />包含周期执行任务</label></div></details>
       </div>
@@ -180,5 +185,5 @@ function ManagementDetail({ companyId, id, projects }: { companyId: string; id: 
   const detail = useQuery({ queryKey: queryKeys.issues.detail(id), queryFn: () => issuesApi.get(id) });
   const [showSessions, setShowSessions] = useState(false);
   const issue = detail.data;
-  return <div className="space-y-4 px-4 pb-6">{detail.isPending ? <p className="text-sm">正在加载详情…</p> : detail.error ? <p role="alert" className="text-sm text-destructive">{detail.error.message}</p> : issue && <><div className="space-y-2"><p className="text-xs text-muted-foreground">{issue.identifier} · {projects.find(p => p.id === issue.projectId)?.name ?? "未关联项目"}</p><h2 className="text-lg font-semibold">{issue.title}</h2><p className="text-sm">工单状态：{statuses[issue.status] ?? issue.status}</p><Button asChild><Link state={returnState} to={`/issues/${issue.identifier ?? issue.id}`}>打开统一任务详情 · 派单与决策</Link></Button></div><Dsp7ExecutionStatus issue={issue} /><details className="rounded-md border border-border p-3"><summary className="cursor-pointer text-sm">工单说明</summary><p className="mt-3 whitespace-pre-wrap break-words text-sm">{issue.description?.replace(/<!-- DSP7-JIRA-INTAKE .*? -->/gs, "") || "暂无说明"}</p></details><section className="space-y-3"><Button variant="outline" onClick={() => setShowSessions(!showSessions)} aria-expanded={showSessions}>{showSessions ? "收起会话与阶段" : "查看会话、Harness 阶段与交付记录"}</Button>{showSessions && <Suspense fallback={<p className="text-sm">正在加载会话模块…</p>}><ManagedSessionPanel companyId={companyId} taskId={id} /></Suspense>}</section></>}</div>;
+  return <div className="space-y-4 px-4 pb-6">{detail.isPending ? <p className="text-sm">正在加载详情…</p> : detail.error ? <p role="alert" className="text-sm text-destructive">{detail.error.message}</p> : issue && <><div className="space-y-2"><p className="text-xs text-muted-foreground">{issue.identifier} · {projects.find(p => p.id === issue.projectId)?.name ?? "未关联项目"}</p><h2 className="text-lg font-semibold">{issue.title}</h2><p className="text-sm">工单状态：{statuses[issue.status] ?? issue.status}</p><Button asChild><Link state={returnState} to={`/issues/${issue.identifier ?? issue.id}`}>打开统一任务详情 · 派单与决策</Link></Button></div><Dsp7ExecutionStatus issue={issue} quickView /><details className="rounded-md border border-border p-3"><summary className="cursor-pointer text-sm">工单说明</summary><p className="mt-3 whitespace-pre-wrap break-words text-sm">{issue.description?.replace(/<!-- DSP7-JIRA-INTAKE .*? -->/gs, "") || "暂无说明"}</p></details><section className="space-y-3"><Button variant="outline" onClick={() => setShowSessions(!showSessions)} aria-expanded={showSessions}>{showSessions ? "收起会话与阶段" : "查看会话、Harness 阶段与交付记录"}</Button>{showSessions && <Suspense fallback={<p className="text-sm">正在加载会话模块…</p>}><ManagedSessionPanel companyId={companyId} taskId={id} /></Suspense>}</section></>}</div>;
 }

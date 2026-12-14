@@ -1,5 +1,5 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { activityLog, agents, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { activityLog, agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, seatExecutionPermits, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { CONVERSATION_CONTINUATION_POLICY, historicalAdapterType } from "./conversation-continuation.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
@@ -52,6 +52,7 @@ export async function acknowledgeStoppedSeatConversation(db: Db, input: {
   runId: string;
   actorId: string;
   automatic?: boolean;
+  requirePermitExit?: boolean;
 }) {
   const { agent, task, runId, actorId } = input;
   const presence = agent.adapterConfig.dsp7SeatPresence as {
@@ -67,7 +68,7 @@ export async function acknowledgeStoppedSeatConversation(db: Db, input: {
       !presence?.capabilities?.includes("execution-recovery-v1") ||
       !Number.isFinite(seen) || seen > Date.now() + 5000 || Date.now() - seen >= 90000 ||
       presence.state !== "idle" || presence.runId || presence.activeTaskId ||
-      presence.tasks?.find(t => t.taskId === task.id)?.stoppedRunId !== runId) {
+      (!input.requirePermitExit && presence.tasks?.find(t => t.taskId === task.id)?.stoppedRunId !== runId)) {
     throw conflict("席位身份、负责人或停止证明已变化，请等待本机重新核验");
   }
   const [run] = await db.select().from(heartbeatRuns).where(and(
@@ -77,13 +78,43 @@ export async function acknowledgeStoppedSeatConversation(db: Db, input: {
   if (!run || run.runtimeMode !== "legacy" || !["cancelled", "failed", "timed_out"].includes(run.status) ||
       !run.finishedAt || (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id ||
       !String(run.contextSnapshot?.wakeReason ?? "").startsWith("本地研发人员主动启动交互会话；") ||
-      await historicalAdapterType(db, run) !== "claude_local") {
+      !["claude_local","deepseek_seat"].includes((await historicalAdapterType(db, run)) ?? "")) {
     throw conflict("旧运行不是已停止的本机 Claude 会话，不能通过席位恢复解除执行保护");
   }
+  const machineId = (agent.adapterConfig.dsp7Seat as Record<string, unknown>).machineId;
+  const [permit] = input.requirePermitExit ? await db.select().from(seatExecutionPermits).where(
+    eq(seatExecutionPermits.runId, run.id),
+  ).for("update") : [];
+  if (input.requirePermitExit) {
+    if (permit) {
+      if (permit.companyId !== task.companyId || permit.agentId !== agent.id || permit.taskId !== task.id ||
+          permit.machineId !== machineId || !permit.treeStopVerifiedAt || !permit.processExitObservedAt || !permit.revokedAt) {
+        throw conflict("旧运行尚未收到原席位的进程树退出回执");
+      }
+    } else {
+      const [outboundInvocation] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, task.companyId), eq(heartbeatRunEvents.agentId, agent.id),
+        eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "adapter.invoke"),
+        sql`${heartbeatRunEvents.payload}->>'command' = '本机主动连接'`,
+      )).limit(1);
+      // The outbound endpoint persists the claim before returning a packet,
+      // including for older clients that do not request a permit.
+      const [claim] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.companyId, task.companyId), eq(activityLog.agentId, agent.id),
+        eq(activityLog.entityId, run.id), eq(activityLog.action, "dsp7.outbound.claimed"),
+      )).limit(1);
+      if (!outboundInvocation || claim || typeof machineId !== "string") {
+        throw conflict("旧运行尚未收到原席位的进程树退出回执");
+      }
+    }
+  }
+  const proof = permit ? "authenticated_permit_tree_exit"
+    : input.requirePermitExit ? "outbound_run_unclaimed" : "authenticated_machine_process_absence";
   const [active] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, agent.companyId),
     or(eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, task.id),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id}`),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id}`,
+      sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${task.id}`),
     inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
   )).limit(1);
   const leases = await db.select().from(environmentLeases).where(and(
@@ -103,10 +134,10 @@ export async function acknowledgeStoppedSeatConversation(db: Db, input: {
       ...run.resultJson,
       conversationContinuation: CONVERSATION_CONTINUATION_POLICY,
       localStopRequiresVerification: false,
-      seatStopVerification: { taskId: task.id, machineId: (agent.adapterConfig.dsp7Seat as Record<string, unknown>).machineId,
-        actorId, acknowledgedAt, heartbeatAt: presence.lastSeenAt, proof: "authenticated_machine_process_absence" },
+      seatStopVerification: { taskId: task.id, machineId,
+        actorId, acknowledgedAt, heartbeatAt: presence.lastSeenAt, proof, ...(permit ? { permitId: permit.id } : {}) },
       ...(run.status === "cancelled" ? { executionCancellation: { ...cancellation,
-        state: "acknowledged", acknowledgedAt, proof: "authenticated_machine_process_absence" } } : {}),
+        state: "acknowledged", acknowledgedAt, proof } } : {}),
     }, updatedAt: new Date(),
   }).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.id, run.id)));
   // Keep unrelated recovery holds effective. A rejection rolls back the proof
@@ -117,19 +148,19 @@ export async function acknowledgeStoppedSeatConversation(db: Db, input: {
   await db.insert(activityLog).values({ companyId: agent.companyId, agentId: agent.id,
     actorType: input.automatic ? "system" : "user", actorId, action: "dsp7.seat.execution_stop.acknowledged",
     entityType: "issue", entityId: task.id,
-    details: { runId, proof: "authenticated_machine_process_absence", heartbeatAt: presence.lastSeenAt,
-      continuation: input.automatic ? "bounded_seat_retry" : "explicit_platform_resume", actionOutcome: "unknown" },
+    details: { runId, proof, heartbeatAt: presence.lastSeenAt,
+      continuation: input.automatic ? "bounded_seat_retry" : task.status === "cancelled" ? "explicit_platform_restart" : "explicit_platform_resume", actionOutcome: "unknown" },
   });
 }
 
 /** Durable intent precedes any signal/cancel, including a later failed exit. */
-export async function recordSeatStopIntent(db: Db, agent: typeof agents.$inferSelect, runId: string, taskId?: string) {
+export async function recordSeatStopIntent(db: Db, agent: typeof agents.$inferSelect, runId: string, taskId?: string, source: "harness_stop" | "dispatch_invalid" | "delivery_design_rework" = "harness_stop") {
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).for("update");
   const issueId = run?.nativeIssueId ?? run?.contextSnapshot?.issueId;
   const [task] = typeof issueId === "string" ? await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId), eq(issues.assigneeAgentId, agent.id))).limit(1) : [];
   if (!run || !task || (taskId && task.id !== taskId) || agent.adapterConfig.dsp7Transport !== "outbound" || !agent.adapterConfig.dsp7Seat) throw conflict("停止请求与本席位运行不匹配");
   if (run.resultJson?.dsp7StopIntent) return run;
-  const intent = { source: "harness_stop", requestedAt: new Date().toISOString(), agentId: agent.id, taskId: task.id };
+  const intent = { source, requestedAt: new Date().toISOString(), agentId: agent.id, taskId: task.id };
   const [updated] = await db.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, dsp7StopIntent: intent }, updatedAt: new Date() }).where(eq(heartbeatRuns.id, run.id)).returning();
   await db.insert(activityLog).values({ companyId: agent.companyId, agentId: agent.id, actorType: "agent", actorId: agent.id, action: "dsp7.seat.stop.requested", entityType: "heartbeat_run", entityId: run.id, details: intent });
   await fencePendingSeatRetry(db, run);

@@ -1,3 +1,4 @@
+import { SeatDoctorModelSettings } from "../components/SeatDoctorModelSettings";
 import { uiText } from "@/i18n/interface";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -359,6 +360,8 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       </section>
 
       )}
+
+      <SeatDoctorModelSettings />
 
       {showSignOut && (
       <section>

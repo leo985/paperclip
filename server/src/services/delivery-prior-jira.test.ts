@@ -82,3 +82,9 @@ it.each(["测试未通过", "部分测试通过", "测试通过，仍有用例�
       .rejects.toThrow(/通过/);
   },
 );
+
+it("imports evidence for the localized Jira resolved status", async () => {
+  setup({ status: { name: "已解决" } });
+  const result = await readJiraPriorCompletion({} as any, "c", "p", prior, "MAIN-1", false);
+  expect(result.jiraEvidence.status).toBe("已解决");
+});

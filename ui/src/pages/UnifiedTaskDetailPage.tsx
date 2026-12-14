@@ -1,5 +1,8 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { analysisApi } from "@/api/analysis-executions";
+import { analysisRunError, analysisStateNames } from "@/components/task-detail/AnalysisTaskDetail";
+import { TaskCollaborationKind } from "@/lib/task-collaboration-kind";
 import { issuesApi } from "@/api/issues";
 import { authApi } from "@/api/auth";
 import { useCompany } from "@/context/CompanyContext";
@@ -14,6 +17,7 @@ import { TaskExecutionDetail } from "@/components/task-detail/TaskExecutionDetai
 import { Button } from "@/components/ui/button";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { recordRecentTask } from "@/lib/recent-tasks";
+import { isAgentDeliveryTask } from "@/lib/issue-management";
 
 /** One canonical URL for analysis, development, QA and human tasks. */
 export function UnifiedTaskDetailPage({
@@ -34,15 +38,27 @@ export function UnifiedTaskDetailPage({
   const historicalLink =
     (!!location.hash && !location.hash.startsWith("#task-detail-")) ||
     ["tab", "commentId", "document", "file"].some((key) => params.has(key));
-  const showCollaboration = advanced || historicalLink;
   const detail = useQuery({
     queryKey: queryKeys.issues.detail(issueId!),
     queryFn: () => issuesApi.get(issueId!),
     enabled: !!issueId,
     retry: false,
-    refetchInterval: showCollaboration ? false : 5000,
+    refetchInterval: query => historicalLink || (advanced && !isAgentDeliveryTask(query.state.data)) ? false : 5000,
   });
   const issue = detail.data;
+  const compactExecution = isAgentDeliveryTask(issue);
+  const showCollaboration = historicalLink || (advanced && !!issue && !compactExecution);
+  const analysis = useQuery({
+    queryKey: ["task-analysis-status", issue?.companyId, issue?.id],
+    queryFn: () => analysisApi.statusForTask(issue!.companyId, issue!.id),
+    enabled: showCollaboration && !!issue && issue.companyId === selectedCompanyId && !compactExecution,
+    refetchInterval: query => {
+      const status = query.state.data?.analysis;
+      return status && status.state !== "published" ? 5000 : false;
+    },
+    retry: false,
+  });
+  const analysisDetail = issue?.companyId === selectedCompanyId ? analysis.data?.analysis : undefined;
   const session = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: authApi.getSession,
@@ -124,6 +140,7 @@ export function UnifiedTaskDetailPage({
     const next = new URLSearchParams(params);
     next.delete("tab");
     next.delete("commentId");
+    next.delete("decisionId");
     next.delete("document");
     next.delete("file");
     advanced
@@ -157,12 +174,28 @@ export function UnifiedTaskDetailPage({
     return (
       <div className="flex h-full min-h-0 flex-col gap-3">
         {navigation}
-        <div className="min-h-0 flex-1">{collaboration}</div>
+        {analysisDetail && (
+          <div className="space-y-1 text-sm" aria-label="当前分析状态">
+            <p>{analysisStateNames[analysisDetail.state] ?? analysisDetail.state}
+              {analysisDetail.phase && ` · ${analysisDetail.phase}`}
+            </p>
+            {analysisDetail.error && (
+              <p>{analysisRunError(analysisDetail.error)}</p>
+            )}
+            <Link className="underline" state={location.state} to={href(false)}>
+              {analysisDetail.state === "interrupted" ? (analysisDetail.canManage ? "前往任务详情核验并恢复分析" : "查看中断详情，需组织管理员恢复") : "查看分析进度与待处理事项"}
+            </Link>
+          </div>
+        )}
+        {analysis.isError && <p role="alert">分析状态读取失败。<button className="underline" onClick={() => void analysis.refetch()}>重新读取</button></p>}
+        <TaskCollaborationKind.Provider value={analysisDetail ? "analysis" : (analysisDetail === null || compactExecution) ? "ordinary" : "loading"}>
+          <div className="min-h-0 flex-1">{collaboration}</div>
+        </TaskCollaborationKind.Provider>
       </div>
     );
   return (
     <div className="min-w-0 space-y-4">
-      {navigation}
+      {issue && !compactExecution && navigation}
       {markRead.isError && (
         <p role="alert" className="text-sm text-destructive">
           已读状态同步失败，不影响查看任务。

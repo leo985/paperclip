@@ -5,7 +5,7 @@ import { deliveryJiraCredentials } from "./delivery-seat-assignment.js";
 import { conflict, HttpError } from "../errors.js";
 
 type Evidence = NonNullable<NonNullable<DeliveryStageRecord["priorCompletion"]>["jiraEvidence"]>;
-const completed = new Set(["已完成", "完成", "已关闭", "关闭", "已发版", "已发布", "done", "closed", "resolved", "released"]);
+const completed = new Set(["已完成", "完成", "已关闭", "关闭", "已解决", "已发版", "已发布", "done", "closed", "resolved", "released"]);
 // Jira exposes this instance's formal result field on review and test screens.
 const resultField = "customfield_14608";
 const resultFieldName = "结果描述";

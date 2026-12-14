@@ -1,7 +1,8 @@
+import { useTaskCollaborationKind } from "@/lib/task-collaboration-kind";
 import { UnifiedTaskDetailPage } from "./UnifiedTaskDetailPage";
 import { JiraRequirementPanel } from "@/components/JiraRequirementPanel";
 import { Dsp7ExecutionStatus } from "../components/Dsp7ExecutionStatus";
-import { ManagedSessionPanel } from "@/components/ManagedSessionPanel";
+import { ManagedSessionDisclosure } from "@/components/ManagedSessionPanel";
 import { uiTextFormat,  uiText } from "@/i18n/interface";
 import { isDsp7ConfirmationMessage, projectDsp7Comment } from "../lib/dsp7-confirmations";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -1428,6 +1429,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   externalReferences,
   linkCaseReferences,
 }: IssueDetailChatTabProps) {
+  const collaborationKind = useTaskCollaborationKind();
   // Preserve master's Classic Task Interface seam: Streamlined UI changes the
   // TaskChatThread presentation but never swaps it for IssueChatThread.
   const { classicTaskInterfaceEnabled, streamlinedTaskDetailEnabled } =
@@ -2385,7 +2387,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             feedbackDataSharingPreference={feedbackDataSharingPreference}
             feedbackTermsUrl={feedbackTermsUrl}
             linkedRuns={timelineRuns}
-            onRetryFailedRun={(runId) =>
+            onRetryFailedRun={collaborationKind !== "ordinary" ? undefined : (runId) =>
               retryFailedRun.mutateAsync(runId).then(() => undefined)
             }
             retryFailedRunId={
@@ -2490,7 +2492,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             resumeFromBacklogPending={resumeFromBacklogPending}
             onResumeAssignee={onResumeAssignee}
             resumeAssigneePending={resumeAssigneePending}
-            onTryAgainNoLiveExecutionPath={onTryAgainNoLiveExecutionPath}
+            onTryAgainNoLiveExecutionPath={collaborationKind === "ordinary" ? onTryAgainNoLiveExecutionPath : undefined}
             tryAgainNoLiveExecutionPathPending={
               tryAgainNoLiveExecutionPathPending
             }
@@ -7657,7 +7659,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             <Separator className={shellSectionClass} />
           )}
 
-          {(issue.description?.includes("DSP7-PILOT:") || issue.description?.includes("DELIVERY-WORKFLOW")) && <ManagedSessionPanel key={issue.id} companyId={issue.companyId} taskId={issue.id} />}
+          {(issue.description?.includes("DSP7-PILOT:") || issue.description?.includes("DELIVERY-WORKFLOW")) && (
+            <ManagedSessionDisclosure key={issue.companyId + issue.id} companyId={issue.companyId} taskId={issue.id} className={shellSectionClass} />
+          )}
 
           <Tabs
             value={resolvedDetailTab}

@@ -1,0 +1,2 @@
+DROP INDEX "delivery_workflow_entry_uq";--> statement-breakpoint
+CREATE UNIQUE INDEX "delivery_workflow_entry_uq" ON "delivery_workflows" USING btree ("company_id","project_id","demand_no") WHERE "delivery_workflows"."state" <> 'cancelled';

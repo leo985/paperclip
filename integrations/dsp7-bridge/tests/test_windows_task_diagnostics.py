@@ -29,7 +29,7 @@ class WindowsTaskDiagnosticsTests(unittest.TestCase):
         self.assertNotIn('Start-ScheduledTask',script)
         self.assertNotIn('Register-ScheduledTask',script)
         self.assertNotIn('Set-ScheduledTask',script)
-        self.assertEqual(query.call_args.kwargs['env']['PAPERCLIP_STATUS_ROOT'],str(self.root))
+        self.assertEqual(query.call_args.kwargs['env']['PAPERCLIP_STATUS_ROOT'],str(self.root/'windows-login'))
         return value
 
     def test_registered_running_task_names_exact_task(self):

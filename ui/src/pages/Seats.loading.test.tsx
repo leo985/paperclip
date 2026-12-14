@@ -5,6 +5,8 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { Seats } from "./Seats";
+import type { RegisteredSeat } from "@/api/dsp7-seats";
+const latestBridgeVersion = "a".repeat(64);
 const state = vi.hoisted(() => ({ crumbs: vi.fn(), report: vi.fn(), device: vi.fn(), intake: vi.fn(), admin: vi.fn() }));
 vi.mock("@/lib/router", async () => import("react-router-dom"));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company" }) }));
@@ -20,10 +22,11 @@ vi.mock("@/components/DeleteSeatButton", () => ({ DeleteSeatButton: () => null }
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 let cleanup: () => Promise<void>;
 afterEach(async () => { await cleanup?.(); vi.clearAllMocks(); });
-async function mount(query = "") {
+async function mount(query = "", seat: Partial<RegisteredSeat> = {}, bridgeVersion?: string) {
  const node=document.createElement("div");document.body.append(node);const root=createRoot(node);
  const cache=new QueryClient({defaultOptions:{queries:{retry:false,staleTime:Infinity}}});
- cache.setQueryData(["dsp7-registered-seats","company"],[{agentId:"seat",name:"刘小波",agentName:"刘小波",environmentName:"电脑",owner:null,canConfigure:true,isMine:true,online:true,usable:true,runtime:null,policy:{mode:"manual",jiraKeys:[],reminderMinutes:10,escalationMinutes:30},presence:{state:"idle",lastSeenAt:new Date().toISOString(),checks:[],alerts:[],tasks:[],activeTaskId:null}}]);
+ cache.setQueryData(["dsp7-bridge-release"],latestBridgeVersion);
+ cache.setQueryData(["dsp7-registered-seats","company"],[{agentId:"seat",name:"刘小波",agentName:"刘小波",environmentName:"电脑",owner:null,canConfigure:true,isMine:true,online:true,usable:true,runtime:null,policy:{mode:"manual",jiraKeys:[],reminderMinutes:10,escalationMinutes:30},presence:{state:"idle",bridgeVersion,lastSeenAt:new Date().toISOString(),checks:[],alerts:[],tasks:[],activeTaskId:null},...seat}]);
  cache.setQueryData(["dsp7-seat-commands","company","seat"],[]);
  cleanup=async()=>{await act(async()=>root.unmount());cache.clear();node.remove();};
  await act(async()=>root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={["/DSP/seats?seat=seat"+query]}><Seats/></MemoryRouter></QueryClientProvider>));
@@ -44,4 +47,27 @@ it("loads the linked device tab and preserves drafts while pausing hidden work",
 });
 it("loads a statistics deep link without mounting the workbench settings",async()=>{
  await mount("&view=reports&tab=device");expect(state.report).toHaveBeenLastCalledWith(true);expect(state.device).not.toHaveBeenCalled();expect(state.intake).not.toHaveBeenCalled();expect(state.admin).not.toHaveBeenCalled();
+});
+
+it("keeps an executing connection visible without claiming a fresh seat heartbeat", async () => {
+ const { node } = await mount("&state=execution_connected", {
+  online: false,
+  executionConnections: [{ taskId: "confirmed-task", runId: "current-run", renewedAt: new Date().toISOString() }],
+ });
+ expect(node.textContent).toContain("心跳延迟 · 执行仍连接");
+ expect(node.textContent).not.toContain("电脑离线");
+ expect(node.textContent).toContain("等待接入桥下一次心跳");
+ expect(node.querySelector('a[href="/issues/confirmed-task"]')).not.toBeNull();
+});
+
+
+it.each([
+ ["older", "b".repeat(64), true],
+ ["current", latestBridgeVersion, false],
+ ["unknown", undefined, false],
+] as const)("marks only a known mismatched version in the seat list (%s)", async (_name, bridgeVersion, needsUpdate) => {
+ const {node}=await mount("", {online:false}, bridgeVersion);
+ const list=node.querySelector('[aria-label="席位列表"]');
+ expect(list?.textContent?.includes("客户端需要更新")).toBe(needsUpdate);
+ expect(state.device).not.toHaveBeenCalled();
 });

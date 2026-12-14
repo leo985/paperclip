@@ -73,15 +73,15 @@ function patchComponents(live, asset) {
   const ast = parse(live);
   const patches = [];
   for (const component of asset.components ?? []) {
-    const { name } = component;
-    if (!/^[A-Za-z_$][\w$]*$/.test(name)) throw Error("Invalid component name");
+    const { name, targetName = name } = component;
+    if (![name, targetName].every(value => /^[A-Za-z_$][\w$]*$/.test(value))) throw Error("Invalid component name");
     const candidate = compile(component.source, true);
     const candidateAst = parse(candidate);
     if (!candidateAst.body.some(node => node.type === "FunctionDeclaration" && node.id.name === name))
       throw Error("Expected top-level function " + name);
     const body = candidateAst.body.filter(node => !["ImportDeclaration", "ExportNamedDeclaration"].includes(node.type))
       .map(node => candidate.slice(node.start, node.end)).join("\n");
-    const targets = find(ast, node => node.type === "FunctionDeclaration" && node.id?.name === name &&
+    const targets = find(ast, node => node.type === "FunctionDeclaration" && node.id?.name === targetName &&
       live.slice(node.start, node.end).includes(component.anchor));
     if (targets.length !== component.count) throw Error(`Expected ${component.count} occurrences of ${name}, found ${targets.length}`);
     const bindings = Object.entries(component.bindings ?? {});
@@ -90,12 +90,12 @@ function patchComponents(live, asset) {
     const parameters = bindings.map(([key]) => key).join(", ");
     const values = bindings.map(([, value]) => value).join(", ");
     for (const target of targets) {
-      const wrapper = find(ast, node => node.type === "VariableDeclaration" && node.declarations[0]?.id.name === name &&
+      const wrapper = find(ast, node => node.type === "VariableDeclaration" && node.declarations[0]?.id.name === targetName &&
         node.start < target.start && node.end > target.end &&
         live.slice(node.start, target.start).includes("/* intranet-release component */")).at(-1);
       patches.push({
         start: (wrapper ?? target).start, end: (wrapper ?? target).end,
-        text: `const ${name} = /* intranet-release component */ ((${parameters}) => {\n${body}\nreturn ${name};\n})(${values});`,
+        text: `const ${targetName} = /* intranet-release component */ ((${parameters}) => {\n${body}\nreturn ${name};\n})(${values});`,
       });
     }
   }

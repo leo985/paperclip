@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>智研协同平台 帮助中心</title><link rel="stylesheet" href="/help.css?v=f1b0083cb45e"></head><body><header id="top"><h1>智研协同平台 帮助中心</h1><p>功能说明 · 使用场景 · 操作流程 · 故障排查</p><p>更新于 2026-11-10 · 当前 DSP7 接入版本</p><div class="actions"><a href="/">进入网站</a><button id="print" type="button">打印 / 保存 PDF</button></div></header><div class="reader"><div class="toolbar"><button id="toggle-directory" aria-expanded="true" aria-controls="directory-slot" type="button">收起目录</button><button id="open-directory" type="button" aria-haspopup="dialog">浏览主题</button><label class="sr-only" for="search">搜索完整手册</label><input type="search" id="search" placeholder="搜索席位、审批、Token…"><span id="count" aria-live="polite">36 个主题</span></div><div class="layout"><div id="directory-slot"><nav id="directory" aria-label="帮助目录"><details data-category="快速入门" open><summary>快速入门<span>7</span></summary><div><a href="#workflow" data-topic="workflow">流程总览：从平台派单到交付验收</a><a href="#delivery-minimum-loop" data-topic="delivery-minimum-loop">条目自动交付最小闭环</a><a href="#organization-setup" data-topic="organization-setup">创建组织与研发接入初始化</a><a href="#focused-navigation" data-topic="focused-navigation">日常导航与管理员入口</a><a href="#start" data-topic="start">开始使用与一张工单的完整流程</a><a href="#concepts" data-topic="concepts">认识组织、项目、任务、智能体和席位</a><a href="#windows-seat" data-topic="windows-seat">Windows 新电脑首次接入与原席位更新</a></div></details><details data-category="研发接入"><summary>研发接入<span>7</span></summary><div><a href="#monthly-delivery" data-topic="monthly-delivery">月度排期条目与开发准入</a><a href="#projects" data-topic="projects">项目与共享仓库：配置一次，供多张工单使用</a><a href="#jira" data-topic="jira">网页派发 Jira 工单：准备、排队与自动执行</a><a href="#seats" data-topic="seats">多席位：多人、多电脑如何协作</a><a href="#terminal" data-topic="terminal">本地 Claude 终端：启动、观察与续传</a><a href="#seat-control" data-topic="seat-control">席位管理：运行概览、自动接单与通知</a><a href="#harness-registration" data-topic="harness-registration">Harness 登记与故障排查</a></div></details><details data-category="工单与项目"><summary>工单与项目<span>2</span></summary><div><a href="#issue-management" data-topic="issue-management">工单管理：筛选、执行状态与批量管理</a><a href="#jira-requirements" data-topic="jira-requirements">主需求与研发、测试子工单协同</a></div></details><details data-category="席位与本机执行"><summary>席位与本机执行<span>1</span></summary><div><a href="#managed-sessions" data-topic="managed-sessions">会话、阶段进度与席位统计</a></div></details><details data-category="日常管理"><summary>日常管理<span>7</span></summary><div><a href="#dashboard" data-topic="dashboard">概览：发现正在运行和需要处理的工作</a><a href="#tasks" data-topic="tasks">任务：安排、拆分、跟踪与交付</a><a href="#decisions" data-topic="decisions">阻塞与人工决策：知道该在哪里回复</a><a href="#runs" data-topic="runs">运行记录、Token 与执行过程</a><a href="#inbox" data-topic="inbox">收件箱、搜索与活动审计</a><a href="#approvals" data-topic="approvals">平台审批与预算决策</a><a href="#costs" data-topic="costs">费用与预算：管理上限、分析用量</a></div></details><details data-category="平台功能"><summary>平台功能<span>6</span></summary><div><a href="#agents" data-topic="agents">智能体与组织架构：执行身份和责任链</a><a href="#skills" data-topic="skills">技能与知识：公共技能与 Harness 联合加载</a><a href="#automation" data-topic="automation">目标、例行任务、流水线与业务案例</a><a href="#artifacts" data-topic="artifacts">产物、文件与交付证据</a><a href="#connections" data-topic="connections">连接器、密钥与运行环境</a><a href="#settings" data-topic="settings">组织、成员、个人资料与设置</a></div></details><details data-category="故障与边界"><summary>故障与边界<span>2</span></summary><div><a href="#troubleshooting" data-topic="troubleshooting">常见问题与排查顺序</a><a href="#boundaries" data-topic="boundaries">当前能力边界与可用性说明</a></div></details><details data-category="管理与配置"><summary>管理与配置<span>1</span></summary><div><a href="#personnel-federation" data-topic="personnel-federation">系统人员联邦与组织成员</a></div></details><details data-category="账号与权限"><summary>账号与权限<span>1</span></summary><div><a href="#change-password" data-topic="change-password">修改个人登录密码</a></div></details><details data-category="交付管理"><summary>交付管理<span>2</span></summary><div><a href="#entry-delivery-stages" data-topic="entry-delivery-stages">条目交付四阶段：分析、设计、编码、测试</a><a href="#analysis-qingzhou-writeback" data-topic="analysis-qingzhou-writeback">分析完成后自动保存轻舟</a></div></details></nav></div><main><article id="workflow"><p class="category">快速入门</p><h2>流程总览：从平台派单到交付验收</h2><p>用四条泳道看清谁负责、在哪里执行、遇到阻塞由谁处理，以及最终如何验收。</p><aside><strong>什么时候使用</strong><ul><li>首次了解智研协同平台的工作流程</li><li>组长希望 在智研平台派单后自动执行</li><li>研发人员确认阻塞处理与交付渠道</li><li>向团队介绍平台、本机 Harness 与 Tracker 的分工</li></ul></aside><figure class="workflow"><a href="/zhiyan-workflow.svg" target="_blank" rel="noreferrer">打开完整流程图 / 放大查看</a><button type="button" class="diagram-zoom" aria-pressed="false">放大阅读</button><div class="workflow-scroll" tabindex="0" role="region" aria-label="工作流程图，可横向滚动"><img src="/zhiyan-workflow.svg" width="1200" height="1180" alt="人员与 Jira、智研协同平台、研发电脑、Harness Tracker 四条泳道，从指派、执行、阻塞决策到交付验收。详细步骤见下方文字。"></div><figcaption>从上往下阅读；橙色表示人工决策分支，虚线表示无需决策时继续。默认适应页面宽度；点击“放大阅读”后可左右滚动。</figcaption></figure><h2>先完成一次性接入</h2>
+<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>智研协同平台 帮助中心</title><link rel="stylesheet" href="/help.css?v=f1b0083cb45e"></head><body><header id="top"><h1>智研协同平台 帮助中心</h1><p>功能说明 · 使用场景 · 操作流程 · 故障排查</p><p>更新于 2026-12-07 · 当前 DSP7 接入版本</p><div class="actions"><a href="/">进入网站</a><button id="print" type="button">打印 / 保存 PDF</button></div></header><div class="reader"><div class="toolbar"><button id="toggle-directory" aria-expanded="true" aria-controls="directory-slot" type="button">收起目录</button><button id="open-directory" type="button" aria-haspopup="dialog">浏览主题</button><label class="sr-only" for="search">搜索完整手册</label><input type="search" id="search" placeholder="搜索席位、审批、Token…"><span id="count" aria-live="polite">41 个主题</span></div><div class="layout"><div id="directory-slot"><nav id="directory" aria-label="帮助目录"><details data-category="快速入门" open><summary>快速入门<span>8</span></summary><div><a href="#workflow" data-topic="workflow">流程总览：从平台派单到交付验收</a><a href="#delivery-minimum-loop" data-topic="delivery-minimum-loop">条目自动交付最小闭环</a><a href="#delivery-chain-settings" data-topic="delivery-chain-settings">AI交付链：配置模板与开始节点</a><a href="#organization-setup" data-topic="organization-setup">创建组织与研发接入初始化</a><a href="#focused-navigation" data-topic="focused-navigation">日常导航与管理员入口</a><a href="#start" data-topic="start">开始使用与一张工单的完整流程</a><a href="#concepts" data-topic="concepts">认识组织、项目、任务、智能体和席位</a><a href="#windows-seat" data-topic="windows-seat">Windows 新电脑首次接入与原席位更新</a></div></details><details data-category="研发接入"><summary>研发接入<span>9</span></summary><div><a href="#monthly-delivery" data-topic="monthly-delivery">月度排期条目与开发准入</a><a href="#projects" data-topic="projects">项目与共享仓库：配置一次，供多张工单使用</a><a href="#jira" data-topic="jira">网页派发 Jira 工单：准备、排队与自动执行</a><a href="#seats" data-topic="seats">多席位：多人、多电脑如何协作</a><a href="#seat-mcp" data-topic="seat-mcp">通过 MCP 接入席位电脑</a><a href="#terminal" data-topic="terminal">本地 Claude 终端：启动、观察与续传</a><a href="#seat-control" data-topic="seat-control">席位管理：运行概览、自动接单与通知</a><a href="#seat-diagnostics" data-topic="seat-diagnostics">席位诊断：在线巡检与 AI 问诊</a><a href="#harness-registration" data-topic="harness-registration">Harness 登记与故障排查</a></div></details><details data-category="工单与项目"><summary>工单与项目<span>2</span></summary><div><a href="#issue-management" data-topic="issue-management">工单管理：筛选、执行状态与批量管理</a><a href="#jira-requirements" data-topic="jira-requirements">主需求与研发、测试子工单协同</a></div></details><details data-category="席位与本机执行"><summary>席位与本机执行<span>3</span></summary><div><a href="#managed-sessions" data-topic="managed-sessions">会话、阶段进度与席位统计</a><a href="#seat-delivery-dashboard" data-topic="seat-delivery-dashboard">席位看板：月度交付进度与风险</a><a href="#delivery-reports" data-topic="delivery-reports">交付报表：任务、统计与验收材料</a></div></details><details data-category="日常管理"><summary>日常管理<span>7</span></summary><div><a href="#dashboard" data-topic="dashboard">概览：发现正在运行和需要处理的工作</a><a href="#tasks" data-topic="tasks">任务：安排、拆分、跟踪与交付</a><a href="#decisions" data-topic="decisions">阻塞与人工决策：知道该在哪里回复</a><a href="#runs" data-topic="runs">运行记录、Token 与执行过程</a><a href="#inbox" data-topic="inbox">收件箱、搜索与活动审计</a><a href="#approvals" data-topic="approvals">平台审批与预算决策</a><a href="#costs" data-topic="costs">费用与预算：管理上限、分析用量</a></div></details><details data-category="平台功能"><summary>平台功能<span>6</span></summary><div><a href="#agents" data-topic="agents">智能体与组织架构：执行身份和责任链</a><a href="#skills" data-topic="skills">技能与知识：公共技能与 Harness 联合加载</a><a href="#automation" data-topic="automation">目标、例行任务、流水线与业务案例</a><a href="#artifacts" data-topic="artifacts">产物、文件与交付证据</a><a href="#connections" data-topic="connections">连接器、密钥与运行环境</a><a href="#settings" data-topic="settings">组织、成员、个人资料与设置</a></div></details><details data-category="故障与边界"><summary>故障与边界<span>2</span></summary><div><a href="#troubleshooting" data-topic="troubleshooting">常见问题与排查顺序</a><a href="#boundaries" data-topic="boundaries">当前能力边界与可用性说明</a></div></details><details data-category="管理与配置"><summary>管理与配置<span>1</span></summary><div><a href="#personnel-federation" data-topic="personnel-federation">系统人员联邦与组织成员</a></div></details><details data-category="账号与权限"><summary>账号与权限<span>1</span></summary><div><a href="#change-password" data-topic="change-password">修改个人登录密码</a></div></details><details data-category="交付管理"><summary>交付管理<span>2</span></summary><div><a href="#entry-delivery-stages" data-topic="entry-delivery-stages">条目交付四阶段：分析、设计、编码、测试</a><a href="#analysis-qingzhou-writeback" data-topic="analysis-qingzhou-writeback">需求分析：创建、修订与轻舟回写</a></div></details></nav></div><main><article id="workflow"><p class="category">快速入门</p><h2>流程总览：从平台派单到交付验收</h2><p>用四条泳道看清谁负责、在哪里执行、遇到阻塞由谁处理，以及最终如何验收。</p><aside><strong>什么时候使用</strong><ul><li>首次了解智研协同平台的工作流程</li><li>组长希望 在智研平台派单后自动执行</li><li>研发人员确认阻塞处理与交付渠道</li><li>向团队介绍平台、本机 Harness 与 Tracker 的分工</li></ul></aside><figure class="workflow"><a href="/zhiyan-workflow.svg" target="_blank" rel="noreferrer">打开完整流程图 / 放大查看</a><button type="button" class="diagram-zoom" aria-pressed="false">放大阅读</button><div class="workflow-scroll" tabindex="0" role="region" aria-label="工作流程图，可横向滚动"><img src="/zhiyan-workflow.svg" width="1200" height="1180" alt="人员与 Jira、智研协同平台、研发电脑、Harness Tracker 四条泳道，从指派、执行、阻塞决策到交付验收。详细步骤见下方文字。"></div><figcaption>从上往下阅读；橙色表示人工决策分支，虚线表示无需决策时继续。默认适应页面宽度；点击“放大阅读”后可左右滚动。</figcaption></figure><h2>先完成一次性接入</h2>
 <ol>
 <li>管理员配置组织权限、共享 Project、仓库 URL 和基线分支。</li>
 <li>研发人员登记自己的电脑席位，绑定本机源码仓库，配置 Claude 与 Harness。</li>
@@ -42,14 +42,37 @@
 </ul>
 <h2>本期未扩展的范围</h2>
 <p>并行研发分支、自动拆单、缺陷修复回环、退回后的自动重规划、跨组织派发、多主单同时编排、正式审签系统自动回读及自动关闭主需求。本期以已有真实四张子单和三个领域的已登记能力完成串行成功路径。</p><a href="#top">返回目录 ↑</a></article>
-<article id="monthly-delivery"><p class="category">研发接入</p><h2>月度排期条目与开发准入</h2><p>按项目与月份浏览轻舟计划，批量同步来源，核验分析和设计条件后安排子工单执行。</p><aside><strong>什么时候使用</strong><ul><li>组长从月度计划安排研发工作</li><li>批量接入本月轻舟条目</li><li>复用已有正式需求分析结论</li><li>需求或分析版本变化后重新核验开发条件</li></ul></aside><h2>从月度计划进入</h2>
-<p>“需求条目”默认打开“月度排期”。选择项目后自动读取当前月份的组织排期，切换月份自动加载，也可点击“刷新条目”。月份按来源归集口径查询，不按创建日期。来源配置填写子产品归属代码（例如 DSP）后，列表合并本组织排期和该产品期望本月交付的条目，跨研发、测试组补齐期望交付条目。使用“条目归属分类”筛选全部、本组织已排期、本月期望交付；两类可重叠，列表按编号去重。期望交付不等于实际完成。未配置子产品归属时沿用单组织排期。只有一个项目时自动选中。管理员先通过“组织来源配置”配置轻舟账号、项目 Jira 服务地址和 PAT（加密保存），点击“读取组织”，按名称或编码筛选并选择排期组织，点击“保存并查看组织条目”进入月度列表，无需填写条目号。Jira 来源连接不绑定席位，派单时另选执行席位。旧席位来源保存一次后复制为项目独立凭据，不修改原席位配置；地址未变时无需重填 PAT，地址变更时必须重填。已有配置自动复用保存的凭据读取组织；读取失败会保留原组织，不会自动切换。</p>
-<p>列表展示轻舟返回的条目、负责人、计划时间和工单数量；来源未提供的信息明确标注。月份只是只读查询范围，不改变轻舟排期，也不设置 Agent 开工时间。</p>
+<article id="delivery-chain-settings"><p class="category">快速入门</p><h2>AI交付链：配置模板与开始节点</h2><p>按组织或项目配置交付阶段、开始节点的准入条件和评审方式。</p><aside><strong>什么时候使用</strong><ul><li>设置组织的默认交付流程</li><li>为个别项目覆盖模板或恢复组织配置</li><li>核对新交付将使用的模板版本</li></ul></aside><h2>配置并发布</h2>
+<ol>
+<li>切换到目标组织，在侧栏打开「AI交付链」。先查看「配置范围」和「当前使用」显示的模板来源及版本。</li>
+<li>配置通用流程时选「组织默认」。配置例外时选择具体项目，修改该项目的模板。</li>
+<li>按阶段核对执行方式、启动条件、评审和席位要求。在「交付链准入」检查开始节点，勾选的条件必须全部满足才能启动交付链。后续阶段仍按各自门禁检查。</li>
+<li>查看流程预览。组织管理员核对后点击「发布新版本」。项目需恢复组织默认时，点击「恢复继承组织配置（发布后生效）」，再发布。</li>
+</ol>
+<h2>新版本什么时候生效？</h2>
+<p>新建交付使用当时生效的项目模板或组织默认模板。已启动交付继续使用启动时的模板版本。发布模板后，仍需到具体条目配置并启动交付。所有流程最后都需要人工验收。</p><a href="#top">返回目录 ↑</a></article>
+<article id="monthly-delivery"><p class="category">研发接入</p><h2>月度排期条目与开发准入</h2><p>查看轻舟条目的纳入条件，配置来源和定时同步，核验开发准入后安排子工单执行。</p><aside><strong>什么时候使用</strong><ul><li>组长从月度计划安排研发工作</li><li>批量接入本月轻舟条目</li><li>复用已有正式需求分析结论</li><li>需求或分析版本变化后重新核验开发条件</li></ul></aside><h2>在哪里配置轻舟同步范围？</h2>
+<ol>
+<li>切换到目标组织，打开「需求条目 → 月度排期」，选择项目。只有一个项目时会自动选中。</li>
+<li>点击「刷新条目」旁的「来源配置」。也可从「管理中心 → 项目与执行配置 → 条目来源配置」进入。来源配置和定时同步均由组织管理员维护。</li>
+<li>首次配置时填写轻舟账号、项目 Jira 服务地址和 PAT。点击「读取组织」，按名称或编码找出研发组或测试组，在「轻舟排期组织」中选中它。已有轻舟凭据可直接复用。</li>
+<li>按业务需要填写「子产品归属（按期望交付月汇总）」代码，例如 DSP，然后点击「保存并查看组织条目」。</li>
+</ol>
+<p>Jira 来源连接属于项目。旧席位连接保存后迁为项目凭据，原席位配置保留；Jira 地址变更时须重填 PAT。轻舟组织读取失败时，保留原有选择。</p>
+<h2>哪些条目会进入月度清单？</h2>
+<ul>
+<li><strong>子产品归属留空</strong>。读取所选轻舟组织在所选月份的排期，按条目编号去重。</li>
+<li><strong>填写子产品归属代码</strong>。合并两类条目：该产品在所选组织、所选月份的排期，以及该产品期望交付日期落在所选月份的条目。后一类可来自其他研发组、测试组，也可尚未排期。两类重叠时按编号合并，可通过「条目归属分类」查看各类。</li>
+</ul>
+<p>切换月份会重新读取清单，也可点击「刷新条目」。整月同步以来源清单为准，条目创建日期、负责人和交付状态不影响纳入范围。</p>
 <h2>按编号精确查询</h2>
 <p>选择项目后，管理员可在月度排期或已纳管列表使用“按条目编号精确查询”，输入完整编号（例如 TWGF-00919）。系统直接查询轻舟基本信息，不受当前月份、列表筛选或是否已纳管限制，显示名称、来源状态、来源负责人和条目分析负责人。轻舟账号权限决定来源可见范围。已纳管条目可打开保存版本；未纳管条目可进入“补录来源与工单”，补录时选择月份用于核对排期；配置子产品归属后尚未排期也可保存来源版本。查询本身不保存快照、不派单。</p>
 <h2>一键同步本月全部条目</h2>
-<p>月度排期点击“一键同步本月全部条目”，先重新读取当前项目所选月份的完整合并清单（本组织排期及已配置产品的本月期望交付条目），再逐条同步轻舟和 Jira 的主子工单及来源版本。已纳管条目也会重新核对，来源无变化时复用已有版本。不受搜索、筛选、分页或勾选最多 20 条限制。不派单、不启动 Agent、不修改上游工单。</p>
-<p>页面显示进度及逐条回执，并统计新增来源版本和来源未变化的条目数；新增来源版本包含首次导入和已有条目的来源更新，不代表全部为新条目。可停止后续同步，并仅重试失败和未完成项。单条失败继续其他条目，成功结果保留；账号权限或来源版本冲突会停止后续请求。同步期间请保持当前页面打开，离开页面将停止未发送的请求，当前请求可能仍保存，已保存结果不会撤销。此功能是网页手动整月同步，不是后台自动同步。</p>
+<p>在月度排期展开「同步本月全部条目」，点击「一键同步本月全部条目」。平台按上述范围重新读取所选月份的完整清单，再逐条保存轻舟来源及 Jira 主子工单快照。已纳管条目也会重新核对，来源无变化时复用已有版本。不受搜索、筛选、分页或勾选最多 20 条限制。不派单、不启动 Agent、不修改上游工单。</p>
+<p>页面显示进度及逐条回执，并统计新增来源版本和来源未变化的条目数；新增来源版本包含首次导入和已有条目的来源更新，不代表全部为新条目。可停止后续同步，并仅重试失败和未完成项。单条失败继续其他条目，成功结果保留；账号权限或来源版本冲突会停止后续请求。同步期间请保持当前页面打开，离开页面将停止未发送的请求，当前请求可能仍保存，已保存结果不会撤销。</p>
+<h2>如何设置每天定时同步？</h2>
+<p>在「需求条目 → 月度排期」选定项目，点击「刷新条目」旁的「定时同步」。勾选「每天自动同步」，填写北京时间，点击「保存定时设置」。新配置默认关闭，时间预填 06:00。</p>
+<p>服务器按运行时所在月份读取完整清单，逐条更新来源快照。浏览器关闭后仍会运行。设置面板可查看下次运行时间，以及最近一次同步的月份、结果和成功／失败数量。</p>
 <h2>月度条目筛选</h2>
 <p>可组合使用关键词、来源负责人、条目分析负责人、来源状态、同步情况、开发准入和工单情况。两类负责人均支持搜索：来源负责人是研发拆分人员，条目分析负责人是轻舟需求分析人员；列表同时展示两者，关键词也支持搜索分析人员。筛选覆盖当前项目整月数据，再按每页 20 条展示，并显示筛选数量与总数量。打开条目后返回、刷新页面均保留条件；清除筛选保留项目和月份，切换项目会清除原项目的筛选。修改条件会清空批量选择，避免同步隐藏条目。未提供的负责人和来源状态可单独筛选；“待核验”不表示不允许开发，已登记核验也不能代替派发前的正式检查。</p>
 <h2>工单状态筛选</h2>
@@ -62,7 +85,7 @@
 <h2>同步与批量处理</h2>
 <p>点击单行“同步并查看”，读取该条目的轻舟分析清单、排期树及 Jira 主子工单，保存后进入条目详情。查询计划、同步来源都不授予执行权限。</p>
 <p>也可勾选最多 20 个条目，点击“预览批量同步”核对编号和月份，再点击“开始只读同步”。逐条显示成功或失败，已成功的版本保留；失败项可单独重试。相同内容复用已有版本。</p>
-<p>“已纳管条目”继续提供历史聚合、搜索和差异筛选。“来源与历史”的“更多操作 → 补录指定条目”用于补充已知条目；也保留手工快照导入。月度列表只展示组织的排期条目，未排期条目的完整查询尚未接通，可按已知条目号补录。跨月条目可补充完整排期查询范围，不能把本月局部排期当成全部交付计划。</p>
+<p>“已纳管条目”继续提供历史聚合、搜索和差异筛选。“来源与历史”的“更多操作 → 补录指定条目”用于补充已知条目；也保留手工快照导入。月度清单范围之外的已知条目，可按完整编号查询并补录。跨月条目可补充完整排期查询范围，不能把本月局部排期当成全部交付计划。</p>
 <h2>已排期与可开发分别判断</h2>
 <p>已排期表示纳入计划，不代表分析或设计评审通过。条目详情的“开发准入”独立展示待核验原因。</p>
 <ul>
@@ -94,7 +117,7 @@
 <p>各项状态来自当前组织的配置检查，不代表已完成真实执行验收。读取失败会显示“状态未知”，通知已配置也不代表已送达。上线、独占执行、Jira 校验和领域交付门禁仍需满足。</p>
 <p>若组织启用新智能体审批，快速席位接入会受策略限制，需管理员核对组织设置；清单不会自动关闭审批。独立通用智能体保留在清单底部的高级入口，已有智能体、席位和历史任务不受影响。</p><a href="#top">返回目录 ↑</a></article>
 <article id="issue-management"><p class="category">工单与项目</p><h2>工单管理：筛选、执行状态与批量管理</h2><p>用管理表格筛选项目和负责人，区分任务状态与执行证据，快速查看对话并维护个人视图。</p><aside><strong>什么时候使用</strong><ul><li>组长按项目检查任务和等待人工事项</li><li>研发查看自己的席位任务与本机执行情况</li><li>管理员批量维护标签及普通平台任务归属</li></ul></aside><h2>从哪里进入</h2>
-<p>侧栏工单入口默认展示“工单管理”表格。顶部可接入 Jira 工单或新建平台任务；这两个入口含义不同。表格中点击标题或右侧操作打开快速查看抽屉，关闭后保留当前列表。完整详情继续提供派单、正式决策与执行管理。</p>
+<p>进入侧栏「AI任务」查看任务列表，可切换到「需求分析」等类型。顶部可接入 Jira 工单或新建平台任务；这两个入口含义不同。表格中点击标题或右侧操作打开快速查看抽屉，关闭后保留当前列表。完整详情继续提供派单、正式决策与执行管理。</p>
 <h2>筛选与快捷视图</h2>
 <p>项目、负责人、席位和关键词直接显示；更多筛选包含工单状态、执行状态、优先级及周期执行任务开关。默认不展示周期执行产生的内部任务。关键词匹配已加载工单元数据中的平台编号、Jira 编号和标题，不搜索完整会话正文。</p>
 <p>“全部工单、待处理、执行中、等待人工、已阻塞、执行异常、已完成”沿用当前筛选范围。待处理是待办与待排期工单，不等于已授权的调度队列；没有执行证据不会被当成运行或等待。工单元数据分批核对，加载未完成时数量带 ≥ 并显示说明，不能将其当作全量统计。数据读取失败会明确提示。</p>
@@ -140,12 +163,12 @@
 </ul><a href="#top">返回目录 ↑</a></article>
 <article id="managed-sessions"><p class="category">席位与本机执行</p><h2>会话、阶段进度与席位统计</h2><p>查看本机受管 Claude 的可见对话、同步缺口、Harness 阶段和人员时间统计。</p><aside><strong>什么时候使用</strong><ul><li>了解工单执行过程和为什么等待</li><li>查看完整工具结果及子代理记录</li><li>按日、周、月、季度或年查看席位工作量</li><li>复盘交付后的 Jira 关联缺陷</li></ul></aside><h2>在哪里查看</h2>
 <ul>
-<li>工单详情顶部“本机会话与 Harness 进度”：选择执行会话，查看对话记录、终端补充及 Harness 阶段。对话可切换“全部记录”或“仅人机问答”，筛选仅针对已加载记录，可继续加载后续记录。当前状态和本轮累计耗时优先展示，同步诊断、质量明细和阶段原始证据按需展开。工具和子代理记录带来源标签，长正文按需继续加载；预览不替代已保存正文。</li>
+<li>工单详情顶部“本机会话与 Harness 进度”：选择执行会话，查看对话记录、终端日志及 Harness 阶段。对话可切换“全部记录”或“仅人机问答”，筛选仅针对已加载记录，可继续加载后续记录。当前状态和本轮累计耗时优先展示，同步诊断、质量明细和阶段原始证据按需展开。工具和子代理记录带来源标签，长正文按需继续加载；预览不替代已保存正文。</li>
 <li>席位管理 → 统计分析 → “席位工单与时间统计”：选择日、周、月、季度、年及日期；查看席位／负责人、在手工单、开始／交付、执行／人工等待／在线空闲、工作时段在线和质量覆盖。</li>
 <li>席位的“设备与诊断”会说明客户端是否具备采集能力。需要配套发布并更新客户端后，新启动的已登记任务才提供记录；仅拉取 Harness 仓库不能替换已安装接入桥。</li>
 </ul>
 <h2>最大范围采集的含义</h2>
-<p>默认采集受管任务的可见研发输入、Claude 回复、工具参数与结果、子代理、上下文压缩信息和终端补充。会话由平台任务、运行和设备绑定，不扫描其他 Claude 会话，也不补录接入前历史；隐藏推理不采集。Token 继续使用原有用量账本，不根据重复消息再次计费。</p>
+<p>默认采集受管任务的可见研发输入、Claude 回复、工具参数与结果、子代理、上下文压缩信息和终端日志。会话由平台任务、运行和设备绑定，不扫描其他 Claude 会话，也不补录接入前历史；隐藏推理不采集。Token 继续使用原有用量账本，不根据重复消息再次计费。</p>
 <p>凭据、私钥和配置路径按本机规则排除或遮蔽，服务端再检查。仅支持 UTF-8 文本附件；图片、PDF 等二进制或内嵌附件在缺少安全脱敏适配器时只保留元数据及不可用原因。单条正文／文本附件最多 100 MiB，本地待传队列默认 1 GiB、平台每会话正文分块最多 2 GiB。达到上限会显示暂停／缺口，不宣称完整。</p>
 <h2>同步状态与来源覆盖分开看</h2>
 <p>网络断开后先存在本机 SQLite 队列，重新连接按已确认位置补传。运行结束后保留 7 天补传窗口。同步结束只说明已经传到观察到的结束位置，不能证明来源没有截断、文件消失或不支持格式。请同时看缺口事件和同步健康。首次绑定平台失败且运行已结束的记录可能只保留在本机，需诊断处理，不会伪装采集成功。</p>
@@ -161,8 +184,34 @@
 <p>在会话的“采集控制与数据管理”中可暂停采集／上传或确认删除平台正文。删除会清理正文分块和消息投影，并留下墓碑防止重传复活；客户端收到后清理对应采集队列，原生 Claude 文件仍由本机管理。正文默认 90 天保留，由新会话登记触发清理，每小时最多处理 100 个到期会话；当前尚无独立定时清理和组织自定义保留策略。元数据长期清理仍待补充。</p>
 <h2>支持与验收边界</h2>
 <p>采集器协议／解析器版本为 1，使用现有 macOS、Linux 和原生 Windows 桥接入口。当前代码完成静态检查和构建不等于真实 Claude／操作系统兼容验收；未知格式会标出缺口。当前每轮创建独立原生会话；同轮 Stop Hook 继续受支持，跨轮复用同一原生会话被拒绝。</p><a href="#top">返回目录 ↑</a></article>
+<article id="seat-delivery-dashboard"><p class="category">席位与本机执行</p><h2>席位看板：月度交付进度与风险</h2><p>从项目和月份查看员工交付进度，展开主工单核对临期、逾期及待补数据。</p><aside><strong>什么时候使用</strong><ul><li>查看员工本月负责的交付工单</li><li>核对进度数字、负责人或截止日</li><li>展开同一主工单下的子工单</li></ul></aside><h2>查看月度进度</h2>
+<ol>
+<li>打开侧栏「席位看板」，选择月份和项目范围。</li>
+<li>查看「月度交付进度」和「员工月度进度」。点击员工或风险数字查看对应明细。</li>
+<li>明细默认按主工单分组收起，可展开单组，或用「全部展开」查看当前筛选内的子工单。</li>
+<li>检查「待补齐交付数据」。缺负责人时核对该子单的 Jira 经办人与席位映射，缺截止日时核对来源排期。来源发生变化后，可在「需求条目」重新同步。</li>
+</ol>
+<h2>统计口径</h2>
+<ul>
+<li>同一项目按 Jira 子工单编号去重。归属依据子单的执行席位、Jira 经办人或研发负责人。多人协作可在各自名下显示，组织汇总只计一次。</li>
+<li>进度以内含于该月排期或期望交付条目的子工单为口径，按子单自己的 Jira 状态判断完成，取消和作废排除。已归月的子单缺截止日仍计入进度。</li>
+<li>截止日依次取子单排期、所属主单排期、条目期望交付日。「即将到期」包含今天和未来 7 天。交付链中断可能与临期或逾期重合。</li>
+</ul><a href="#top">返回目录 ↑</a></article>
+<article id="delivery-reports"><p class="category">席位与本机执行</p><h2>交付报表：任务、统计与验收材料</h2><p>按项目和统计周期查看交付任务、执行数据与验收材料缺口。</p><aside><strong>什么时候使用</strong><ul><li>查看一段时间内首次开始或交付的任务</li><li>检查席位耗时、用量与采集覆盖</li><li>按项目查找归档的验收材料</li></ul></aside><h2>三个视图怎么用？</h2>
+<ul>
+<li><strong>任务与过程</strong>。查看当前待办和本期有已采集活动的任务，核对最近上报的运行状态、Harness 阶段与会话。</li>
+<li><strong>统计报表</strong>。选择项目、统计周期和日期，按需筛选领域与席位。组织管理员可查看组织全部席位。可导出当前报表的 CSV。</li>
+<li><strong>验收材料清单</strong>。先选具体项目，再查看该项目已纳管的来源版本、材料与缺口。这个视图按项目读取，个人范围、周期、席位和领域筛选只用于前两个视图。正式验收需要进入对应条目核对。</li>
+</ul>
+<h2>如何读统计？</h2>
+<p>报表按上海时区划分周期，周一开周。当前在手、本期首次开始、本期首次交付和本期取消分别统计。主工单作为分组或协调信息展示，交付量按叶子任务计。执行耗时和用量按统计周期裁剪。遇到无会话、采集缺口或未计价运行，先展开「数据完整性与统计口径」核对覆盖范围；缺失的用量按未知理解。</p><a href="#top">返回目录 ↑</a></article>
 <article id="focused-navigation"><p class="category">快速入门</p><h2>日常导航与管理员入口</h2><p>研发日常围绕 Jira、工单和席位；通用平台能力归入管理中心。</p><aside><strong>什么时候使用</strong><ul><li>找不到以前的连接器、技能或例行任务入口</li><li>研发人员希望接入 Jira 工单</li><li>管理员配置项目仓库、权限或高级能力</li></ul></aside><h2>日常入口</h2>
-<p>侧栏保留协同工作台、工单、待处理中心、项目、席位管理、执行记录、搜索和帮助中心。顶部“接入 Jira 工单”用于登记已有 Jira 子工单；手机底栏同步保留工作台、工单、接入、席位和待处理。</p>
+<p>切换到目标组织后，从侧栏「工作台」查看当前工作。交付区有「席位看板」「需求条目」「AI交付链」「AI任务」「交付报表」；资源区有「项目」「席位管理」「执行记录」「搜索」和「帮助中心」。</p>
+<ul>
+<li>在「需求条目」查看轻舟月度排期和已纳管条目。</li>
+<li>在「AI任务」处理分析、研发与测试任务，或点击「接入 Jira 工单」登记已有工单。</li>
+<li>在「席位看板」看月度交付与风险，在「交付报表」看跨周期统计和验收材料。</li>
+</ul>
 <p>普通成员使用新建任务按钮或 C 快捷键时进入 Jira 接入。任务来源保持在 Jira，正式确认仍走 Jira/Harness。席位自动接单、Claude 执行、公共技能加载、提醒和运行记录不因菜单调整而停用。</p>
 <h2>待处理中心</h2>
 <p>统一展示席位阻塞提醒与原有待处理列表、失败和审批入口。提醒会说明应去 Jira/Harness、网页审批或本机权限提示处理；普通评论不是正式确认。</p>
@@ -170,15 +219,15 @@
 <p>实例管理员及当前组织的 owner/admin 可进入管理中心。组织管理员仅能管理自己所属组织，实例级配置仍需实例管理员。普通成员直接访问管理页面会看到权限说明；个人设置和修改密码始终可用。</p>
 <ul>
 <li>人员与权限：成员、邀请、人员联邦（联邦需实例管理员）。</li>
-<li>项目与执行配置：共享项目仓库、执行智能体、环境。</li>
+<li>项目与执行配置：交付流程、条目来源配置、项目与仓库、执行智能体、执行环境和组织设置。</li>
 <li>用量与审计：组织费用、预算、操作记录和诊断。</li>
 <li>高级管理：公共协作技能、连接器、例行任务、目标、产物及原有实验能力；仍受原有开关控制。</li>
 </ul>
 <p>当前 Harness 通过 GitLab 维护和分发技能、领域知识及 MCP 配置。平台连接器为可选治理能力，不是席位接入的前提。平台公共技能管理仅用于确有需要的公共协作技能。</p>
-<h2>原有能力没有删除</h2>
-<p>调整的是入口与权限。管理员仍可使用高级功能；运行数据、审批、领域回执和技能分配保留。试点诊断卡片已从首页移至管理中心。</p>
-<p>组织费用与智能体配置接口按管理权限控制；普通成员的 Agent 展示响应不再提供完整执行配置。正式交付证据仍在工单和 Tracker 中查看。
-\n\n## 执行记录的加载方式\n\n列表每 15 秒更新最近 50 次运行，短时返回使用缓存。点击记录保留原席位筛选，近期记录直接读取日志；只有列表以外的历史记录才补查运行详情。日志首次预览开头最多 16 KB，点击“查看更多日志”扩大预览，最多 256 KB；“刷新日志”读取当前大小的最新快照。不会自动轮询大段正文。运行结束不代表正式交付验收完成。</p><a href="#top">返回目录 ↑</a></article>
+<h2>运行数据与权限</h2>
+<p>组织费用与智能体配置接口按管理权限控制；普通成员的 Agent 展示响应不再提供完整执行配置。正式交付证据仍在工单和 Tracker 中查看。</p>
+<h2>执行记录的加载方式</h2>
+<p>列表每 15 秒更新最近 50 次运行，短时返回使用缓存。点击记录保留原席位筛选，近期记录直接读取日志；只有列表以外的历史记录才补查运行详情。日志首次预览开头最多 16 KB，点击“查看更多日志”扩大预览，最多 256 KB；“刷新日志”读取当前大小的最新快照。不会自动轮询大段正文。运行结束不代表正式交付验收完成。</p><a href="#top">返回目录 ↑</a></article>
 <article id="start"><p class="category">快速入门</p><h2>开始使用与一张工单的完整流程</h2><p>先了解三套系统的分工，再按工单生命周期使用网站。</p><aside><strong>什么时候使用</strong><ul><li>研发人员第一次接入</li><li>负责人安排编码或设计任务</li><li>复盘一次 Agent 执行</li></ul></aside><h2>协同工作台与全站导航</h2>
 <p>点击左上角“智研协同平台”返回工作台。组织切换位于品牌名称下方；各页面仍有独立标题和面包屑。右上角可进入在线帮助、待处理中心、个人设置和退出登录；手机端单独显示品牌栏。</p>
 <ul>
@@ -360,6 +409,40 @@ harness seat info
 <h3>上级智能体与人类负责人</h3>
 <p>“上级智能体”是 Agent 之间的汇报层级，不是席位负责人。个人席位隐藏此字段，人类负责人由管理员在席位管理指定；独立服务器 Agent 可按多智能体协作需要选择，单独工作可留空。历史上级关系不会因隐藏字段被删除。</p>
 <p>部分账号没有配置读取权限，接口会省略智能体配置。新版页面会使用当前账号可访问的席位登记表补充识别；核对未完成或失败时不展示通用运行操作，可重试。若发布后仍看到 Assign Task / Run now 或 Choose manager，请先保存编辑并完整刷新页面；仅在左侧菜单切换不会更新已经打开的网页代码。</p><a href="#top">返回目录 ↑</a></article>
+<article id="seat-mcp"><p class="category">研发接入</p><h2>通过 MCP 接入席位电脑</h2><p>在席位电脑的 Agent 中连接本机 MCP，完成接入、登记 Harness 并配置钉钉提醒。</p><aside><strong>什么时候使用</strong><ul><li>第一次接入 Windows、macOS 或 Linux 电脑</li><li>为已有席位登记仓库或调整提醒</li><li>Agent 重连后查询或恢复安装</li></ul></aside><h2>1. 准备席位电脑</h2>
+<p>安装 Node.js 24.11 或更高版本、Git 和 Python 3.9 或更高版本。Windows 使用原生 Python 3.10 或更高版本，并在该解释器中执行 <code>python -m pip install &quot;pywinpty&gt;=2.0.15,&lt;4&quot;</code>。准备好与邀请运行器匹配的本机环境和 Harness 仓库。</p>
+<h2>2. 在 Agent 中配置 npx</h2>
+<p>将下列 stdio 服务加入 Agent 的 MCP 配置。首次启动时，npx 会从公司内网 npm 私服下载智研 MCP。席位电脑需要能访问私服及智研平台。</p>
+<pre><code class="language-json">{
+  &quot;mcpServers&quot;: {
+    &quot;zhiyan&quot;: {
+      &quot;command&quot;: &quot;npx&quot;,
+      &quot;args&quot;: [
+        &quot;-y&quot;,
+        &quot;--registry&quot;,
+        &quot;http://10.60.44.127:8083/nexus3/repository/npm-group/&quot;,
+        &quot;@zhiyan/mcp@0.1.0&quot;
+      ],
+      &quot;env&quot;: {
+        &quot;PAPERCLIP_API_URL&quot;: &quot;http://10.60.43.53:3100&quot;
+      }
+    }
+  }
+}
+</code></pre>
+<p>首次接入，在该服务的<strong>私密环境变量</strong>中设置 <code>PAPERCLIP_SEAT_INVITE</code>。管理员在网页“席位 → 接入与管理 → 接入新电脑”选择组织内负责人并生成命令。从命令的 <code>--code</code> 或 <code>-Code</code> 参数取出完整的 <code>邀请ID:一次性码</code>。示例配置可以分享，实际邀请码和密钥只保存在本机私密设置中。重新连接 MCP，先让 Agent 调用 <code>seat_inspect</code>。新电脑返回空席位列表属于正常结果。</p>
+<h2>3. 让 Agent 完成接入</h2>
+<p>例如对 Agent 说：“用现有邀请接入这台电脑，名称为研发一机，Harness 在 <code>D:/work/dev-harness</code>，启用登录后自动上线。跟进到接入完成，再告诉我平台是否收到心跳。”请换成本机实际的 Git 仓库根目录。</p>
+<p><code>seat_enroll</code> 会立即返回操作编号 <code>operationId</code>。让 Agent 调用 <code>seat_enrollment_status</code> 跟进；<code>queued</code> 表示排队，<code>running</code> 表示正在安装。返回 <code>succeeded</code> 后用 <code>seat_status</code> 核对席位编号、组织、最近心跳和 <code>online</code>。如果 Agent 断开，重新连接后用 <code>seat_inspect</code> 找回操作编号；状态为 <code>failed</code> 或 <code>interrupted</code> 时，按原编号传 <code>retry: true</code> 继续。同组织、同运行器的已有席位还会核对负责人和指定目录，负责人变更请由管理员在网页处理。</p>
+<h2>4. 登记能力和通知</h2>
+<ul>
+<li><strong>登记 Harness</strong>：告诉 Agent 已接入的席位、仓库绝对路径和用途。它可先用 <code>seat_inspect</code> 核验，再用 <code>seat_register_harness</code> 登记研发（development）、分析（analysis）或测试（qa）能力。用 <code>seat_status</code> 查看平台回执。</li>
+<li><strong>配置钉钉</strong>：在本机 MCP 的私密环境中加入负责人或管理员的 <code>PAPERCLIP_SEAT_BOARD_KEY</code> 并重连。已登录智研平台 CLI 的用户可通过 <code>paperclipai token board create</code> 签发本人密钥。让 Agent 先用 <code>seat_notification_options</code> 找到启用的机器人、接收人和可选群，再调用 <code>seat_configure_notifications</code>。例如：“阻塞后每 10 分钟提醒我，等待 30 分钟后发 DING，保存后读回设置。”</li>
+<li><strong>管理员直接签发</strong>：具备组织席位管理和创建权限的账号可用自己的 Board Key 调用 <code>seat_owner_options</code>、<code>seat_issue_invite</code>，然后在同一 MCP 会话中用返回的 <code>invitationId</code> 接入。仅凭邀请码也可登记 Harness 和查询心跳。</li>
+</ul>
+<p>需要离线安装 MCP 时，也可<a href="/paperclip-seat-mcp.zip">下载便携包</a>，解压后将 command 设为 node，args 设为 paperclip-seat.mjs 的绝对路径，并保留同级 seat 文件夹。</p>
+<h2>遇到问题</h2>
+<p>若工具列表为空，检查服务类型、内网私服连通性及 Agent 能否找到 npx 和 Python；Windows 客户端如需通过命令解释器启动，请将 command 设为 cmd.exe，并在 args 最前面添加 /d、/c、npx。首次提交前邀请码已过期时，请管理员重新签发。若平台已消费邀请但响应丢失，请保留本机配置，用原操作编号恢复。通知返回 403 时核对 Board Key 的账号和席位负责人；<code>unreadableConfigs</code> 列出需要修复的本机配置文件，其他健康席位仍可使用。</p><a href="#top">返回目录 ↑</a></article>
 <article id="terminal"><p class="category">研发接入</p><h2>本地 Claude 终端：启动、观察与续传</h2><p>在可见终端里执行，同时让网站记录运行与状态。</p><aside><strong>什么时候使用</strong><ul><li>研发希望观察 Claude 执行</li><li>终端断开后重新连接</li><li>执行中改进 Harness 知识</li></ul></aside><h2>启动正式登记工单</h2>
 <p>确认网页已显示接入完成，在所选电脑的终端执行：</p>
 <pre><code class="language-sh">harness start ATSES-XXXXX --confirm-no-other-executor
@@ -567,6 +650,11 @@ harness seat revoke-auto-start
 <li>在机器人投递记录查看“个人普通消息”“群消息”“个人应用内 DING”。群记录包含群名和被 @ 的账号；受理不等于已读或已处理，需在目标群实际验证发送及 @ 效果。</li>
 </ol>
 <p>每个席位可选择一个通知群，多个席位可复用同一个群。更换席位负责人后需重新配置通知。通知群绑定登记时的企业身份；企业机器人更换 CorpId 后，应核对群所属企业并重新登记通知群。</p><a href="#top">返回目录 ↑</a></article>
+<article id="seat-diagnostics"><p class="category">研发接入</p><h2>席位诊断：在线巡检与 AI 问诊</h2><p>在席位设备面板查看巡检回执、发起 AI 故障诊断并跟踪结果。</p><aside><strong>什么时候使用</strong><ul><li>席位离线、接入桥状态异常或找不到 Harness</li><li>分析一次掉线或运行失败</li><li>核对诊断动作是否已收到客户端回执</li></ul></aside><h2>从哪里进入？</h2>
+<p>进入「席位管理 → 运行工作台」，选择席位，打开「设备与诊断」。在「在线自动诊断」查看客户端最近一次巡检及上报时间。缺少回执时，核对席位是否在线、客户端版本与最后心跳。</p>
+<h2>如何发起 AI 诊断？</h2>
+<p>有席位配置权限的人可在「AI 故障诊断」填写具体问题，例如“上一次掉线是什么原因”，然后点击「发起 AI 诊断」。针对历史问题，可按需指定查找结束运行的时间上限，并核对报告里关联的任务和运行时间。</p>
+<p>看到「等待客户端执行」时，等待本机回传检查结果。报告更新后，查看「检查清单」中实际执行的动作、回执、结论与下一步。席位离线、客户端不支持检查或模型不可用时，按页面提示核对本机证据是否缺失；设备恢复后可重新检查。需要人工处理时，完成所列步骤后再复检。</p><a href="#top">返回目录 ↑</a></article>
 <article id="harness-registration"><p class="category">研发接入</p><h2>Harness 登记与故障排查</h2><p>选择本机 Harness 目录、查看套件详情，以及在无图形界面或登记失败时使用备用命令。</p><aside><strong>什么时候使用</strong><ul><li>首次登记研发、需求分析或测试 Harness</li><li>更换 Harness 目录或更新套件版本</li><li>无图形桌面时手动指定路径</li><li>登记失败或网页没有显示套件详情</li></ul></aside><h2>日常登记：使用卡片按钮</h2>
 <ol>
 <li>打开“席位管理 → 对应席位 → 设备与诊断”，需要配置权限才能登记。</li>
@@ -623,7 +711,7 @@ harness seat revoke-auto-start
 <h2>提醒方式</h2>
 <p>网页可用收件箱、任务阻塞和待决策入口集中查看问题。钉钉等外部提醒是否可用，取决于通知配置及授权；当前接入不等于已自动开通所有提醒渠道。</p><a href="#top">返回目录 ↑</a></article>
 <article id="runs"><p class="category">日常管理</p><h2>运行记录、Token 与执行过程</h2><p>追踪何时执行、如何结束、发生了什么以及可获取的用量。</p><aside><strong>什么时候使用</strong><ul><li>研发过程需要透明化</li><li>分析失败原因</li><li>对比不同模型或工作方式</li></ul></aside><h2>进入运行记录</h2>
-<p>从任务详情中的运行记录、智能体详情或概览实时运行区域进入。通常可以查看运行状态、开始和结束时间、会话输出、工具调用、错误及关联任务，具体字段随适配器而异。</p>
+<p>从侧栏「执行记录」查看近期运行，也可从任务详情中的运行记录、智能体详情或概览实时运行区域进入。通常可以查看运行状态、开始和结束时间、会话输出、工具调用、错误及关联任务，具体字段随适配器而异。</p>
 <h2>建议查看顺序</h2>
 <ol>
 <li>确认关联任务和智能体，避免把其他工单的运行当成当前执行。</li>
@@ -815,7 +903,8 @@ Harness 工程 .claude/skills/
 <article id="settings"><p class="category">平台功能</p><h2>组织、成员、个人资料与设置</h2><p>分清个人显示配置、组织管理和实例级配置。</p><aside><strong>什么时候使用</strong><ul><li>邀请团队成员</li><li>修改个人头像</li><li>管理员调整实验功能和组织策略</li></ul></aside><h2>个人资料</h2>
 <p>账号菜单可修改显示名称和头像，查看自己的活动和用量。邮箱通常由登录认证管理，不一定能在个人资料页直接修改。</p>
 <h2>组织与成员</h2>
-<p>组织设置管理名称、说明、成员、邀请和相关策略。邀请成员加入组织，不会自动为其电脑创建执行席位；还需要接入研发电脑席位并配置本机仓库映射；席位接入时登记执行智能体。</p>
+<p>切换到目标组织后，进入「管理中心 → 项目与执行配置 → 组织设置 → 常规」。修改「组织名称」，点击「保存更改」。</p>
+<p>组织设置还可管理说明、成员、邀请和相关策略。邀请成员加入组织，不会自动为其电脑创建执行席位；还需要接入研发电脑席位并配置本机仓库映射；席位接入时登记执行智能体。</p>
 <h2>实例与实验设置</h2>
 <p>实例级设置影响整个部署，实验开关决定部分新功能是否显示。修改前应确认影响范围；某些操作仅管理员可用。中文界面只是显示层，不修改后台字段、协议或代码内容。</p>
 <h2>帮助入口</h2>
@@ -933,10 +1022,14 @@ harness doctor
 <article id="entry-delivery-stages"><p class="category">交付管理</p><h2>条目交付四阶段：分析、设计、编码、测试</h2><p>按阶段查看关联工单、执行情况与交付证据。</p><aside><strong>什么时候使用</strong><ul><li>查看完整条目交付</li><li>检查研发与测试阶段待办</li><li>进入工单执行与对话</li></ul></aside><p>打开需求条目详情，在上方选择需求分析、设计、编码或测试阶段卡片。「需求分析」卡片下可以查看轻舟评审记录、关联工单和分析修订，也可以进入分析任务。每个阶段可以包含多张工单，点击「执行过程与对话」进入具体任务。</p>
 <p>代码评审归入编码；测试阶段包含用例编写、用例评审和功能测试。分析保留所有修订，阶段状态以最新修订为准。其他未识别类型单独列出。</p>
 <p>来源已结束、平台任务完成、Agent 运行结束均不自动等于正式交付核验通过。缺少证据时显示未采集或待核验，不推测完成。阶段选择保存在页面链接中，可分享给同事。</p>
+<h2>查看已完成 Jira 工单的来源材料</h2>
+<p>在「需求条目 → 条目详情 → 工单与执行」，找到对应的子工单，展开该行的交付材料。对已完成且有可读来源的 Jira 工单，可打开来源附件；已完成的评审单还可查看「Jira 结果描述」原文。材料读取失败时可点击「重试」。来源材料和平台的阶段核验状态分别展示，验收时仍需核对所用版本和正式结论。</p>
 <p>进入工单后，在本机会话与 Harness 进度中选择本次或历史会话，查看执行总览、阶段门禁及对话记录。各阶段的安排执行仍通过原派单流程进行；主需求验收按正式流程处理。</p>
 <p>来源状态支持复选：月度条目、主子工单树和子工单安排均可同时勾选多个状态，任一状态匹配即可。点击全部状态清除选择。月度筛选保存在链接中，改变条件会清空批量选择，避免误操作。</p><a href="#top">返回目录 ↑</a></article>
-<article id="analysis-qingzhou-writeback"><p class="category">交付管理</p><h2>分析完成后自动保存轻舟</h2><p>绑定轻舟条目的分析完成后自动保存正文，单独展示回写结果并支持重试。</p><aside><strong>什么时候使用</strong><ul><li>希望把席位分析结果自动更新到轻舟</li><li>轻舟保存失败，需要核对账号或补齐业务字段</li><li>分辨内容保存与正式业务评审</li></ul></aside><h2>自动保存的条件</h2>
-<p>管理员在“需求分析”创建任务并填写已纳管的轻舟条目号，核对轻舟分析保存参数后派发。当前版本通过 P0–P4 和真人质量评审后，平台自动把 analysis.md 正文保存到轻舟，回读内容一致才显示“已保存并回读核验”。未绑定条目不触发回写。</p>
+<article id="analysis-qingzhou-writeback"><p class="category">交付管理</p><h2>需求分析：创建、修订与轻舟回写</h2><p>从 AI任务 创建或回看分析，并核对绑定条目的轻舟回写结果。</p><aside><strong>什么时候使用</strong><ul><li>新建需求分析，或查看已有修订</li><li>希望把席位分析结果自动更新到轻舟</li><li>轻舟保存失败，需要核对账号或补齐业务字段</li><li>分辨内容保存与正式业务评审</li></ul></aside><h2>新建分析与查看历史修订</h2>
+<p>在「AI任务」切换到「需求分析」，点击「新建需求分析」，选择项目、分析席位并补齐任务材料。已有分析可从任务列表打开详情，查看执行过程和交付材料；同一条目的分析修订也可从「需求条目 → 条目详情 → 需求分析」卡片回看。原分析已形成交付后，可按流程建立新修订并保留原版本；原分析尚未交付时先恢复原任务。</p>
+<h2>自动保存的条件</h2>
+<p>需要回写轻舟时，管理员在创建任务时填写已纳管的轻舟条目号，核对轻舟分析保存参数后派发。当前版本通过 P0–P4 和真人质量评审后，平台自动把 analysis.md 正文保存到轻舟，回读内容一致才显示“已保存并回读核验”。未绑定条目不触发回写。</p>
 <p>每个席位在“席位管理 → 具体席位 → 接单设置 → 轻舟账号”独立配置账号和密码，由席位负责人或管理员维护。密码加密保存，不回显、不交给模型。可检查已保存账号的登录状态，登录成功不代表具备所有条目权限。分析回写使用执行席位账号，须具备该条目分析负责人的保存权限。未配置、账号不匹配或失效时保留本地成果并提示修复后重试，不会借用项目来源账号，也不会擅自变更条目负责人。项目来源账号仍用于项目数据同步。</p>
 <h2>业务字段</h2>
 <p>保存优先使用明确填写的参数，其余沿用轻舟已有值。缺少业务共性时默认共性业务，缺少工时默认 1 小时，缺少日期取本次运行的上海时区起止日期。默认工时是保存参数，不是实测工时。创建时可修改，失败后也可在重试表单补齐。轻舟可能按业务共性重新分配评审人，请核对。</p>

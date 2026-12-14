@@ -8,8 +8,9 @@ import { deliveryDispatchRows, matchesDispatchView, deliveryTaskStates, delivery
 import { DeliveryEvidence, type DeliveryEvidenceState } from "./DeliveryMaterials";
 
 const views: [DispatchView, string][] = [["pending", "待安排"], ["linked", "已接入"], ["ended", "来源已结束"], ["all", "全部子单"]];
-export function DeliveryWorkDispatch({ plan, tasks, admission, projectId, snapshotId, records, jiraReviewResults, jiraAttachments, workflowState = "ready" }: {
+export function DeliveryWorkDispatch({ onViewPlan, plan, tasks, admission, projectId, snapshotId, records, jiraReviewResults, jiraAttachments, workflowState = "ready" }: {
   plan: DeliveryPlan; tasks: DeliveryLinkedTask[]; admission: DeliveryAdmission | null; projectId: string; snapshotId: string; canManage: boolean;
+  onViewPlan?: (button: HTMLButtonElement) => void;
   records?: DeliveryStageRecord[];
   jiraReviewResults?: DeliveryJiraReviewResults["results"];
   jiraAttachments?: DeliveryJiraReviewResults["attachments"];
@@ -85,7 +86,7 @@ export function DeliveryWorkDispatch({ plan, tasks, admission, projectId, snapsh
             showTask={!row.linked.some(task => task.id === record.taskId)}
           />)}</div> : <span className="text-muted-foreground">{workflowState === "ready" ? "尚未登记平台交付证据" : "流程交付回执待核实"}</span>}
         </td>
-        <td className="p-3">{row.linked.length?<div className="flex flex-wrap gap-2">{row.linked.map((task,index)=><Button key={task.id} variant="outline" asChild><Link to={`/issues/${task.id}`}>{["done","cancelled"].includes(task.status)?"查看任务记录":"查看与继续处理"}{row.linked.length>1?`（${index+1}）`:""}</Link></Button>)}</div>:row.ended?<span className="text-muted-foreground">Jira 已结束，无需再次执行</span>:<Button variant="outline" asChild><Link to={"/delivery?"+new URLSearchParams({projectId,snapshotId,tab:"work"})+"#delivery-workflow"}>交付计划</Link></Button>}</td>
+        <td className="p-3">{row.linked.length?<div className="flex flex-wrap gap-2">{row.linked.map((task,index)=><Button key={task.id} variant="outline" asChild><Link to={`/issues/${task.id}`}>{["done","cancelled"].includes(task.status)?"查看任务记录":"查看与继续处理"}{row.linked.length>1?`（${index+1}）`:""}</Link></Button>)}</div>:row.ended?<span className="text-muted-foreground">Jira 已结束，无需再次执行</span>:onViewPlan ? <Button variant="outline" aria-haspopup="dialog" onClick={e => onViewPlan(e.currentTarget)}>交付计划</Button> : <Button variant="outline" asChild><Link to={"/delivery?"+new URLSearchParams({projectId,snapshotId,tab:"work"})+"#delivery-workflow"}>交付计划</Link></Button>}</td>
       </tr>; })}</tbody></table></div>
     </details>)}
     {!groups.length&&<div className="space-y-2 rounded-lg border border-border p-4"><p>{query||sourceStatuses.length?"没有匹配的子工单，请调整搜索或来源状态。":view==="pending"?"暂无待安排的交付链子单。已接入及来源已结束的工单已收起。":"当前范围暂无子工单。"}</p>{view!=="all"&&<Button variant="ghost" onClick={()=>setView("all")}>查看全部子单</Button>}</div>}

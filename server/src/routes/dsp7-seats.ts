@@ -1,3 +1,4 @@
+import { publicSeatDiagnosis } from "../services/seat-ai-doctor.js";
 import { seatDisplayName } from "../services/seat-presentation.js";
 import { seatConcurrencyLimit } from "@paperclipai/shared";
 import { publicSeatLaunchOptions } from "@paperclipai/shared";
@@ -7,15 +8,15 @@ import { dispatchAuthorization, dispatchRule, publicRule, manualIntakeRule, plat
 import { dsp7SeatControlRoutes, defaultSeatPolicy, isSeatOnline } from "./dsp7-seat-control.js";
 import { createHash } from "node:crypto";
 import { Router } from "express";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { activityLog, agents, environments, heartbeatRuns, issueComments, issues, authUsers, type Db } from "@paperclipai/db";
+import { and, desc, eq, gt, inArray, isNull, lte, sql } from "drizzle-orm";
+import { activityLog, agents, environments, heartbeatRuns, issueComments, issues, authUsers, seatExecutionPermits, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { withAgentStartLock } from "../services/agent-start-lock.js";
-
 import { findJiraReservation, findTaskJiraReservation, jiraBaseUrl, jiraIssueSourceMatches } from "../services/seat-jira-identity.js";
 import { jiraIntakeDeferred } from "../services/seat-jira-auto-intake.js";
+
 
 const identity = z.object({ seat_id: z.string().uuid(), machine_id: z.string().uuid(), machine_fingerprint: z.string().regex(/^[a-f0-9]{64}$/) });
 function executorDigest(config: Record<string, unknown>, environment: { driver: string; config: Record<string, unknown>; envVars: Record<string, unknown> }) {
@@ -28,7 +29,7 @@ const runtimeSchema = z.object({
   configurationSource: z.enum(["local-default", "local-settings-file"]),
   harnessRoot: absolutePath, settingsDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
 }).strict().refine(value => value.configurationSource === "local-settings-file" ? Boolean(value.claudeSettingsFile && value.settingsDigest) : value.claudeSettingsFile === null && value.settingsDigest === null);
-const registerSchema = identity.extend({ runtime: runtimeSchema }).strict();
+const registerSchema = identity.extend({ runtime: z.union([runtimeSchema, z.object({runtimeKind:z.literal("deepseek"),environmentId:z.string().uuid(),sdkPython:absolutePath,sdkVersion:z.literal("0.2.3a3"),harnessRoot:absolutePath,configurationSource:z.literal("local-settings-file"),settingsDigest:z.string().regex(/^[a-f0-9]{64}$/)}).strict()]) }).strict();
 
 const intakeIdentitySchema = z.object({ jira_key: z.string().regex(/^[A-Z][A-Z0-9_]*-\d+$/), project_id: z.string().uuid(), workspace_id: z.string().uuid(), seat_id: z.string().uuid() });
 const requestSchema = z.discriminatedUnion("version", [
@@ -74,7 +75,7 @@ export function dsp7SeatRoutes(db: Db) {
       if (!agent || agent.adapterType !== "claude_local" || !seat || config?.dsp7WebJiraIntake !== true || seat.machineId !== body.machine_id || seat.machineFingerprint !== body.machine_fingerprint) throw forbidden("仅原管理员登记的电脑可以迁移本席位；不会接管或重新绑定电脑");
       type Migration = { id: string; state: "prepared" | "completed" | "rolled_back" | "restored"; environmentId: string; revision: number; previous: { environmentId: string | null; transport: unknown; runtime: unknown; runtimeConfig: typeof agent.runtimeConfig } };
       const migration = config.dsp7OutboundMigration as Migration | undefined;
-      const reply = (state: string, runtime = config.dsp7SeatRuntime) => ({ state, transport: config.dsp7Transport === "outbound" ? "outbound" : "ssh", migrationId: migration?.id ?? null, runtime: runtime && typeof runtime === "object" ? Object.fromEntries(["environmentId", "claudeCommand", "claudeVersion", "claudeSettingsFile", "configurationSource", "harnessRoot", "settingsDigest", "revision", "checkedAt"].map(key => [key, (runtime as Record<string, unknown>)[key]])) : null });
+      const reply = (state: string, runtime = config.dsp7SeatRuntime) => ({ state, transport: config.dsp7Transport === "outbound" ? "outbound" : "ssh", migrationId: migration?.id ?? null, runtime: runtime && typeof runtime === "object" ? Object.fromEntries(["runtimeKind", "sdkPython", "sdkVersion", "environmentId", "claudeCommand", "claudeVersion", "claudeSettingsFile", "configurationSource", "harnessRoot", "settingsDigest", "revision", "checkedAt"].map(key => [key, (runtime as Record<string, unknown>)[key]])) : null });
       if (body.action === "inspect") {
         if (body.migration_id && migration?.id !== body.migration_id) return reply("absent");
         return reply(migration?.state ?? "absent");
@@ -150,7 +151,8 @@ export function dsp7SeatRoutes(db: Db) {
       const [agent] = await tx.select().from(agents).where(and(eq(agents.id, id), eq(agents.companyId, req.actor.companyId!))).for("update");
       const config = agent?.adapterConfig as Record<string, unknown> | undefined;
       const seat = config?.dsp7Seat as Record<string, unknown> | undefined;
-      if (!agent || agent.adapterType !== "claude_local" || !seat || config?.dsp7WebJiraIntake !== true || seat.machineId !== body.machine_id || seat.machineFingerprint !== body.machine_fingerprint || ["paused", "terminated", "pending_approval"].includes(agent.status)) throw forbidden("请先由管理员授权本机席位与执行环境");
+      const deepseek = "runtimeKind" in body.runtime;
+      if (!agent || agent.adapterType !== (deepseek ? "deepseek_seat" : "claude_local") || (deepseek && config?.dsp7Transport !== "outbound") || !seat || config?.dsp7WebJiraIntake !== true || seat.machineId !== body.machine_id || seat.machineFingerprint !== body.machine_fingerprint || ["paused", "terminated", "pending_approval"].includes(agent.status)) throw forbidden("请先由管理员授权本机席位与执行环境");
       if (body.runtime.environmentId !== agent.defaultEnvironmentId) throw conflict("登记环境必须匹配管理员配置的席位环境");
       const [environment] = await tx.select().from(environments).where(eq(environments.id, body.runtime.environmentId));
       if (!environment || environment.status !== "active" || !["ssh", "local"].includes(environment.driver)) throw conflict("席位执行环境不可用");
@@ -183,24 +185,67 @@ export function dsp7SeatRoutes(db: Db) {
   router.get("/companies/:companyId/dsp7-seats", async (req, res) => {
     const companyId = String(req.params.companyId);
     assertBoard(req); assertCompanyAccess(req, companyId);
-    const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
-    const envs = await db.select().from(environments);
-    const owners = await db.select({ id: authUsers.id, name: authUsers.name, email: authUsers.email }).from(authUsers).where(inArray(authUsers.id, rows.map(agent => seatOwnerId(agent.adapterConfig.dsp7Seat as Record<string, unknown> | undefined)).filter((id): id is string => Boolean(id))));
+    const rows = await db.select().from(agents).where(and(
+      eq(agents.companyId, companyId),
+      sql`${agents.adapterConfig} @> '{"dsp7WebJiraIntake":true}'::jsonb`,
+    ));
     const allowed = rows.filter(agent => {
       const seat = agent.adapterConfig.dsp7Seat as Record<string, unknown> | undefined;
-      return agent.adapterConfig.dsp7WebJiraIntake === true && seat && canConfigureSeat(req, companyId, seat);
+      return seat && canConfigureSeat(req, companyId, seat);
     });
+    const environmentIds = [...new Set(allowed.flatMap(agent => agent.defaultEnvironmentId ? [agent.defaultEnvironmentId] : []))];
+    const ownerIds = [...new Set(allowed.map(agent => seatOwnerId(agent.adapterConfig.dsp7Seat as Record<string, unknown>)).filter((id): id is string => Boolean(id)))];
+    const [envs, owners] = await Promise.all([
+      environmentIds.length ? db.select().from(environments).where(inArray(environments.id, environmentIds)) : [],
+      ownerIds.length ? db.select({ id: authUsers.id, name: authUsers.name, email: authUsers.email }).from(authUsers).where(inArray(authUsers.id, ownerIds)) : [],
+    ]);
+    const environmentById = new Map(envs.map(env => [env.id, env]));
+    const ownerById = new Map(owners.map(owner => [owner.id, owner]));
+    const now = new Date();
+    const staleOutboundSeats = new Map(allowed.filter(agent =>
+      agent.adapterConfig.dsp7Transport === "outbound" &&
+      !isSeatOnline(agent.adapterConfig.dsp7SeatPresence as Record<string, unknown> | undefined, now.getTime()),
+    ).map(agent => [agent.id, (agent.adapterConfig.dsp7Seat as Record<string, unknown>).machineId]));
+    const active = staleOutboundSeats.size ? await db.select({
+      agentId: seatExecutionPermits.agentId,
+      machineId: seatExecutionPermits.machineId,
+      runId: seatExecutionPermits.runId,
+      taskId: seatExecutionPermits.taskId,
+      renewedAt: seatExecutionPermits.renewedAt,
+    }).from(seatExecutionPermits).innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, seatExecutionPermits.runId),
+      eq(heartbeatRuns.companyId, seatExecutionPermits.companyId),
+      eq(heartbeatRuns.agentId, seatExecutionPermits.agentId),
+    )).where(and(
+      eq(seatExecutionPermits.companyId, companyId),
+      inArray(seatExecutionPermits.agentId, [...staleOutboundSeats.keys()]),
+      eq(heartbeatRuns.status, "running"),
+      isNull(heartbeatRuns.finishedAt),
+      isNull(seatExecutionPermits.revokedAt),
+      isNull(seatExecutionPermits.processExitObservedAt),
+      isNull(seatExecutionPermits.treeStopVerifiedAt),
+      gt(seatExecutionPermits.expiresAt, now),
+      gt(seatExecutionPermits.renewedAt, seatExecutionPermits.issuedAt),
+      lte(seatExecutionPermits.renewedAt, now),
+    )).orderBy(desc(seatExecutionPermits.renewedAt)) : [];
+    const connections = new Map<string, Array<{ runId: string; taskId: string; renewedAt: string }>>();
+    for (const run of active) {
+      if (run.machineId !== staleOutboundSeats.get(run.agentId)) continue;
+      const list = connections.get(run.agentId) ?? [];
+      list.push({ runId: run.runId, taskId: run.taskId, renewedAt: run.renewedAt.toISOString() });
+      connections.set(run.agentId, list);
+    }
     res.json(allowed.map(agent => {
       const seat = agent.adapterConfig.dsp7Seat as Record<string, unknown>;
       const stored = agent.adapterConfig.dsp7SeatRuntime as Record<string, unknown> | undefined;
       // Explicit allowlist prevents accidentally returning credentials or executor env.
-      const runtime = stored ? Object.fromEntries(["environmentId", "claudeCommand", "claudeVersion", "claudeSettingsFile", "configurationSource", "harnessRoot", "settingsDigest", "revision", "checkedAt"].map(key => [key, stored[key]])) : null;
-      const environment = envs.find(env => env.id === agent.defaultEnvironmentId);
+      const runtime = stored ? Object.fromEntries(["runtimeKind", "sdkPython", "sdkVersion", "environmentId", "claudeCommand", "claudeVersion", "claudeSettingsFile", "configurationSource", "harnessRoot", "settingsDigest", "revision", "checkedAt"].map(key => [key, stored[key]])) : null;
+      const environment = agent.defaultEnvironmentId ? environmentById.get(agent.defaultEnvironmentId) : undefined;
       const fresh = stored && Number.isFinite(Date.parse(String(stored.checkedAt))) && Date.now() - Date.parse(String(stored.checkedAt)) < 86400000;
       const digest = environment ? executorDigest(agent.adapterConfig, { driver: environment.driver, config: environment.config, envVars: environment.envVars }) : null;
       const usable = Boolean(runtime && fresh && environment?.status === "active" && stored?.environmentId === agent.defaultEnvironmentId && stored?.executorDigest === digest && !["paused", "terminated", "pending_approval"].includes(agent.status));
       const presence = agent.adapterConfig.dsp7SeatPresence as Record<string, unknown> | undefined;
-      return { maxConcurrentRuns: seatConcurrencyLimit(agent), launchOptions: publicSeatLaunchOptions(agent.adapterConfig), executionTransport: agent.adapterConfig.dsp7Transport === "outbound" ? "outbound" : "ssh", migrationState: (agent.adapterConfig.dsp7OutboundMigration as { state?: string } | undefined)?.state ?? null, presence: presence ?? null, online: isSeatOnline(presence), policy: agent.adapterConfig.dsp7SeatPolicy ?? defaultSeatPolicy, dispatch:publicRule(agent), isMine:seatOwnerId(seat)===req.actor.userId, owner:owners.find(owner=>owner.id===seatOwnerId(seat))??null, canConfigure:canConfigureSeat(req, companyId, seat), agentId: agent.id, name: seatDisplayName(agent.name, seat), agentName: agent.name, environmentName: agent.adapterConfig.dsp7Transport === "outbound" ? "本机主动连接（无需 SSH）" : environment?.name ?? "未关联环境", runtime, usable, message: usable ? "登记有效；启动时仍将检查本机配置" : "未登记、检查已超过 24 小时或环境／执行配置已变化，请在本机执行 harness seat register/check" };
+      return { aiDiagnosis: canConfigureSeat(req, companyId, seat) ? publicSeatDiagnosis(agent) : null, maxConcurrentRuns: seatConcurrencyLimit(agent), launchOptions: publicSeatLaunchOptions(agent.adapterConfig), executionTransport: agent.adapterConfig.dsp7Transport === "outbound" ? "outbound" : "ssh", migrationState: (agent.adapterConfig.dsp7OutboundMigration as { state?: string } | undefined)?.state ?? null, presence: presence ?? null, online: isSeatOnline(presence, now.getTime()), executionConnections: connections.get(agent.id) ?? [], policy: agent.adapterConfig.dsp7SeatPolicy ?? defaultSeatPolicy, dispatch:publicRule(agent), isMine:seatOwnerId(seat)===req.actor.userId, owner:ownerById.get(seatOwnerId(seat) ?? "")??null, canConfigure:canConfigureSeat(req, companyId, seat), agentId: agent.id, name: seatDisplayName(agent.name, seat), agentName: agent.name, environmentName: agent.adapterConfig.dsp7Transport === "outbound" ? "本机主动连接（无需 SSH）" : environment?.name ?? "未关联环境", runtime, usable, message: usable ? "登记有效；启动时仍将检查本机配置" : "未登记、检查已超过 24 小时或环境／执行配置已变化，请在本机执行 harness seat register/check" };
     }));
   });
   router.post("/companies/:companyId/dsp7-seats/:id/verify", async (req, res) => {

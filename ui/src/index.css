@@ -2971,6 +2971,10 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   scrollbar-gutter: stable;
 }
 
+.managed-transcript-window {
+  height: var(--sz-70vh);
+}
+
 .task-chat-window-scroll {
   overflow-anchor: none;
 }

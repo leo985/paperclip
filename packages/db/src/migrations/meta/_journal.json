@@ -2143,6 +2143,34 @@
       "when": 1795157913738,
       "tag": "0307_illegal_stellaris",
       "breakpoints": true
+    },
+    {
+      "idx": 308,
+      "version": "7",
+      "when": 1795664536744,
+      "tag": "0308_gigantic_sphinx",
+      "breakpoints": true
+    },
+    {
+      "idx": 309,
+      "version": "7",
+      "when": 1795944450995,
+      "tag": "0309_panoramic_random",
+      "breakpoints": true
+    },
+    {
+      "idx": 310,
+      "version": "7",
+      "when": 1797209598880,
+      "tag": "0310_whole_morph",
+      "breakpoints": true
+    },
+    {
+      "idx": 311,
+      "version": "7",
+      "when": 1797209889262,
+      "tag": "0311_slim_epoch",
+      "breakpoints": true
     }
   ]
 }

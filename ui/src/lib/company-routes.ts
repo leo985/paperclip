@@ -2,6 +2,7 @@ const BOARD_ROUTE_ROOTS = new Set([
   "dashboard",
   "setup",
   "management",
+  "extensions",
   "jira-intake",
   "delivery",
   "delivery-chain",
@@ -74,14 +75,14 @@ export function isGlobalPath(pathname: string): boolean {
 export function isBoardPathWithoutPrefix(pathname: string): boolean {
   const root = getRootSegment(pathname);
   if (!root) return false;
-  return BOARD_ROUTE_ROOTS.has(root.toLowerCase());
+  return root === "m" || BOARD_ROUTE_ROOTS.has(root.toLowerCase());
 }
 
 export function extractCompanyPrefixFromPath(pathname: string): string | null {
   const segments = pathname.split("/").filter(Boolean);
   if (segments.length === 0) return null;
   const first = segments[0]!.toLowerCase();
-  if (GLOBAL_ROUTE_ROOTS.has(first) || BOARD_ROUTE_ROOTS.has(first)) {
+  if (segments[0] === "m" || GLOBAL_ROUTE_ROOTS.has(first) || BOARD_ROUTE_ROOTS.has(first)) {
     return null;
   }
   return normalizeCompanyPrefix(segments[0]!);
@@ -127,7 +128,7 @@ export function toCompanyRelativePath(path: string): string {
 
   if (segments.length >= 2) {
     const second = segments[1]!.toLowerCase();
-    if (!GLOBAL_ROUTE_ROOTS.has(segments[0]!.toLowerCase()) && BOARD_ROUTE_ROOTS.has(second)) {
+    if (!GLOBAL_ROUTE_ROOTS.has(segments[0]!.toLowerCase()) && (segments[1] === "m" || BOARD_ROUTE_ROOTS.has(second))) {
       return `/${segments.slice(1).join("/")}${search}${hash}`;
     }
   }

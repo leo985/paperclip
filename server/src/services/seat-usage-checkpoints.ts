@@ -1,3 +1,4 @@
+import { historicalAdapterType } from "./conversation-continuation.js";
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { agentRuntimeState, costEvents, heartbeatRuns, runUsageCheckpoints, runUsageObservations, seatExecutionPermits, type Db } from "@paperclipai/db";
@@ -41,7 +42,7 @@ export async function acceptSeatUsageCheckpoint(db: Db, identity: PermitIdentity
       provider: "unknown", biller: "unknown", billingType: "unknown", costStatus: "unpriced", model: input.model, ...delta, costCents: 0, occurredAt,
       idempotencyKey: `heartbeat-observed-${run.id}-${input.sequence}` });
     await tx.insert(runUsageObservations).values({ runId: run.id, sequence: input.sequence, digest, eventId: row.id });
-    await tx.insert(agentRuntimeState).values({ agentId: identity.agentId, companyId: identity.companyId, adapterType: "claude_local" }).onConflictDoNothing();
+    await tx.insert(agentRuntimeState).values({ agentId: identity.agentId, companyId: identity.companyId, adapterType: (await historicalAdapterType(tx, run)) ?? "claude_local" }).onConflictDoNothing();
     await tx.update(agentRuntimeState).set({ totalInputTokens: sql`${agentRuntimeState.totalInputTokens} + ${delta.inputTokens}`, totalOutputTokens: sql`${agentRuntimeState.totalOutputTokens} + ${delta.outputTokens}`, totalCachedInputTokens: sql`${agentRuntimeState.totalCachedInputTokens} + ${delta.cachedInputTokens}`, updatedAt: new Date() }).where(eq(agentRuntimeState.agentId, identity.agentId));
     const next = { companyId: identity.companyId, agentId: identity.agentId, sequence: input.sequence, ...values, model: input.model, scope: permit.ledgerScope, observedAt: occurredAt, updatedAt: new Date() };
     await tx.insert(runUsageCheckpoints).values({ runId: run.id, ...next }).onConflictDoUpdate({ target: runUsageCheckpoints.runId, set: next });

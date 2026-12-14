@@ -22,13 +22,15 @@ const files = [
   "server/src/routes/delivery-workflows.test.ts",
   "server/src/routes/analysis-executions.test.ts",
 ];
-const expected = ["offline-before-dispatch", "offline-live-run", "offline-terminated-run", "mixed", "agent-reviews", "code-review-automatic_rework", "code-review-pause", "qa-repair"];
+const expected = ["offline-before-dispatch", "offline-live-run", "offline-terminated-run", "unavailable-assignee", "mixed", "agent-reviews", "seat-result-confirmation", "coding-design-rework", "code-review-automatic_rework", "code-review-pause", "qa-repair"];
 const sourceFiles = [
   ...files, "scripts/simulate-delivery-chain.mjs",
   "server/src/routes/delivery-workflows.ts",
   "server/src/services/delivery-workflows.ts",
   "server/src/services/delivery-workflow-actions.ts",
   "server/src/services/delivery-automatic-plan.ts",
+  "server/src/services/delivery-analysis-handoff.ts",
+  "server/src/services/delivery-plan-previews.ts",
   "server/src/services/delivery-work-plan.ts",
   "server/src/services/delivery-rework.ts",
   "server/src/services/delivery-automatic-repair.ts",

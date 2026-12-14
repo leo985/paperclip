@@ -17,15 +17,19 @@ from pilot import Bridge, BridgeError, atomic_json
 from seats import identity, seat_api
 
 ROLE_SKILLS = {
-    'analysis': {'requirements-analysis': 'requirements-analysis'},
+    'analysis': {'requirements-analysis': 'requirements-analysis', 'requirements-review': 'requirements-review'},
     'development': {'system-design': 'jira-design-doc', 'coding': 'jira-feature-dev', 'bug-fix': 'jira-bug-fix', 'code-review': 'jira-code-review', 'design-review': 'jira-design-review'},
     'qa': {'test-cases': 'jira-testcase-writing', 'functional-test': 'jira-testcase-execution', 'test-case-review': 'jira-testcase-review'},
 }
 
 def git(root, *args):
-    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True, timeout=15)
-    if result.returncode: raise BridgeError('无法读取 Harness Git 身份，请检查仓库及 origin 配置')
-    return result.stdout.strip()
+    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=15)
+    if result.returncode:
+        raise BridgeError('无法读取 Harness Git 身份，请检查仓库及 origin 配置')
+    try:
+        return result.stdout.decode('utf-8').strip()
+    except UnicodeDecodeError as error:
+        raise BridgeError('Harness Git 输出不是有效的 UTF-8，请检查仓库路径及 origin 配置') from error
 
 def repository_identity(remote):
     if re.match(r'^[A-Za-z]:[\\/]', remote):
@@ -62,6 +66,8 @@ def inspect(root, kind, profile='default'):
     for role, skill in ROLE_SKILLS[kind].items():
         path = root / '.claude/skills' / skill / 'SKILL.md'
         if path.is_file():
+            if role == 'requirements-review':
+                files.append(path.parent / 'review.py')
             if role in ('design-review','test-case-review'):
                 contract=root/'harness/delivery-review-protocols.json'
                 if not contract.is_file():continue

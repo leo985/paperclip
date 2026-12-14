@@ -64,7 +64,7 @@ def process_requests(b):
     from seat_lifecycle import offline_requested
     if offline_requested(b):return
     from pilot import BridgeError, JiraIntakeDeferred, TransientApiError, TYPE_WORKFLOW, rows, now, read_json
-    from seats import identity, reserve, verify_runtime
+    from seats import identity, reserve, verify_intake_runtime
     if not b.cfg.get('web_jira_intake_enabled'): return
     local=identity(b)
     b.db.execute('''CREATE TABLE IF NOT EXISTS intake_jobs (
@@ -85,10 +85,10 @@ def process_requests(b):
             auto_rule=None
             job=b.db.execute('SELECT * FROM intake_jobs WHERE task_id=?',(task['id'],)).fetchone()
             try:
-                verify_runtime(b)
+                verify_intake_runtime(b)
                 request_hash=hashlib.sha256(raw.group(1).encode()).hexdigest()
                 auto_rule=None
-                if task['id'] in b.cfg.get('_platform_dispatches',{}):
+                if task['id'] in b.platform_dispatches:
                     # The server validates current administrator/owner authority,
                     # the exact request and the saved seat scope. Local owner lists
                     # must not reject a valid administrator-issued dispatch.
@@ -154,7 +154,7 @@ def process_requests(b):
                 if auto_rule or uses_seat_rule:
                     details=b.pilot(key)['details']
                     if auto_rule:details.update(jira_dispatch=True,ready_statuses=auto_rule['readyStatuses'])
-                    if task['id'] in b.cfg.get('_platform_dispatches',{}):details.update(platform_dispatch=True,platform_authorization_id=b.cfg['_platform_dispatches'][task['id']])
+                    if task['id'] in b.platform_dispatches:details.update(platform_dispatch=True,platform_authorization_id=b.platform_dispatches[task['id']])
                     if uses_seat_rule:details['seat_rule_intake']=True
                     with b.db:b.db.execute('UPDATE pilots SET config=? WHERE jira_key=?',(json.dumps(details,ensure_ascii=False),key))
                 finish(b,task,request,b.pilot(key)['details'])

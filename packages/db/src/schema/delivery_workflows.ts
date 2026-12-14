@@ -1,5 +1,7 @@
+import { sql } from "drizzle-orm";
 import {
   pgTable,
+  check,
   uuid,
   text,
   jsonb,
@@ -48,6 +50,12 @@ export const deliveryWorkflows = pgTable(
       .defaultNow(),
   },
   (t) => ({
+    extensionSignature: check("delivery_workflow_extension_signature_ck", sql`
+      ${t.state} <> 'completed'
+      OR NOT (coalesce(${t.config} #> '{template,definition,extensions}', '[]'::jsonb) @> '[{"kind":"check"}]'::jsonb)
+      OR coalesce((${t.acceptance}->>'extensionDigest') = (${t.config}->>'extensionAcceptanceDigest')
+        AND (${t.acceptance}->>'extensionDigest') ~ '^[0-9a-f]{64}$', false)
+    `),
     request: uniqueIndex("delivery_workflow_request_uq").on(
       t.companyId,
       t.requestId,
@@ -56,7 +64,7 @@ export const deliveryWorkflows = pgTable(
       t.companyId,
       t.projectId,
       t.demandNo,
-    ),
+    ).where(sql`${t.state} <> 'cancelled'`),
     queue: index("delivery_workflow_queue_idx").on(t.state, t.updatedAt),
   }),
 );

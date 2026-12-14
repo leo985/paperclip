@@ -83,7 +83,8 @@ export function buildDeliveryInsights(input: InsightsInput, filter:InsightsFilte
       return executionIntervals(s,events,now);
     });
     const busy=timeline.filter(t=>t.state==="executing"),waiting=timeline.filter(t=>t.state==="waiting");
-    const executingMs=unionMs(busy,from,end),waitingMs=Math.max(0,unionMs(waiting,from,end)-unionMs(waiting.flatMap(w=>busy.map(b=>({start:Math.max(w.start,b.start),end:Math.min(w.end,b.end)}))),from,end));
+    const executingMs = unionMs(busy, from, end);
+    const waitingMs = unionMs([...busy, ...waiting], from, end) - executingMs;
     const elapsed=unionMs(timeline,from,end);
     const latestEvents=(eventsBySession.get(latest?.id??"")??[]).filter(e=>e.occurredAt.getTime()<=now).sort((a,b)=>a.occurredAt.getTime()-b.occurredAt.getTime()||a.id.localeCompare(b.id));
     const lastInterval=latest?executionIntervals(latest,latestEvents.map(e=>({...e,occurredAt:e.occurredAt.toISOString(),observedAt:e.observedAt.toISOString()})),now).at(-1):null;
@@ -117,11 +118,14 @@ export function buildDeliveryInsights(input: InsightsInput, filter:InsightsFilte
       const own=ss.filter(s=>s.ownerUserId===ownerId),ownFacts=sf.filter(f=>f.ownerUserId===ownerId);
       const intervals=own.flatMap(s=>executionIntervals(s,(eventsBySession.get(s.id)??[]).filter(e=>e.eventType==="execution").map(e=>({...e,occurredAt:e.occurredAt.toISOString(),observedAt:e.observedAt.toISOString()})),now));
       const executing=intervals.filter(i=>i.state==="executing"),waiting=intervals.filter(i=>i.state==="waiting");
-      const executingMs=unionMs(executing,from,end),waitingMs=Math.max(0,unionMs(waiting,from,end)-unionMs(waiting.flatMap(w=>executing.map(e=>({start:Math.max(w.start,e.start),end:Math.min(w.end,e.end)}))),from,end));
+      const occupied = [...executing, ...waiting];
+      const occupiedMs = unionMs(occupied, from, end);
+      const executingMs = unionMs(executing, from, end);
+      const waitingMs = occupiedMs - executingMs;
       const samples=input.samples.filter(s=>s.seatId===seat.id).sort((a,b)=>a.at.getTime()-b.at.getTime());
       const idle=samples.flatMap((s,i)=>s.ownerUserId===ownerId&&s.state==="idle"&&!s.taskId?[{start:s.at.getTime(),end:Math.min(s.through.getTime()+90000,samples[i+1]?.at.getTime()??end)}]:[]);
       const hasPresence=samples.some(s=>s.ownerUserId===ownerId&&s.at.getTime()<end&&s.through.getTime()+90000>from);
-      const idleMs=filter.projectId||filter.domain||!hasPresence?null:Math.max(0,unionMs(idle,from,end)-unionMs(idle.flatMap(i=>[...executing,...waiting].map(b=>({start:Math.max(i.start,b.start),end:Math.min(i.end,b.end)}))),from,end));
+      const idleMs = filter.projectId || filter.domain || !hasPresence ? null : unionMs([...idle, ...occupied], from, end) - occupiedMs;
       const currentOpen=rows.filter(r=>r.isLeaf&&r.seatId===seat.id&&r.ownerUserId===ownerId&&!terminal.has(r.status)&&(!filter.projectId||(filter.projectId==="__none__"?r.projectId===null:r.projectId===filter.projectId))).length;
       if(!own.length&&!ownFacts.length&&!currentOpen&&(filter.projectId||filter.domain||ownerId!==ownerOf(seat)))continue;
       // Historic owner windows must never claim unknown time for the entire

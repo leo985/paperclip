@@ -1,4 +1,6 @@
 import { createSeatJiraIntakeScheduler } from "./services/seat-jira-auto-intake.js";
+import { sweepPublishedAnalysisDelivery } from "./services/delivery-analysis-handoff.js";
+import { sweepDeliveryExtensions } from "./services/delivery-extension-runs.js";
 import { sweepDeliveryWorkflows } from "./services/delivery-workflows.js";
 import { createDeliverySourceOperations } from "./services/delivery-source-operations.js";
 import { createDeliveryMonthlyScheduler } from "./services/delivery-monthly-schedule.js";
@@ -1168,7 +1170,9 @@ async function startServerWithDatabaseTeardown(
     ["reconciliation_delivery", () => heartbeat ? deliverReconciledExecutions(db, heartbeat.wakeup) : undefined],
     ["status_delivery", () => deliverExecutionStatuses(db)],
     ["automatic_disposition", () => settleUnrecoverableExecutions(db)],
+    ["delivery_extensions", () => sweepDeliveryExtensions(db, pluginWorkerManager)],
     ["delivery_workflows", () => sweepDeliveryWorkflows(db)],
+    ["published_analysis_delivery", () => sweepPublishedAnalysisDelivery(db)],
     ["seat_jira_auto_intake", () => scanSeatJira(() => heartbeatSchedulerStopped)],
     ["delivery_monthly_schedule", () => {
       const now = Date.now();

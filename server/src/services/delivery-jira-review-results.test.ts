@@ -34,7 +34,7 @@ it("reads completed children and returns a review result and a coding attachment
   vi.stubGlobal("fetch", fetcher);
   const result = await readDeliveryJiraReviewResults(db, "company", "project", plan);
   expect(credentials).toHaveBeenCalledWith(db, "company", "project");
-  expect(fetcher.mock.calls[0][0].searchParams.get("jql")).toBe('key in ("JIRA-1","JIRA-2")');
+  expect(fetcher.mock.calls[0][0].searchParams.get("jql")).toBe('key in ("JIRA-1","JIRA-2") ORDER BY key ASC');
   expect(fetcher.mock.calls[0][0].searchParams.get("fields")).toContain("attachment");
   expect(result.attachments).toEqual([{ jiraKey: "JIRA-2", files: [{ filename: attachment.filename, url: attachment.content }] }]);
   expect(result.results).toEqual([{ jiraKey: "JIRA-1", description: "评审未通过\n需要补充异常测试", url: "https://jira.example/browse/JIRA-1" }]);
@@ -54,4 +54,24 @@ it("rejects a missing result-field identity and never queries Jira for manual sn
   await expect(readDeliveryJiraReviewResults(db, "company", "project", { ...plan, items: [review] })).rejects.toThrow(/未完整返回/);
   expect((await readDeliveryJiraReviewResults(db, "company", "project", { ...plan, sourceMode: "manual_snapshot" })).results).toEqual([]);
   expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it("reads every issue when Jira caps a page below the requested batch size", async () => {
+  const second = { key: "JIRA-2", fields: { ...page.issues[0].fields, issuetype: { name: "编码" } } };
+  const fetcher = vi.fn(async (url: URL) => {
+    const startAt = Number(url.searchParams.get("startAt"));
+    return Response.json({ ...page, startAt, total: 2, issues: startAt === 0 ? page.issues : [second] });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const data = await readDeliveryJiraReviewResults(db, "company", "project", plan);
+  expect(data.results.map(result => result.jiraKey)).toEqual([review.key]);
+  expect(fetcher.mock.calls.map(([url]) => url.searchParams.get("startAt"))).toEqual(["0", "1"]);
+});
+
+it.each([{ issues: [] }, { issues: page.issues }])("rejects an empty or duplicate continuation page", async ({ issues }) => {
+  vi.stubGlobal("fetch", vi.fn(async (url: URL) => {
+    const startAt = Number(url.searchParams.get("startAt"));
+    return Response.json({ ...page, startAt, total: 2, issues: startAt ? issues : page.issues });
+  }));
+  await expect(readDeliveryJiraReviewResults(db, "company", "project", plan)).rejects.toThrow(/未完整返回/);
 });

@@ -3359,6 +3359,9 @@ const heartbeatRunListContextColumns = {
   contextTaskKey: sql<
     string | null
   >`${heartbeatRuns.contextSnapshot} ->> 'taskKey'`.as("contextTaskKey"),
+  contextDeliveryWorkflowId: sql<
+    string | null
+  >`${heartbeatRuns.contextSnapshot} ->> 'deliveryWorkflowId'`.as("contextDeliveryWorkflowId"),
   contextCommentId: sql<
     string | null
   >`${heartbeatRuns.contextSnapshot} ->> 'commentId'`.as("contextCommentId"),
@@ -5125,6 +5128,9 @@ export function summarizeHeartbeatRunContextSnapshot(
     const value = readNonEmptyString(contextSnapshot?.[key]);
     if (value) summary[key] = value;
   }
+
+  const deliveryWorkflowId = readNonEmptyString(contextSnapshot?.deliveryWorkflowId);
+  if (deliveryWorkflowId && isUuidLike(deliveryWorkflowId)) summary.deliveryWorkflowId = deliveryWorkflowId;
 
   return Object.keys(summary).length > 0 ? summary : null;
 }
@@ -21240,12 +21246,14 @@ export function heartbeatService(
         resolvedConfig,
         runScopedSkillKeys,
       );
+      const seatManagesTools = effectiveResolvedConfig.dsp7Transport === "outbound" &&
+        (agent.adapterType === "claude_local" || agent.adapterType === "deepseek_seat");
       const runtimeSkillPreference = readPaperclipSkillSyncPreference(
         effectiveResolvedConfig,
       );
       const nativeRunnerPreparationSpans: NativeRunHistoricalSpan[] = [];
       const skillsPrepareStartedAtMs = Date.now();
-      const runtimeSkillEntries = await (async () => {
+      const runtimeSkillEntries = seatManagesTools ? [] : await (async () => {
         try {
           return await companySkills.listRuntimeSkillEntries(agent.companyId, {
             versionSelections: skillVersionSelectionMap(
@@ -21276,11 +21284,15 @@ export function heartbeatService(
         startedAtMs: skillsPrepareStartedAtMs,
         endedAtMs: Date.now(),
       });
-      const connectorAssignments = await resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id });
-      const connectorSkillConfig = await applyConnectorSkills(effectiveResolvedConfig, runtimeSkillEntries, connectorAssignments);
-      // Both CLI adapters and native context materialization use the same resolved set.
-      runtimeSkillEntries.splice(0, runtimeSkillEntries.length, ...connectorSkillConfig.paperclipRuntimeSkills);
-      const connectorDelivery = await prepareConnectorSkillDelivery(connectorSkillConfig, agent.adapterType);
+      const connectorDelivery = seatManagesTools
+        ? { config: { ...effectiveResolvedConfig, paperclipRuntimeSkills: [] }, instructions: "" }
+        : await (async () => {
+          const connectorAssignments = await resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id });
+          const connectorSkillConfig = await applyConnectorSkills(effectiveResolvedConfig, runtimeSkillEntries, connectorAssignments);
+          // Both CLI adapters and native context materialization use the same resolved set.
+          runtimeSkillEntries.splice(0, runtimeSkillEntries.length, ...connectorSkillConfig.paperclipRuntimeSkills);
+          return prepareConnectorSkillDelivery(connectorSkillConfig, agent.adapterType);
+        })();
       // Always replace this runtime-only field; caller wake data cannot supply skills.
       context.paperclipWake = { ...parseObject(context.paperclipWake), connectorSkillInstructions: connectorDelivery.instructions };
       let runtimeConfig: Record<string, unknown> = connectorDelivery.config;
@@ -22819,7 +22831,7 @@ export function heartbeatService(
         // Outbound seats execute on their registered computer. The bridge
         // validates its bound repository before starting and claiming the run;
         // server fallback paths are not the cwd used by that executor.
-        if (!(agent.adapterType === "claude_local" && resolvedConfig.dsp7Transport === "outbound" && resolvedConfig.dsp7WebJiraIntake === true)) await assertGitSensitiveAdapterWorkspaceValid({
+        if (!(["claude_local","deepseek_seat"].includes(agent.adapterType) && resolvedConfig.dsp7Transport === "outbound" && resolvedConfig.dsp7WebJiraIntake === true)) await assertGitSensitiveAdapterWorkspaceValid({
           adapterType: agent.adapterType,
           agentId: agent.id,
           issue: issueRef
@@ -24236,13 +24248,13 @@ export function heartbeatService(
                   }
                 : {}),
             };
-            const runtimeTools = createAdapterRuntimeToolAccess({
+            const runtimeTools = seatManagesTools ? undefined : createAdapterRuntimeToolAccess({
               agentId: agent.id,
               companyId: agent.companyId,
               runId: run.id,
               responsibleUserId: run.responsibleUserId,
             });
-            if (!runtimeTools) {
+            if (!runtimeTools && !seatManagesTools) {
               logger.warn(
                 {
                   companyId: agent.companyId,
@@ -24252,7 +24264,7 @@ export function heartbeatService(
                 "runtime connection tools could not be delivered",
               );
             }
-            const runtimeMcpServers = await buildPaperclipRuntimeMcpServers({
+            const runtimeMcpServers = seatManagesTools ? [] : await buildPaperclipRuntimeMcpServers({
               db,
               agent,
               runId: run.id,
@@ -24267,7 +24279,7 @@ export function heartbeatService(
                 connectionId: "paperclip-runtime-tools",
               });
             }
-            if (authToken && configuredPaperclipApiBaseUrl() && issueRef) {
+            if (!seatManagesTools && authToken && configuredPaperclipApiBaseUrl() && issueRef) {
               runtimeMcpServers.unshift({ name: "Paperclip projects", url: `${paperclipApiBaseUrl()}/api/mcp/project-tools`,
                 token: authToken, connectionId: "paperclip-project-tools" });
             }
@@ -24275,7 +24287,7 @@ export function heartbeatService(
             if (runtimeTools && runtimeToolDelivery === "invocation_context") {
               adapterContext.paperclipRuntimeTools = runtimeTools;
             }
-            const managedMcpConfig = await createManagedMcpRunConfig({
+            const managedMcpConfig = seatManagesTools ? null : await createManagedMcpRunConfig({
               db,
               agent,
               runId: run.id,
@@ -29212,6 +29224,7 @@ export function heartbeatService(
           contextIssueId,
           contextTaskId,
           contextTaskKey,
+          contextDeliveryWorkflowId,
           contextCommentId,
           contextWakeCommentId,
           contextWakeReason,
@@ -29241,6 +29254,7 @@ export function heartbeatService(
             issueId: contextIssueId,
             taskId: contextTaskId,
             taskKey: contextTaskKey,
+            deliveryWorkflowId: contextDeliveryWorkflowId,
             commentId: contextCommentId,
             wakeCommentId: contextWakeCommentId,
             wakeReason: contextWakeReason,

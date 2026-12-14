@@ -5,6 +5,7 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Workbench } from "./Workbench";
+import { MobileWorkbench } from "./MobileWorkbench";
 import { workbenchTab } from "@/lib/workbench";
 
 const state = vi.hoisted(() => ({ canManage: false, complete: true, error: false, crumbs: vi.fn(), refresh: vi.fn() }));
@@ -14,9 +15,9 @@ vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBrea
 vi.mock("@/api/projects", () => ({ projectsApi: { list: async () => [] } }));
 vi.mock("@/hooks/useWorkbench", async () => {
   const { useSearchParams } = await import("react-router-dom");
-  return { useWorkbench: () => {
+  return { useWorkbench: (_company: string, personalTab?: "pending" | "following") => {
     const [params] = useSearchParams();
-    const tab = workbenchTab(params, state.canManage);
+    const tab = personalTab ?? workbenchTab(params, state.canManage);
     return { tab, scope: tab === "organization" ? "company" : "mine", complete: state.complete, isError: state.error,
       refresh: state.refresh, access: { canManage: state.canManage }, rows: [], seats: { data: [] }, userNames: new Map([["user", "李巍"]]),
       actions: [{ id: "q", kind: "question", title: "确认业务规则", reason: "Q1 当前业务规则是什么？", ownerUserId: "user", href: "/issues/task", taskId: "task", actionLabel: "回答业务问题", createdAt: "2026-11-12" },
@@ -31,11 +32,11 @@ let cleanup: () => Promise<void>;
 beforeEach(() => { state.canManage = false; state.complete = true; state.error = false; state.refresh.mockClear(); });
 afterEach(async () => { await cleanup?.(); });
 function Location() { const location = useLocation(); return <output>{location.search}</output>; }
-async function mount(query = "") {
+async function mount(query = "", mobile = false) {
   const node = document.createElement("div"); document.body.append(node);
   const root = createRoot(node), cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   cleanup = async () => { await act(async () => root.unmount()); cache.clear(); node.remove(); };
-  await act(async () => { root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={["/dashboard" + query]}><Workbench /><Location /></MemoryRouter></QueryClientProvider>); });
+  await act(async () => { root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={[(mobile ? "/m" : "/dashboard") + query]}>{mobile ? <MobileWorkbench /> : <Workbench />}<Location /></MemoryRouter></QueryClientProvider>); });
   return node;
 }
 it("defaults to personal actions with the same total in the tab and list", async () => {
@@ -83,4 +84,15 @@ it("keeps notification read/archive history separate from current action counts"
   expect(node.textContent).toContain("历史通知记录");
   expect(node.textContent).toContain("不代表任务完成");
   expect(node.querySelector('[aria-label="待我处理清单"]')).toBeNull();
+});
+
+it("keeps the mobile inbox personal even when an admin opens a company-scope bookmark", async () => {
+  state.canManage = true;
+  const node = await mount("?tab=organization&scope=company", true);
+  expect(node.querySelector("h1")?.textContent).toBe("手机工作台");
+  expect(node.querySelector('[aria-label="个人待办"] article')).not.toBeNull();
+  expect(node.textContent).not.toContain("组织概览");
+  await act(async () => (node.querySelector('a[href="/m?tab=following"]') as HTMLElement).click());
+  expect(node.querySelector('[aria-label="关注的任务"]')).not.toBeNull();
+  expect(node.querySelector('[aria-label="个人待办"]')).toBeNull();
 });

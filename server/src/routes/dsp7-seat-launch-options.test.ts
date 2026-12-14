@@ -1,7 +1,9 @@
+import * as doctorModel from "../services/seat-doctor-model.js";
 import express from "express";
 import request from "supertest";
-import { describe, expect, it } from "vitest";
-import type { Db } from "@paperclipai/db";
+import { describe, expect, it, vi } from "vitest";
+import { doctorOrder, planDoctor, readDoctor } from "../services/seat-ai-doctor.js";
+import type { Db, agents } from "@paperclipai/db";
 import { dsp7SeatControlRoutes } from "./dsp7-seat-control.js";
 import { errorHandler } from "../middleware/error-handler.js";
 
@@ -24,7 +26,7 @@ function fixture({ userId = "owner", type = "board", company = companyId, capabi
     req.actor = { type, userId, source: type === "agent" ? "agent_key" : "session", agentId: id, companyId: company, companyIds: [company], memberships: [{ companyId: company, status: "active", membershipRole: "operator" }] } as typeof req.actor; next();
   });
   app.use(dsp7SeatControlRoutes(db as unknown as Db)); app.use(errorHandler);
-  return { app, agent, events };
+  return { app, agent, events, db, asAgent:()=>{type="agent";} };
 }
 const url = `/companies/${companyId}/dsp7-seats/${id}/launch-options`;
 describe("seat launch configuration routes", () => {
@@ -55,4 +57,45 @@ describe("seat launch configuration routes", () => {
     expect((await request(app).post(path).send({ ...body, machine_fingerprint: "b".repeat(64) })).status).toBe(403);
     expect((await request(fixture().app).post(path).send(body)).status).toBe(403);
   });
+});
+
+it("starts a read-only consultation from the board, consumes two machine receipts and persists the model advice",async()=>{
+  const f=fixture();
+  const online={state:"idle",checks:[],lastSeenAt:new Date().toISOString(),capabilities:["seat-ai-doctor-v1"]};
+  Object.assign(f.agent.adapterConfig,{dsp7SeatPresence:online});
+  const start=`/companies/${companyId}/dsp7-seats/${id}/ai-diagnosis`;
+  const body={requestId:crypto.randomUUID()};
+  expect((await request(f.app).post(start).send(body)).status).toBe(202);
+  expect((await request(f.app).post(start).send({requestId:crypto.randomUUID()})).body.steps).toHaveLength(1);
+  expect(f.events).toHaveLength(1);
+  const seat=f.agent as unknown as typeof agents.$inferSelect;
+  const fetcher=vi.fn()
+    .mockResolvedValueOnce(Response.json({choices:[{message:{content:JSON.stringify({action:"inspect_service",reason:"核验服务",recommendation:"仍需确认服务状态"})}}]}))
+    .mockResolvedValueOnce(Response.json({choices:[{message:{content:JSON.stringify({action:"conclude",reason:"已取证",recommendation:"登录服务正在运行。"})}}]}));
+  vi.spyOn(doctorModel, "doctorConnection").mockResolvedValue({ endpoint: "http://fixture.test", model: "fixture" });
+  f.asAgent();
+  vi.stubGlobal("fetch",fetcher);
+  vi.stubEnv("PAPERCLIP_SEAT_DOCTOR_ENDPOINT","http://fixture.test");
+  vi.stubEnv("PAPERCLIP_SEAT_DOCTOR_MODEL","fixture");
+  try {
+    for (const [action,result] of [["inspect_configuration",{outcome:"observed",failedChecks:["autostart"]}],["inspect_service",{outcome:"observed",enabled:true,running:true,lastResult:267009}]] as const) {
+      const order=doctorOrder(readDoctor(seat))!;
+      expect(order.action).toBe(action);
+      const sent=await request(f.app).post(`/agents/${id}/dsp7-seat-doctor-result`).send({seat_id:id,machine_id:machineId,machine_fingerprint:"a".repeat(64),id:order.id,result});
+      expect(sent.status).toBe(204);
+      await vi.waitFor(() => expect(readDoctor(seat)?.phase).toBe(action === "inspect_configuration" ? "pending" : "advice"));
+    }
+    expect(readDoctor(seat)).toMatchObject({phase:"advice",active:false,note:"登录服务正在运行。"});
+    expect(fetcher.mock.calls[1][1].body).toContain("SCHED_S_TASK_RUNNING");
+    expect(planDoctor(readDoctor(seat),online,undefined,false,Date.now())?.facts).toBeUndefined();
+  } finally { vi.restoreAllMocks();vi.unstubAllEnvs();vi.unstubAllGlobals(); }
+});
+it("rejects unauthorized, offline and unsupported manual diagnosis requests",async()=>{
+  const start=`/companies/${companyId}/dsp7-seats/${id}/ai-diagnosis`;
+  for (const [opts,online,code] of [[{userId:"other"},true,403],[{},false,409],[{},true,409]] as const) {
+    const f=fixture(opts);
+    if (online) Object.assign(f.agent.adapterConfig.dsp7SeatPresence,{lastSeenAt:new Date().toISOString()});
+    expect((await request(f.app).post(start).send({requestId:crypto.randomUUID()})).status).toBe(code);
+    expect(f.events).toHaveLength(0);
+  }
 });

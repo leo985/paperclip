@@ -13,6 +13,11 @@ async function readEntry(db: Db, companyId: string, snapshotId: string) {
   return entry;
 }
 
+export async function lockDeliveryPlanPreview(db: Db, entry: Awaited<ReturnType<typeof readEntry>>) {
+  const key = JSON.stringify(["delivery-plan-preview", entry.companyId, entry.projectId, entry.sourceOrigin, entry.demandNo]);
+  await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+}
+
 export async function getSavedDeliveryPlan(db: Db, companyId: string, snapshotId: string) {
   const entry = await readEntry(db, companyId, snapshotId);
   return findPreview(db, entry);
@@ -38,8 +43,7 @@ export async function generateAndSaveDeliveryPlan(
   return db.transaction(async tx => {
     const store = tx as unknown as Db;
     const entry = await readEntry(store, companyId, input.snapshotId);
-    const lockKey = JSON.stringify(["delivery-plan-preview", entry.companyId, entry.projectId, entry.sourceOrigin, entry.demandNo]);
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+    await lockDeliveryPlanPreview(store, entry);
     if (ifMissing) {
       const saved = await findPreview(store, entry);
       if (saved) return saved;

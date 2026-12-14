@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { DeliveryExtensionInvocation, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   createHostClientHandlers,
   JsonRpcCallError,
@@ -27,6 +27,7 @@ vi.mock("../middleware/logger.js", () => {
 });
 
 import { logger } from "../middleware/logger.js";
+import { pluginManifestValidator } from "../services/plugin-manifest-validator.js";
 import {
   appendStderrExcerpt,
   createDuplexRouteSlotController,
@@ -2406,6 +2407,92 @@ describe("plugin worker manager login pseudo-terminal pre-bind queue", () => {
       expect(loggedText).not.toContain(secretMarker);
     } finally {
       await handle.stop().catch(() => undefined);
+    }
+  });
+});
+
+describe("delivery extension worker dispatch", () => {
+  const manifest: PaperclipPluginManifestV1 = {
+    ...TEST_MANIFEST,
+    capabilities: ["delivery.checks.provide"],
+    deliveryExtensions: [{
+      key: "build-scan",
+      kind: "check",
+      anchors: ["beforeAcceptance"],
+      protocolVersion: 1,
+      inputContract: "build-artifact/v1",
+      configSchema: {
+        type: "object",
+        properties: { policy: { type: "string" } },
+        required: ["policy"],
+        additionalProperties: false,
+      },
+    }],
+  };
+
+  function createWorker(supportDeliveryExtensions: boolean) {
+    return createPluginWorkerHandle("test.plugin", {
+      entrypointPath: DELAYED_WORKER_ENTRYPOINT,
+      manifest,
+      config: { supportDeliveryExtensions },
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: {},
+    });
+  }
+
+  it("rejects configuration schemas that cannot compile at installation", () => {
+    const validator = pluginManifestValidator();
+    expect(validator.parse(manifest)).toMatchObject({ success: true });
+    expect(validator.parse({
+      ...manifest,
+      deliveryExtensions: [{ ...manifest.deliveryExtensions![0], configSchema: { type: "unknown-type" } }],
+    })).toMatchObject({
+      success: false,
+      details: [{ path: ["deliveryExtensions", 0, "configSchema"] }],
+    });
+  });
+
+  it("validates configuration and rejects stale results on the host", async () => {
+    const worker = createWorker(true);
+    const id = "10000000-0000-4000-8000-000000000001";
+    const input: DeliveryExtensionInvocation = {
+      phase: "start",
+      kind: "check",
+      protocolVersion: 1,
+      runId: id,
+      operationId: id,
+      workflowId: id,
+      companyId: id,
+      projectId: id,
+      bindingId: "release-scan",
+      contributionKey: "build-scan",
+      inputDigest: "a".repeat(64),
+      artifact: { source: "ci", id: "build-42", version: "v2" },
+      config: { policy: "release" },
+      deadlineAt: "2099-01-01T00:00:00Z",
+    };
+    try {
+      await worker.start();
+      await expect(worker.call("evaluateDeliveryExtension", { ...input, config: {} }))
+        .rejects.toThrow(/configuration does not match/);
+      await expect(worker.call("evaluateDeliveryExtension", { ...input, contributionKey: "unknown" }))
+        .rejects.toThrow(/not declared/);
+      await expect(worker.call("evaluateDeliveryExtension", { ...input, config: { policy: "return-stale" } }))
+        .rejects.toThrow(/artifact version/);
+      await expect(worker.call("evaluateDeliveryExtension", input))
+        .resolves.toMatchObject({ status: "passed", observedVersion: "v2" });
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it("rejects a worker that declares extensions without negotiating the method", async () => {
+    const worker = createWorker(false);
+    try {
+      await expect(worker.start()).rejects.toThrow(/does not implement the declared delivery extension RPC/);
+    } finally {
+      await worker.stop();
     }
   });
 });

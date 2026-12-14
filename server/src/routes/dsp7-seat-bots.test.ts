@@ -33,11 +33,17 @@ function fixture(results: unknown[][]) {
   };
   return { db: db as unknown as Db, events, predicates };
 }
-afterEach(() => {vi.unstubAllGlobals();analysis.wait.mockReset();delivery.wait.mockReset();});
+afterEach(() => {vi.unstubAllEnvs();vi.unstubAllGlobals();analysis.wait.mockReset();delivery.wait.mockReset();});
 describe("seat notification delivery orchestration", () => {
   it.each([{botId:"foreign-bot",corpId:"corp",enabled:true},{botId:"bot",corpId:"corp",enabled:false},{botId:"bot",corpId:"other-corp",enabled:true}])("rejects wrong-bot or disabled group targets before identity lookup", async fields => {
     const {db}=fixture([[{entityId:"group",details:{id:"group",...fields}}]]);
     await expect(validateSeatGroupTarget(db,agent,{botId:"bot",userId:"owner",groupId:"group"},bot.details)).rejects.toThrow("通知群不存在");
+  });
+  it("accepts enabled same-enterprise group settings without querying the owner's identity", async () => {
+    const group={id:"group",botId:"bot",corpId:"corp",enabled:true};
+    const {db,predicates}=fixture([[{entityId:"group",details:group}]]);
+    await expect(validateSeatGroupTarget(db,agent,{botId:"bot",userId:"owner",groupId:"group"},bot.details)).resolves.toEqual(group);
+    expect(predicates).toHaveLength(1);
   });
   it("does not resend reserved personal and group buckets after an uncertain result", async () => {
     const {db,events}=fixture([[task],[{id:"personal-reserved"}],[{id:"group-reserved"}]]);
@@ -65,6 +71,27 @@ describe("seat notification delivery orchestration", () => {
     expect(predicates.some(p=>p.params.includes("platform-owner")&&p.params.includes("corp"))).toBe(true);
     expect(JSON.stringify(events)).not.toMatch(/fixture-group-token|SEC0123456789abcdef/);
   });
+  it("sends confirmation reminders to the pinned reviewer and opens the corresponding node", async () => {
+    const wait = { flow: { snapshotId: "snapshot" }, stage: {
+      state: "review", seatReviewConfirmation: true, reviewerUserId: "platform-reviewer",
+    } };
+    delivery.wait.mockResolvedValue(wait);
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example");
+    const deliveryTask = { ...task, description: "交付节点" };
+    const { db, events, predicates } = fixture([[deliveryTask], [bot], [
+      { externalId: "reviewer-ding", name: "评审确认人" },
+    ], [], [bot], [{ id: "linked-person" }], [{ prefix: "TEAM" }]]);
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ accessToken: "token" })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ processQueryKey: "dm-receipt" })));
+    vi.stubGlobal("fetch", fetcher);
+    await notifySeatBot(db, agent, policy, [{ ...alert, id: "delivery:task:version", elapsedMinutes: 0 }]);
+    const body = JSON.parse(fetcher.mock.calls[1][1].body);
+    expect(body.userIds).toEqual(["reviewer-ding"]);
+    expect(body.msgParam).toContain("/TEAM/delivery?snapshotId=snapshot&taskId=task");
+    expect(predicates.some(predicate => predicate.params.includes("platform-reviewer") && predicate.params.includes("corp"))).toBe(true);
+    expect(events.at(-1)?.details.status).toBe("submitted");
+  });
   it("keeps group delivery available after personal send failure", async () => {
     const groupPolicy={...policy,dingtalk:{...policy.dingtalk,groupId:"group"}};
     const current={...agent,name:"研发电脑",adapterConfig:{dsp7Seat:{ownerUserId:"platform-owner"},dsp7SeatPolicy:groupPolicy,dsp7SeatPresence:{lastSeenAt:new Date().toISOString(),alerts:[alert]}}};
@@ -75,6 +102,32 @@ describe("seat notification delivery orchestration", () => {
     vi.stubGlobal("fetch",fetcher);
     await notifySeatBot(db,agent,groupPolicy,[{...alert,elapsedMinutes:0}]);
     expect(events.filter(e=>e.details.status!=="sending").map(e=>[e.details.channel,e.details.status])).toEqual([["message","failed"],["group","submitted"]]);
+  });
+  it("mentions the explicitly selected recipient when the seat owner is unlinked", async () => {
+    const groupPolicy={...policy,dingtalk:{...policy.dingtalk,groupId:"group"}};
+    const current={...agent,adapterConfig:{dsp7Seat:{ownerUserId:"platform-owner"},dsp7SeatPolicy:groupPolicy,dsp7SeatPresence:{lastSeenAt:new Date().toISOString(),alerts:[alert]}}};
+    const group={entityId:"group",details:{id:"group",botId:"bot",corpId:"corp",enabled:true,name:"研发群",secretId:"group-secret"}};
+    const {db,events}=fixture([[task],[{id:"personal-already-reserved"}],[],[bot],[{id:"dm-person"}],[current],[task],[group],[],[{prefix:"DSP"}]]);
+    const fetcher=vi.fn().mockResolvedValue(new Response(JSON.stringify({errcode:0})));
+    vi.stubGlobal("fetch",fetcher);
+    await notifySeatBot(db,agent,groupPolicy,[{...alert,elapsedMinutes:0}]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const body=JSON.parse(fetcher.mock.calls[0][1].body);
+    expect(body.at).toEqual({atUserIds:[groupPolicy.dingtalk.userId],isAtAll:false});
+    expect(events.at(-1)?.details).toMatchObject({channel:"group",status:"submitted",mentionedUserId:groupPolicy.dingtalk.userId});
+  });
+  it("skips the group reminder if the selected recipient changed during delivery", async () => {
+    const groupPolicy={...policy,dingtalk:{...policy.dingtalk,groupId:"group"}};
+    const current={...agent,adapterConfig:{
+      dsp7SeatPolicy:{...groupPolicy,dingtalk:{...groupPolicy.dingtalk,userId:"new-recipient"}},
+      dsp7SeatPresence:{lastSeenAt:new Date().toISOString(),alerts:[alert]},
+    }};
+    const {db,events}=fixture([[task],[{id:"personal-already-reserved"}],[],[bot],[{id:"dm-person"}],[current],[task]]);
+    const fetcher=vi.fn();
+    vi.stubGlobal("fetch",fetcher);
+    await notifySeatBot(db,agent,groupPolicy,[{...alert,elapsedMinutes:0}]);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(events.at(-1)?.details).toMatchObject({channel:"group",status:"skipped"});
   });
   it("does not leak a group message after the wait resolves", async () => {
     const groupPolicy={...policy,dingtalk:{...policy.dingtalk,groupId:"group"}};
@@ -115,11 +168,14 @@ describe("seat notification delivery orchestration", () => {
     await notifySeatBot(db,agent,policy,[{...alert,id:"delivery:task:digest"}]);expect(fetcher).not.toHaveBeenCalled();expect(events).toEqual([]);
   });
   it("allows a live analysis decision without inventing a Jira pilot", async()=>{
-    analysis.wait.mockResolvedValue({task:{id:"task"}});
+    analysis.wait.mockResolvedValue({task:{id:"task"},decisionId:"question"});
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL","https://board.example");
     const {db,events}=fixture([[{id:"task",assigneeAgentId:"seat",description:"Independent analysis"}],[],[bot],[{id:"person"}],[{prefix:"DSP"}]]);
     const fetcher=vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({accessToken:"fixture-token"}))).mockResolvedValueOnce(new Response(JSON.stringify({processQueryKey:"receipt"})));
     vi.stubGlobal("fetch",fetcher);
     await notifySeatBot(db,agent,policy,[{...alert,id:"analysis:run:digest",elapsedMinutes:0,level:"warning"}]);
+    vi.unstubAllEnvs();
+    expect(fetcher.mock.calls[1][1].body).toContain("https://board.example/DSP/issues/task?decisionId=question");
     expect(analysis.wait).toHaveBeenCalled();expect(fetcher).toHaveBeenCalledTimes(2);expect(events.at(-1)?.details).toMatchObject({status:"submitted",channel:"message"});
   });
   it("does not notify from an analysis alert after its authorization or decision expires",async()=>{

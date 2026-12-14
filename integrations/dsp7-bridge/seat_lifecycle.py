@@ -16,6 +16,9 @@ SERVICE_CONFIG = DEFAULT_CONFIG
 
 
 def offline_requested(b):
+    if sys.platform == 'win32':
+        from windows_seat_update import pause_requested
+        if pause_requested(b):return True
     return (Path(b.cfg['database']).parent/'seat-offline.json').is_file()
 
 

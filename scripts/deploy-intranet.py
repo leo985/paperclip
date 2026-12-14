@@ -28,7 +28,7 @@ def read_manifest(path):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,54}", manifest["name"]):
         raise ValueError("Invalid release name")
     backend, ui = manifest.get("backend", []), manifest.get("ui", [])
-    if not backend and not ui:
+    if not backend and not ui and not manifest.get("publicFiles") and not manifest.get("bridge"):
         raise ValueError("Select at least one backend module or UI asset")
     targets = [item["target"] for item in backend]
     if len(set(targets)) != len(targets):
@@ -114,13 +114,28 @@ def check_external_health(receipt):
 
 def wait_for_release(client, stage):
     run_remote(client, ["python3", stage + "/remote.py", "launch"])
-    deadline = time.monotonic() + 600
+    deadline = time.monotonic() + 3600
+    labels = {
+        "waiting_for_lock": "等待生产发布锁",
+        "checking_baseline": "已取得发布锁，核对线上基线",
+        "backing_up_database": "正在备份生产数据库",
+        "verifying_backup": "正在验证备份文件",
+        "installing_files": "正在安装发布文件",
+        "restarting_service": "服务正在重启，等待健康检查",
+        "verifying_release": "正在验收生产资源",
+        "rolling_back": "正在回滚并验证原版本",
+    }
+    previous = None
     while time.monotonic() < deadline:
         job = json.loads(run_remote(client, ["cat", stage + "/job.json"], timeout=10))
         if job["status"] == "done":
             return job["receipt"]
         if job["status"] == "failed":
             raise RuntimeError(job["error"] + f" 详见 {stage}/deployment.log")
+        phase = job.get("phase")
+        if phase in labels and phase != previous:
+            print(labels[phase] + "。", flush=True)
+            previous = phase
         time.sleep(3)
     raise RuntimeError(f"发布仍在远程运行，查看 {stage}/job.json 和 deployment.log。")
 
@@ -128,6 +143,18 @@ def wait_for_release(client, stage):
 
 def publish(args):
     name, backend, ui = read_manifest(args.manifest)
+    manifest = json.loads(args.manifest.read_text())
+    public_files = manifest.get("publicFiles", [])
+    for item in public_files:
+        if (set(item) != {"name", "source", "baseSha256"} or
+            item["name"] not in {"help.html", "paperclip-seat-mcp.zip"} or
+            item["baseSha256"] is not None and not re.fullmatch(r"[a-f0-9]{64}", item["baseSha256"])):
+            raise ValueError("Invalid static publication target or baseline")
+    bridge = manifest.get("bridge")
+    if bridge:
+        if set(bridge) != {"baseSha256", "directory"} or not re.fullmatch(r"[0-9a-f]{64}", bridge["baseSha256"]):
+            raise ValueError("Specify the verified Bridge baseline and bundle directory")
+        directory = (args.manifest.parent / bridge["directory"]).resolve(strict=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     stage = f"{HOME}/private/{name}-{stamp}"
     with connect(args.ssh_config) as client:
@@ -137,8 +164,18 @@ def publish(args):
             for helper in ("remote.py", "backup.cjs"):
                 sftp.put(str(HELPERS / helper), stage + "/" + helper)
             write_remote(sftp, stage + "/request.json",
-                         {"backend": [item["target"] for item in backend], "ui": [item["markers"] for item in ui]})
+                         {"backend": [item["target"] for item in backend], "ui": [item["markers"] for item in ui], "bridge": bool(bridge), "publicFiles":[item["name"] for item in public_files]})
             baseline = json.loads(run_remote(client, ["python3", stage + "/remote.py", "scan"]))
+            for item in public_files:
+                if baseline["publicFiles"][item["name"]] != item["baseSha256"]:
+                    raise ValueError("Static file changed since preparation: " + item["name"])
+                sftp.put(str((args.manifest.parent / item["source"]).resolve(strict=True)), stage + "/inputs/" + item["name"])
+            if bridge:
+                if baseline["bridge"]["@paperclipai/server/ui-dist/dsp7-bridge.zip"] != bridge["baseSha256"]:
+                    raise ValueError("Bridge release was prepared for a different installed version")
+                for target in baseline["bridge"]:
+                    filename = Path(target).name
+                    sftp.put(str(directory / filename), stage + "/inputs/" + filename)
             for position, item in enumerate(backend):
                 target = item["target"] if baseline["backend"][item["target"]] is not None else None
                 compile_target(sftp, stage, target, item, "backend", position)

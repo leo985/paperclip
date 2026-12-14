@@ -1,4 +1,3 @@
-import base64
 import datetime as dt
 import json
 from pathlib import Path
@@ -7,13 +6,10 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from outbound import platform_skills
-from pilot import BridgeError
 from seat_launch_options import effective_receipt, resolve
-from session_hook import StartupWatch, assert_project_mcp_approved, project_mcp_review
+from session_hook import StartupWatch
 
 
 class ManagedLaunchReadinessTest(unittest.TestCase):
@@ -21,42 +17,6 @@ class ManagedLaunchReadinessTest(unittest.TestCase):
         self.workspace = tempfile.TemporaryDirectory()
         self.addCleanup(self.workspace.cleanup)
         self.root = Path(self.workspace.name)
-
-    def test_empty_assets_are_omitted_and_changed_snapshot_cannot_interrupt_reader(self):
-        bridge = SimpleNamespace(cfg={'company_id': str(uuid4()), 'agent_id': str(uuid4()),
-                                      'database': str(self.root/'bridge.db')})
-        def package(text):
-            return [{'path': 'example/SKILL.md', 'data': base64.b64encode(text.encode()).decode()}]
-        with platform_skills(bridge, []) as path:
-            self.assertIsNone(path)
-            self.assertFalse((self.root/'platform-skills').exists())
-        with platform_skills(bridge, package('version one')) as first:
-            with platform_skills(bridge, package('version one')) as concurrent:
-                self.assertEqual(first, concurrent)
-            with self.assertRaisesRegex(BridgeError, '旧版平台技能'):
-                with platform_skills(bridge, package('version two')):
-                    pass
-            self.assertEqual((first/'.claude/skills/example/SKILL.md').read_text(), 'version one')
-        with platform_skills(bridge, package('version two')) as next_run:
-            self.assertEqual(first, next_run)
-            self.assertEqual((next_run/'.claude/skills/example/SKILL.md').read_text(), 'version two')
-
-    def test_exact_project_mcp_review_does_not_grant_native_approval(self):
-        with patch.dict('os.environ', {'CLAUDE_CONFIG_DIR': str(self.root/'isolated-home')}):
-            mcp = self.root/'.mcp.json'
-            mcp.write_text(json.dumps({'mcpServers': {'test': {'url': 'https://first.example'}}}))
-            digest, _, pending = project_mcp_review(self.root)
-            cfg = {'approved_project_mcp': {str(self.root.resolve()): digest}}
-            self.assertEqual(pending, ['test'])
-            with self.assertRaisesRegex(BridgeError, 'MCP 未批准'):
-                assert_project_mcp_approved(self.root, cfg)
-            settings = self.root/'.claude/settings.local.json'
-            settings.parent.mkdir()
-            settings.write_text(json.dumps({'enabledMcpjsonServers': ['test']}))
-            assert_project_mcp_approved(self.root, cfg)
-            mcp.write_text(json.dumps({'mcpServers': {'test': {'url': 'https://changed.example'}}}))
-            with self.assertRaisesRegex(BridgeError, '配置已变化'):
-                assert_project_mcp_approved(self.root, cfg)
 
     def test_prompt_and_timeout_are_not_cleared_by_heartbeats_or_approval_attempts(self):
         watch = StartupWatch(self.root, 100)

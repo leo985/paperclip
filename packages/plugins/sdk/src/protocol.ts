@@ -17,6 +17,8 @@
 
 import type {
   PaperclipPluginManifestV1,
+  DeliveryExtensionInvocation,
+  DeliveryExtensionResult,
   PluginLauncherBounds,
   PluginLauncherRenderContextSnapshot,
   PluginLauncherRenderEnvironment,
@@ -1339,6 +1341,7 @@ export interface HostToWorkerMethods {
   handleApiRequest: [params: PluginApiRequestInput, result: PluginApiResponse];
   /** @see PLUGIN_SPEC.md §13.8 */
   getData: [params: GetDataParams, result: unknown];
+  evaluateDeliveryExtension: [params: DeliveryExtensionInvocation, result: DeliveryExtensionResult];
   /** @see PLUGIN_SPEC.md §13.9 */
   performAction: [params: PerformActionParams, result: unknown];
   /** @see PLUGIN_SPEC.md §13.10 */
@@ -1468,6 +1471,7 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
   "handleWebhook",
   "handleApiRequest",
   "getData",
+  "evaluateDeliveryExtension",
   "performAction",
   "executeTool",
   "detectExternalObjects",

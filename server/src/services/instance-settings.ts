@@ -522,6 +522,15 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       return toGeneralView(row.general);
     },
 
+    readEnvironmentAndAppsSettings: async () => {
+      const [row] = await db.select({
+        experimental: instanceSettings.experimental,
+        defaultEnvironmentId: instanceSettings.defaultEnvironmentId,
+      }).from(instanceSettings).where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY)).limit(1);
+      const { enableApps, enableManagedSandboxOnly } = toExperimentalView(row?.experimental ?? {});
+      return { enableApps, enableManagedSandboxOnly, defaultEnvironmentId: row?.defaultEnvironmentId ?? null };
+    },
+
     getExperimental: async (): Promise<InstanceExperimentalSettingsWithManaged> => {
       const row = await getOrCreateRow();
       return toExperimentalView(row.experimental);

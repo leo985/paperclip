@@ -3,7 +3,7 @@ import { analysisWaitScope } from "../services/analysis-executions.js";
 import { isCurrentSeatWait, seatNotificationAttempts, sendSeatDing } from "../services/seat-notification-escalation.js";
 import { canConfigureSeat } from "./dsp7-seat-owners.js";
 import type { SeatDingtalkTarget } from "@paperclipai/shared";
-import { resolveSeatGroupOwner, seatNotificationGroups, sendSeatGroupMessage } from "../services/seat-group-notifications.js";
+import { resolveDingTalkNotificationUser, resolveSeatGroupOwner, seatNotificationGroups, sendSeatGroupMessage } from "../services/seat-group-notifications.js";
 /** Small company-scoped, versioned notification registry. Secrets stay in the encrypted vault. */
 import { Router } from "express";
 import { randomUUID } from "node:crypto";
@@ -30,8 +30,7 @@ export async function validateSeatBotTarget(db:Db,companyId:string,target:{botId
 export async function validateSeatGroupTarget(db:Db,agent:typeof agents.$inferSelect,target:SeatDingtalkTarget,bot:Bot) {
  const group=(await seatNotificationGroups(db,agent.companyId)).find(group=>group.id===target.groupId&&group.botId===bot.id&&group.corpId===bot.corpId&&group.enabled);
  if(!group)throw badRequest("通知群不存在、已停用或不属于所选机器人");
- const owner=await resolveSeatGroupOwner(db,agent,bot.corpId);
- return {group,owner};
+ return group;
 }
 export function seatBotRoutes(db:Db){
  const r=Router();
@@ -60,7 +59,7 @@ export function seatBotRoutes(db:Db){
  });return r;
 }
 export async function notifySeatBot(db:Db,agent:typeof agents.$inferSelect,policy:{jiraKeys:string[];reminderMinutes:number;escalationMinutes:number;dingtalk?:SeatDingtalkTarget|null},alerts:Array<{id:string;taskId:string|null;message:string;elapsedMinutes:number;level:string}>) {
- const target=policy.dingtalk;if(!target?.botId)return;
+ const configuredTarget=policy.dingtalk;if(!configuredTarget?.botId)return;
  // At most one alert per heartbeat; configured channels fan out independently.
  // Every channel/bucket is reserved before network I/O, including unknown outcomes.
  for(const alert of alerts){
@@ -73,6 +72,21 @@ export async function notifySeatBot(db:Db,agent:typeof agents.$inferSelect,polic
   if(!jiraKey&&!analysis&&!delivery)continue;
   if(task.assigneeAgentId!==agent.id&&!(delivery?.stage.executionMode==="human"&&task.assigneeUserId===delivery.stage.reviewerUserId))continue;
   if(jiraKey&&!policy.jiraKeys.includes(jiraKey))try{await dispatchAuthorization(db,agent,task);}catch{continue;}
+  // Confirmation belongs to the pinned reviewer, even if the seat uses a different notice recipient.
+  const confirmer = delivery?.stage.seatReviewConfirmation && delivery.stage.state === "review"
+    ? delivery.stage.reviewerUserId : undefined;
+  let target = configuredTarget;
+  let confirmationRecipient: Awaited<ReturnType<typeof resolveDingTalkNotificationUser>> = null;
+  if (confirmer) {
+   const bot = (await bots(db, agent.companyId)).find(candidate => candidate.id === configuredTarget.botId && candidate.enabled);
+   if (!bot) continue;
+   confirmationRecipient = await resolveDingTalkNotificationUser(db, confirmer, bot.corpId);
+   if (!confirmationRecipient) continue;
+   target = { ...configuredTarget, userId: confirmationRecipient.externalId };
+  }
+  const taskPath = delivery
+    ? "/delivery?snapshotId=" + encodeURIComponent(delivery.flow.snapshotId) + "&taskId=" + encodeURIComponent(task.id)
+    : "/issues/" + encodeURIComponent(task.id) + (analysis ? "?decisionId=" + encodeURIComponent(analysis.decisionId) : "");
   let delivered=false;
   for (const {channel,key,level} of seatNotificationAttempts(agent.id,target,policy,alert)) {
   const reserved=await db.transaction(async tx=>{await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`);const [old]=await tx.select({id:activityLog.id}).from(activityLog).where(and(eq(activityLog.companyId,agent.companyId),eq(activityLog.entityType,"dsp7_notification_delivery"),eq(activityLog.entityId,key))).limit(1);if(old)return false;await tx.insert(activityLog).values({companyId:agent.companyId,actorType:"system",actorId:"notification-bot",agentId:agent.id,action:"dsp7.notification.delivery",entityType:"dsp7_notification_delivery",entityId:key,details:{status:"sending",channel,alertId:alert.id,botId:target.botId,taskId:alert.taskId}});return true;});
@@ -86,14 +100,18 @@ export async function notifySeatBot(db:Db,agent:typeof agents.$inferSelect,polic
     const [pending]=await db.select({id:issues.id}).from(issues).where(and(eq(issues.id,alert.taskId),eq(issues.companyId,agent.companyId),(task.assigneeAgentId===agent.id?eq(issues.assigneeAgentId,agent.id):eq(issues.assigneeUserId,task.assigneeUserId!)),sql`${issues.status} not in ('done','cancelled')`));
     const currentTarget=(current?.adapterConfig.dsp7SeatPolicy as {dingtalk?:SeatDingtalkTarget}|undefined)?.dingtalk;
     const stillWaiting=analysis?await analysisWaitScope(db,agent.companyId,agent.id,task.id,alert.id):delivery?await deliveryWaitScope(db,agent.companyId,agent.id,task.id,alert.id):isCurrentSeatWait(current?.adapterConfig.dsp7SeatPresence,alert,0);
-    if(!current||!pending||currentTarget?.groupId!==target.groupId||currentTarget?.botId!==target.botId||!stillWaiting) {status='skipped';code='WAIT_RESOLVED_OR_CONFIGURATION_CHANGED';}
+    if(!current||!pending||currentTarget?.groupId!==target.groupId||currentTarget?.botId!==target.botId||currentTarget?.userId!==configuredTarget.userId||!stillWaiting) {status='skipped';code='WAIT_RESOLVED_OR_CONFIGURATION_CHANGED';}
     else {
-     const {group,owner}=await validateSeatGroupTarget(db,current,target,bot);groupName=group.name;mentionedUserId=owner.externalId;
+     const group=await validateSeatGroupTarget(db,current,target,bot);
+     const owner=confirmationRecipient ?? await resolveSeatGroupOwner(db,current,bot.corpId);
+     // Personal recipient has already been validated against this bot's enterprise.
+     const mention=owner??{externalId:target.userId};
+     groupName=group.name;mentionedUserId=mention.externalId;
      const credentials=JSON.parse(await secretService(db).resolveSecretValue(agent.companyId,group.secretId,"latest"));
      const [company]=await db.select({prefix:companies.issuePrefix}).from(companies).where(eq(companies.id,agent.companyId));
      const base=(process.env.PAPERCLIP_PUBLIC_URL||process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL||process.env.BETTER_AUTH_URL||'').replace(/\/$/,'');
-     const link=base&&company?base+'/'+encodeURIComponent(company.prefix)+(delivery?'/delivery?snapshotId='+delivery.flow.snapshotId:(analysis?'/analysis-executions?executionId=':'/issues/')+alert.taskId):'';
-     const result=await sendSeatGroupMessage(credentials,owner,'智研协同平台 · '+agent.name+'\n'+(level==='urgent'?'【超时升级】':'【待处理】')+alert.message+(link?'\n'+link:'\n请进入智研协同平台处理任务。'));
+     const link=base&&company?base+'/'+encodeURIComponent(company.prefix)+taskPath:'';
+     const result=await sendSeatGroupMessage(credentials,mention,'智研协同平台 · '+agent.name+'\n'+(level==='urgent'?'【超时升级】':'【待处理】')+alert.message+(link?'\n'+link:'\n请进入智研协同平台处理任务。'));
      status=result.status;code=result.code;
     }
    } else {
@@ -103,7 +121,7 @@ export async function notifySeatBot(db:Db,agent:typeof agents.$inferSelect,polic
    else {
     const [company]=await db.select({prefix:companies.issuePrefix}).from(companies).where(eq(companies.id,agent.companyId));
     const base=(process.env.PAPERCLIP_PUBLIC_URL||process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL||process.env.BETTER_AUTH_URL||"").replace(/\/$/,"");
-    const link=base&&company?base+"/"+encodeURIComponent(company.prefix)+(delivery?"/delivery?snapshotId="+delivery.flow.snapshotId:(analysis?"/analysis-executions?executionId=":"/issues/")+alert.taskId):"";
+    const link=base&&company?base+"/"+encodeURIComponent(company.prefix)+taskPath:"";
     const message=(level==='urgent'?'【超时升级】':'【待处理】')+alert.message+(link?"\n"+link:"\n请进入智研协同平台处理任务。");
     if(channel==='ding') {
      // A decision may have been resolved while acquiring the token. Re-read
@@ -112,6 +130,8 @@ export async function notifySeatBot(db:Db,agent:typeof agents.$inferSelect,polic
      const [pending]=await db.select({id:issues.id}).from(issues).where(and(eq(issues.id,alert.taskId),eq(issues.companyId,agent.companyId),(task.assigneeAgentId===agent.id?eq(issues.assigneeAgentId,agent.id):eq(issues.assigneeUserId,task.assigneeUserId!)),sql`${issues.status} not in ('done','cancelled')`));
      if(!pending||!isCurrentSeatWait(current?.config.dsp7SeatPresence,alert,policy.escalationMinutes)||(analysis&&!await analysisWaitScope(db,agent.companyId,agent.id,task.id,alert.id))||(delivery&&!await deliveryWaitScope(db,agent.companyId,agent.id,task.id,alert.id))) {status='skipped';code='WAIT_RESOLVED_OR_SEAT_OFFLINE';}
      else {const result=await sendSeatDing(token.accessToken,bot.robotCode,target.userId,message);status=result.status;code=result.code;openDingId=result.openDingId;}
+    } else if (confirmer && !await deliveryWaitScope(db, agent.companyId, agent.id, task.id, alert.id)) {
+      status='skipped';code='WAIT_RESOLVED_OR_CONFIGURATION_CHANGED';
     } else {
     const response=await fetch('https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend',{method:'POST',headers:{'Content-Type':'application/json','x-acs-dingtalk-access-token':token.accessToken},body:JSON.stringify({robotCode:bot.robotCode,userIds:[target.userId],msgKey:'sampleText',msgParam:JSON.stringify({content:message})}),redirect:'error',signal:AbortSignal.timeout(10000)});
     const result=await response.json() as {processQueryKey?:string;code?:string;invalidStaffIdList?:string[];flowControlledStaffIdList?:string[]};

@@ -136,9 +136,10 @@ export async function markExecutionReconciliation(
   >,
   decision: ExecutionReconciliation,
   actorId: string,
-  deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
+  deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string } |
+    { kind: "delivery_workflow"; workflowId: string; dispatchId: string },
 ) {
-  if (deliveryOwner) {
+  if (deliveryOwner?.kind === "chat_failed_run_retry") {
     const [retry] = await db
       .select()
       .from(chatActions)
@@ -149,7 +150,6 @@ export async function markExecutionReconciliation(
         ),
       );
     if (
-      deliveryOwner.kind !== "chat_failed_run_retry" ||
       !retry ||
       retry.kind !== "failed_run_retry" ||
       !["issued", "processing", "processed"].includes(retry.status) ||

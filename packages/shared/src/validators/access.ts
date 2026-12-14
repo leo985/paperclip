@@ -115,6 +115,10 @@ export const updateCompanyMemberSchema = z.object({
 
 export type UpdateCompanyMember = z.infer<typeof updateCompanyMemberSchema>;
 
+export const resetCompanyMemberPasswordSchema = z.object({
+  credentials: z.object({ password: z.string().min(12).max(128) }).strict(),
+}).strict();
+
 export const updateCompanyMemberWithPermissionsSchema = z.object({
   membershipRole: z.enum(HUMAN_COMPANY_MEMBERSHIP_ROLES).optional().nullable(),
   status: z.enum(editableMembershipStatuses).optional(),

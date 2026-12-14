@@ -119,7 +119,17 @@ def with_wait_hook(args,folder,timeout,wait_enabled=True):
     entries=list(hooks.get('Stop') or [])
     hook=[sys.executable,str(Path(__file__).resolve().parent/('delivery_execution.py' if os.environ.get('DSP7_EXECUTION_KIND')=='delivery' else 'analysis_execution.py' if os.environ.get('DSP7_EXECUTION_KIND')=='analysis' else 'interactive_wait.py'))]
     command=subprocess.list2cmdline([x.replace('\\','/') for x in hook]) if WINDOWS else shlex.join(hook)
-    if wait_enabled:entries.append({'hooks':[{'type':'command','command':command,'timeout':timeout+60}]})
+    if wait_enabled and os.environ.get('DSP7_EXECUTION_KIND')=='delivery':
+        for event, mode, matcher in [('SessionStart','--resume-question','startup|resume'),('PreToolUse','--route-question','AskUserQuestion')]:
+            hooks[event]=[*(hooks.get(event) or []),{'matcher':matcher,'hooks':[
+                {'type':'command','command':command+' '+mode,'timeout':60}]}]
+        # Claude delivers exit-code-2 feedback directly to the originating session.
+        # idle_prompt also reattaches to a persisted question after a lost Stop hook.
+        wake={'type':'command','command':command+' --rewake','asyncRewake':True,'timeout':2073600}
+        entries.append({'hooks':[{'type':'command','command':command+' --prepare-wait','timeout':timeout+60},wake]})
+        hooks['Notification']=[*(hooks.get('Notification') or []),
+                               {'matcher':'idle_prompt','hooks':[{**wake,'command':command+' --idle-rewake'}]}]
+    elif wait_enabled:entries.append({'hooks':[{'type':'command','command':command,'timeout':timeout+60}]})
     hooks['Stop']=entries
     observer=[sys.executable,str(Path(__file__).resolve().parent/'session_hook.py')]
     observe_command=subprocess.list2cmdline([x.replace('\\','/') for x in observer]) if WINDOWS else shlex.join(observer)
@@ -192,6 +202,28 @@ def resize(master,rows,cols):
 def terminal_write(master,data):
     return master.write(data) if WINDOWS else os.write(master,data)
 
+@contextlib.contextmanager
+def supervise_terminal(child, info, folder, notify, request_exit):
+    from windows_terminal import ConPtyDisconnected
+    try:
+        yield
+    except ConPtyDisconnected as error:
+        code = child.poll()
+        info.update(terminal_connected=False, terminal_disconnected_at=now(),
+                    terminal_io_end={'operation': error.operation, 'cause': error.cause,
+                                     'child_alive': code is None, 'exit_code': code})
+        atomic_json(folder/'session.json', info)
+        if code is None:
+            notify()
+            # Wait on the original process. Cancellation and permit supervision
+            # remain active. A verified completion can still use the input side.
+            while child.poll() is None:
+                try:child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ConPtyDisconnected, BridgeError, OSError):
+                        request_exit()
+
+
 def exec_claude(executable,args):
     cli=claude_argv(executable,args)
     if WINDOWS:raise SystemExit(subprocess.call(cli))
@@ -203,20 +235,22 @@ def wrapper(args):
     # configuration, including native adapter probes. No secrets leave this PC.
     executable=REAL_CLAUDE
     config=read_json(DEFAULT_CONFIG)
+    deepseek=config.get('runtime_kind')=='deepseek'
+    if deepseek and (not config.get('seat_runtime') or not os.environ.get('DSP7_OUTBOUND_WORKER_PID')):
+        raise BridgeError('DeepSeek 席位需要已登记的监督运行')
     if config.get('seat_runtime'):
         from seats import verify_runtime
         profile=verify_runtime(Bridge())
-        executable=profile['claudeCommand']
+        executable=profile['sdkPython'] if deepseek else profile['claudeCommand']
         settings=profile.get('claudeSettingsFile')
         if settings:
             provided=[args[i+1] for i,a in enumerate(args[:-1]) if a=='--settings']+[a.split('=',1)[1] for a in args if a.startswith('--settings=')]
             if provided and any(value!=settings for value in provided):raise BridgeError('启动配置与已登记席位不一致')
             if not provided:args=[*args,'--settings',settings]
-    if '--print' not in args and '-p' not in args:
-        exec_claude(executable,args)
-    if not os.environ.get('PAPERCLIP_RUN_ID'):
-        exec_claude(executable,args)
-    if not all(os.environ.get(k) for k in ('PAPERCLIP_TASK_ID','PAPERCLIP_AGENT_ID','PAPERCLIP_API_URL','PAPERCLIP_API_KEY')):
+    run_context = ('PAPERCLIP_RUN_ID', 'PAPERCLIP_TASK_ID', 'PAPERCLIP_AGENT_ID', 'PAPERCLIP_API_URL', 'PAPERCLIP_API_KEY')
+    if ('--print' not in args and '-p' not in args) or not all(os.environ.get(key) for key in run_context):
+        if deepseek:
+            raise BridgeError('DeepSeek 会话缺少已授权的运行上下文')
         exec_claude(executable,args)
     b=Bridge(agent=True)
     if WINDOWS:
@@ -261,6 +295,7 @@ def wrapper(args):
             return
         pilot,task=b.current_pilot()
         if pilot['details'].get('execution_mode')!='interactive':
+            if deepseek:raise BridgeError('DeepSeek 席位需要有效的交互运行授权')
             exec_claude(executable,args)
         run_id=b.env['PAPERCLIP_RUN_ID'];root=root_for(b)
         if not reason.startswith('本地研发人员主动启动交互会话；'):
@@ -309,6 +344,15 @@ def wrapper(args):
         connected,_=server.accept();connected.settimeout(10);return connected
     child=None;master=None;client=None;buffer=b'';disconnected=None
     display=TerminalDisplay();pending_resize=None
+    def completion_ready():
+        if delivery and (folder/'delivery-completion.json').is_file():return True
+        if analysis and (folder/'analysis-completion.json').is_file():return True
+        if d.get('jira_dispatch'):
+            completion=Path(d['state_path']).parent/'paperclip-completion.json'
+            if completion.is_file() and read_json(completion).get('run_id')==run_id and b.state(pilot,required=False).get('状态')=='completed':
+                return b.pc.request('GET','/issues/'+task['id']).get('status')=='done'
+        return False
+
     def stop(*_):raise KeyboardInterrupt
     signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
     # If the outbound supervisor is killed, stop its wrapper and Claude too.
@@ -326,7 +370,7 @@ def wrapper(args):
         threading.Thread(target=watch_supervisor,daemon=True).start()
     try:
         print('[DSP7] 真实运行已建立，等待本地终端连接。',file=sys.stderr,flush=True)
-        from session_hook import StartupWatch, assert_project_mcp_approved, pending_project_mcp
+        from session_hook import StartupWatch
         startup = StartupWatch(folder,time.monotonic())
         if managed:
             from analysis_execution import open_terminal
@@ -353,14 +397,16 @@ def wrapper(args):
             anchor=os.environ.get('DSP7_PROCESS_TREE_ANCHOR')
             if anchor:
                 atomic_json(Path(anchor),{'runId':run_id,'supervisorPid':int(os.environ['DSP7_OUTBOUND_WORKER_PID']),'sessionId':os.getpid()})
-        from seat_launch_options import effective_receipt, resolve as resolve_launch_options
-        unattended = managed or bool(d.get('platform_dispatch'))
-        launch_args,skip_permissions,launch_options=resolve_launch_options(b,args,unattended=unattended)
-        cli_args=native_args(interactive_args(launch_args,run_id,skip_permissions=skip_permissions),context)
-        info['claude_launch_options']=effective_receipt(launch_options,cli_args)
-        info['claude_skip_permissions']=skip_permissions
+        from seat_launch_options import resolve as resolve_launch_options
         same_session=managed or bool(b.cfg.get('same_session_resume',False))
-        cli_args=with_wait_hook(cli_args,folder,max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))),same_session)
+        unattended = managed or bool(d.get('platform_dispatch'))
+        if not deepseek:
+            launch_args,skip_permissions,launch_options=resolve_launch_options(b,args,unattended=unattended)
+            cli_args=native_args(interactive_args(launch_args,run_id,skip_permissions=skip_permissions),context)
+            from seat_launch_options import effective_receipt
+            info['claude_launch_options']=effective_receipt(launch_options,cli_args)
+            info['claude_skip_permissions']=skip_permissions
+            cli_args=with_wait_hook(cli_args,folder,max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))),same_session)
         try:
             from managed_sessions import launch
             launch(b,run_id,task['id'],cwd,d['state_path'],folder,source_cwd=source_cwd)
@@ -386,15 +432,15 @@ def wrapper(args):
             finally:collector.db.close()
         except Exception:
             pass  # Missing provenance stays unknown; collection cannot block domain work.
-        command=claude_argv(executable,[*cli_args,initial_prompt])
+        if deepseek:
+            from deepseek_seat import prepare_terminal
+            command=prepare_terminal(folder,executable,args,initial_prompt)
+        else:
+            command=claude_argv(executable,[*cli_args,initial_prompt])
         env=dict(os.environ)
         for name in ('TERM','TERM_PROGRAM','COLORTERM'):env.pop(name,None)
         env.update(terminal_env);env.setdefault('TERM','xterm-256color')
         env['DSP7_INTERACTIVE']='1';env['DSP7_SAME_SESSION_RESUME']='1' if same_session else '0';env['DSP7_MANAGED_FOLDER']=str(folder);env['DSP7_ANALYSIS_WAIT_SECONDS']=str(max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))))
-        if unattended:
-            assert_project_mcp_approved(cwd,b.cfg)
-        if not unattended and pending_project_mcp(cwd) and not startup.reason:
-            startup.set_reason('mcp_confirmation')
         next_startup_check = 0
         if WINDOWS:
             from windows_terminal import ConPtyChild,ConPtyMaster
@@ -424,9 +470,23 @@ def wrapper(args):
         if not managed:b.agent('claim',{})
         b.event(pilot['jira_key'],'interactive_started',info,run_id)
         transcript=folder/'terminal.log'
-        with transcript.open('wb') as log:
+        automatic_exit_sent=False
+        def notify_terminal_loss():
+            if client:
+                with contextlib.suppress(OSError):
+                    client.sendall(CLEANUP+'\r\nWindows 终端通道已断开，接入桥继续监督原任务。\r\n'.encode())
+                client.close()
+            server.close()
+
+        def request_exit():
+            nonlocal automatic_exit_sent
+            if not automatic_exit_sent and completion_ready():
+                automatic_exit_sent=True
+                terminal_write(master,b'/exit\r')
+
+        with supervise_terminal(child, info, folder, notify_terminal_loss, request_exit), transcript.open('wb') as log:
             os.chmod(transcript,0o600)
-            wait_status=None;automatic_exit_sent=False
+            wait_status=None
             while child.poll() is None:
                 if pending_resize and time.monotonic()>=pending_resize[0]:
                     resize(master,*pending_resize[1:]);pending_resize=None
@@ -449,13 +509,14 @@ def wrapper(args):
                         resize(master,new_rows,new_cols-1 if new_cols>1 else 2)
                         pending_resize=(time.monotonic()+.15,new_rows,new_cols)
                 if master in ready:
-                    try:data=master.read(65536) if WINDOWS else os.read(master,65536)
+                    try:data=master.read_running(65536) if WINDOWS else os.read(master,65536)
                     except OSError:break
                     if data==b'':break
                     if data is not None:
                         log.write(data);log.flush();data=display.feed(data)
-                        with contextlib.suppress(OSError):
-                            startup.feed(data)
+                        if not deepseek:
+                            with contextlib.suppress(OSError):
+                                startup.feed(data)
                     if client and data:
                         try:client.sendall(data)
                         except OSError:
@@ -483,16 +544,7 @@ def wrapper(args):
                     next_startup_check = time.monotonic()+1
                     with contextlib.suppress(OSError):
                         startup.tick(time.monotonic())
-                if delivery and not automatic_exit_sent and (folder/'delivery-completion.json').is_file():
-                    terminal_write(master,b'/exit\r');automatic_exit_sent=True
-                if analysis and not automatic_exit_sent and (folder/'analysis-completion.json').is_file():
-                    terminal_write(master,b'/exit\r');automatic_exit_sent=True
-                if d.get('jira_dispatch') and not automatic_exit_sent:
-                    completion=Path(d['state_path']).parent/'paperclip-completion.json'
-                    if completion.is_file() and read_json(completion).get('run_id')==run_id and b.state(pilot,required=False).get('状态')=='completed':
-                        task_now=b.pc.request('GET','/issues/'+task['id'])
-                        if task_now.get('status')=='done':
-                            terminal_write(master,b'/exit\r');automatic_exit_sent=True
+                request_exit()
                 wait_path=folder/'wait.json'
                 waiting=read_json(wait_path) if wait_path.is_file() else {}
                 if waiting.get('status') and waiting.get('status')!=wait_status:
@@ -502,9 +554,11 @@ def wrapper(args):
                             'rejected':'审批已拒绝，保持阻塞。','wait_timeout':'审批等待超时，决策和工单状态保留。','interrupted':'审批等待被人工中断。'}
                     message=labels.get(wait_status,'审批等待状态：'+wait_status)
                     print(json.dumps({'type':'assistant','session_id':run_id,'message':{'role':'assistant','content':[{'type':'text','text':message}]}},ensure_ascii=False),flush=True)
-                keep_waiting=waiting.get('status') in ('waiting_confirmation','waiting_terminal') and time.time()<waiting.get('deadline_epoch',0)
+                keep_waiting=waiting.get('status') in ('waiting_confirmation','waiting_terminal') and (time.time()<waiting.get('deadline_epoch',0) or (delivery and waiting.get('runId')==run_id))
                 if disconnected and time.time()-disconnected>60 and not keep_waiting:
-                    info['stop_reason']='terminal_disconnected';terminate(child);break
+                    info['stop_reason']='terminal_disconnected'
+                    if WINDOWS:info['bridge_requested_termination_at']=now()
+                    terminate(child);break
         if child.poll() is None:child.wait(timeout=5)
     except (KeyboardInterrupt,TimeoutError,socket.timeout):
         info['stop_reason']='interrupted_or_attach_timeout'
@@ -525,21 +579,32 @@ def wrapper(args):
                     raw+=part
             (folder/'terminal.log').write_bytes(raw)
             print('[DSP7] Claude 启动输出：'+Redactor(b.cfg).text(raw.decode('utf-8',errors='replace'))[0][-4000:],file=sys.stderr,flush=True)
+        if WINDOWS and child and child.poll() is None:
+            info['bridge_requested_termination_at']=now()
         terminate(child)
+        exit_code=child.returncode if child else None
         if client:client.close()
         server.close()
         if master is not None:
-            if WINDOWS:master.close()
+            if WINDOWS:
+                try:master.close()
+                except (OSError, RuntimeError) as error:
+                    info['terminal_cleanup_error']=type(error).__name__
             else:os.close(master)
         with contextlib.suppress(FileNotFoundError):sockpath.unlink()
-        info.update(status='exited',terminal_connected=False,finished_at=now(),exit_code=child.returncode if child else None)
+        info.update(status='exited',terminal_connected=False,finished_at=now(),exit_code=exit_code)
         atomic_json(folder/'session.json',info)
         with contextlib.suppress(OSError):info.update(harness_after=git_snapshot(b.root),source_after=git_snapshot(source_cwd))
-        try:usage,status=usage_ledger(cwd,run_id)
+        try:
+            if deepseek:
+                from deepseek_terminal import read_usage
+                usage,status=read_usage(folder)
+            else:
+                usage,status=usage_ledger(cwd,run_id)
         except (OSError,ValueError):usage,status={},'unknown'
         info.update(usage_status=status,usage=usage,cost_status='unknown')
         atomic_json(folder/'summary.json',info);b.event(pilot['jira_key'],'interactive_exited',info,run_id)
-    if child is None or info.get('stop_reason') or child.returncode!=0:
+    if child is None or info.get('stop_reason') or exit_code!=0:
         raise BridgeError('交互会话中断；保留领域状态，不自动重试')
     if delivery and not (folder/'delivery-completion.json').is_file():
         raise BridgeError('交付会话已退出但原生交付未核验；保留材料，请从网页处理')

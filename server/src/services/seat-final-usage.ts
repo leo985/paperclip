@@ -1,3 +1,4 @@
+import { historicalAdapterType } from "./conversation-continuation.js";
 import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { agentRuntimeState, heartbeatRuns, seatExecutionPermits, type Db } from "@paperclipai/db";
@@ -22,7 +23,7 @@ export async function acceptSeatFinalUsage(db: Db, identity: PermitIdentity, inp
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, identity.runId), eq(heartbeatRuns.companyId, identity.companyId), eq(heartbeatRuns.agentId, identity.agentId)));
   if (!run || !run.finishedAt || !["succeeded", "failed", "cancelled", "timed_out"].includes(run.status)) throw conflict("运行尚未结算，请稍后补传最终用量");
   const scope = permit.ledgerScope ?? await resolveLedgerScopeForRun(db, identity.companyId, run);
-  await db.insert(agentRuntimeState).values({ agentId: identity.agentId, companyId: identity.companyId, adapterType: "claude_local" }).onConflictDoNothing({ target: agentRuntimeState.agentId });
+  await db.insert(agentRuntimeState).values({ agentId: identity.agentId, companyId: identity.companyId, adapterType: (await historicalAdapterType(db, run)) ?? "claude_local" }).onConflictDoNothing({ target: agentRuntimeState.agentId });
   const event = await accountFinalRunUsage(db, identity.companyId, {
     heartbeatRunId: run.id, agentId: identity.agentId, ...scope, provider: "unknown", biller: "unknown",
     billingType: "unknown", costStatus: "unpriced", model: input.model,

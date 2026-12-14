@@ -1404,6 +1404,8 @@ export const PLUGIN_CAPABILITIES = [
   "jobs.schedule",
   "webhooks.receive",
   "api.routes.register",
+  "delivery.checks.provide",
+  "delivery.evidence.provide",
   "http.outbound",
   "secrets.read-ref",
   "environment.drivers.register",

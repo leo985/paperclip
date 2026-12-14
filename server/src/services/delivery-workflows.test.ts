@@ -9,6 +9,8 @@ import {
 import {
   deliveryDigest,
   nextDeliveryAction,
+  stageKind,
+  stageRole,
   validateStageReceipt,
 } from "./delivery-workflows.js";
 const stage = (): DeliveryStageRecord => ({
@@ -41,6 +43,11 @@ const receipt = (s: DeliveryStageRecord): DeliveryStageReceipt => ({
   artifacts: [{ path: "design.md", sha256: "c".repeat(64) }],
 });
 describe("delivery serial evidence gates", () => {
+  it("routes requirements coverage and technical design review to separate native skills", () => {
+    expect([stageKind("design", true), stageRole("design", "design-review", true)]).toEqual(["analysis", "requirements-review"]);
+    expect([stageKind("design"), stageRole("design", "design-review")]).toEqual(["development", "design-review"]);
+    expect([stageKind("analysis"), stageRole("analysis")]).toEqual(["analysis", "requirements-analysis"]);
+  });
   it("binds domain review to the current upstream version and selected work tickets", () => {
     for (const intent of ["design-review", "test-case-review"] as const) {
       const s = { ...stage(), intent, reviewWorkKeys: ["ATSES-2"] };
@@ -49,6 +56,21 @@ describe("delivery serial evidence gates", () => {
       expect(() => validateStageReceipt({ ...s, reviewWorkKeys: ["ATSES-3"] }, r)).toThrow();
       expect(() => validateStageReceipt(s, { ...r, domainReview: { ...r.domainReview, reviewedVersionDigest: "d".repeat(64) } })).toThrow();
     }
+  });
+  it("requires the exact coverage report for a requirements review", () => {
+    const s = { ...stage(), intent: "design-review" as const, requirementsReview: true as const, reviewWorkKeys:["ATSES-2"] };
+    const r = receipt(s);
+    r.domainReview = { decision:"passed", reviewedVersionDigest:deliveryDigest({inputDigest:s.inputDigest,workKeys:s.reviewWorkKeys}),
+      sourcePath:"design.md",sourceSha256:"c".repeat(64) };
+    expect(() => validateStageReceipt(s,r)).toThrow(/覆盖报告/);
+    r.artifacts.push({path:"requirements-coverage.json",sha256:"d".repeat(64)});
+    r.domainReview.requirementsReportSha256 = "d".repeat(64);
+    expect(() => validateStageReceipt(s,r)).not.toThrow();
+    r.domainReview.decision = "rejected";
+    expect(() => validateStageReceipt(s,r)).toThrow(/修改要求/);
+    r.domainReview.note = "退回设计缺少重新提交入口";
+    expect(() => validateStageReceipt(s,r)).not.toThrow();
+    expect(() => validateStageReceipt({...s,requirementsReview:undefined},r)).toThrow();
   });
   it("waits on running, waiting, review and interrupted stages without guessing success from exit", () => {
     for (const state of [

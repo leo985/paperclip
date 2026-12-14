@@ -1,0 +1,10 @@
+{
+  "name": "@zhiyan/mcp",
+  "version": "0.1.0",
+  "description": "智研协同平台席位接入、Harness 登记与通知配置 MCP",
+  "type": "module",
+  "bin": { "zhiyan-mcp": "paperclip-seat.mjs" },
+  "files": ["paperclip-seat.mjs", "seat/*.py"],
+  "engines": { "node": ">=24.11.0" },
+  "publishConfig": { "registry": "http://10.60.44.127:8083/nexus3/repository/npm-hosted/" }
+}

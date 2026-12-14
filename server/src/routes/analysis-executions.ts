@@ -28,6 +28,7 @@ import {
   analysisQuestionSchema,
   analysisQingzhouOptionsSchema,
   type AnalysisDelivery,
+  type AnalysisTaskStatus,
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
@@ -47,6 +48,7 @@ import {
 import { containsCredential } from "../services/managed-sessions.js";
 import { writeAnalysisToQingzhou } from "../services/analysis-qingzhou-writeback.js";
 import { analysisQingzhouCredentials } from "../services/analysis-qingzhou-credentials.js";
+import { deliveryTemplateSettings } from "../services/delivery-templates.js";
 import { seatQingzhouLock } from "../services/seat-qingzhou.js";
 const uuid = z.string().uuid(),
   hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -86,14 +88,16 @@ export function analysisExecutionRoutes(db: Db) {
           eq(analysisExecutions.id, String(req.params.executionId)),
         ),
       );
-    if (t) {
-      const scope = await personalTaskScope(db, req.actor, c);
-      if (scope) {
-        const [visible] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, c), eq(issues.id, t.id), taskScopeCondition(scope))).limit(1);
-        if (!visible) throw notFound("分析任务不存在或无权查看");
-      }
-    }
+    if (t) await checkTaskVisibility(req, c, t.id);
     return t;
+  }
+  async function checkTaskVisibility(req: Request, companyId: string, taskId: string) {
+    const scope = await personalTaskScope(db, req.actor, companyId);
+    if (!scope) return;
+    const [visible] = await db.select({ id: issues.id }).from(issues).where(and(
+      eq(issues.companyId, companyId), eq(issues.id, taskId), taskScopeCondition(scope)
+    )).limit(1);
+    if (!visible) throw notFound("分析任务不存在或无权查看");
   }
   async function record(req: Request, manage = false) {
     const t = await findRecord(req, manage);
@@ -247,7 +251,7 @@ export function analysisExecutionRoutes(db: Db) {
       hasMore: list.length > 25,
     });
   });
-  async function detail(t: typeof analysisExecutions.$inferSelect) {
+  async function detail(t: typeof analysisExecutions.$inferSelect, decisionId?: string) {
     const decisions = await db
       .select()
       .from(analysisDecisions)
@@ -259,6 +263,13 @@ export function analysisExecutionRoutes(db: Db) {
       )
       .orderBy(desc(analysisDecisions.createdAt))
       .limit(100);
+    if (decisionId && !decisions.some(decision => decision.id === decisionId)) {
+      const [historical] = await db.select().from(analysisDecisions).where(and(
+        eq(analysisDecisions.id, decisionId), eq(analysisDecisions.executionId, t.id),
+        eq(analysisDecisions.companyId, t.companyId),
+      )).limit(1);
+      if (historical) decisions.push(historical);
+    }
     const [run] = t.activeRunId
       ? await db
           .select({
@@ -274,10 +285,31 @@ export function analysisExecutionRoutes(db: Db) {
   }
   // Absence is explicit. Access failures and read failures must never select
   // generic task controls as a fallback for an analysis task.
+  router.get(base + "/by-task/:executionId/status", async (req, res) => {
+    const c = board(req);
+    res.setHeader("Cache-Control", "no-store");
+    const [task] = await db.select({
+      id: analysisExecutions.id, companyId: analysisExecutions.companyId, seatId: analysisExecutions.seatId,
+      state: analysisExecutions.state, dispatchId: analysisExecutions.dispatchId, activeRunId: analysisExecutions.activeRunId,
+      delivery: sql<boolean>`${analysisExecutions.delivery} is not null`,
+      phase: sql<string | null>`${analysisExecutions.snapshot}->>'phase'`,
+      runStatus: heartbeatRuns.status, runError: heartbeatRuns.error,
+    }).from(analysisExecutions).leftJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, analysisExecutions.activeRunId), eq(heartbeatRuns.companyId, analysisExecutions.companyId)
+    )).where(and(eq(analysisExecutions.companyId, c), eq(analysisExecutions.id, String(req.params.executionId))));
+    if (!task) return res.json({ analysis: null });
+    await checkTaskVisibility(req, c, task.id);
+    const problem = await analysisDispatchProblem(db, task);
+    res.json({ analysis: {
+      state: problem ? "interrupted" : view(task, task.runStatus ?? undefined).state,
+      phase: task.phase, error: problem ?? task.runError, canManage: isSeatManager(req, c),
+    } satisfies AnalysisTaskStatus });
+  });
   router.get(base + "/by-task/:executionId", async (req, res) => {
     const t = await findRecord(req);
     res.setHeader("Cache-Control", "no-store");
-    res.json({ analysis: t ? await detail(t) : null });
+    const target = uuid.safeParse(req.query.decisionId);
+    res.json({ analysis: t ? await detail(t, target.success ? target.data : undefined) : null });
   });
   router.get(base + "/:executionId", async (req, res) => {
     const t = await record(req);
@@ -559,6 +591,7 @@ export function analysisExecutionRoutes(db: Db) {
         f.delivery.handoffDigest !== p.data.handoffDigest
       )
         throw conflict("本地交付版本已变化或尚未完成");
+      const template = f.demandNo && (await deliveryTemplateSettings(tx as unknown as Db, f.companyId, f.projectId)).effective;
       const publication = {
         url: url.toString(),
         note: p.data.note,
@@ -567,6 +600,9 @@ export function analysisExecutionRoutes(db: Db) {
         method: "manual-attestation" as const,
         inputDigest: f.delivery.inputDigest,
         handoffDigest: f.delivery.handoffDigest,
+        ...(template && template.definition.startAfterAnalysisPublication
+          ? { deliveryStart: { state: "pending" as const, nextAttemptAt: Date.now() } }
+          : {}),
       };
       if (f.publication) throw conflict("该版本已登记正式发布，不覆盖历史");
       await tx
@@ -693,7 +729,7 @@ export function analysisExecutionRoutes(db: Db) {
         .set({
           snapshot: {
             ...p.data,
-            ...(p.data.phase === "P3" && !p.data.reviewMaterials && current.task.snapshot?.reviewMaterials
+            ...(["P3","P4"].includes(p.data.phase) && !p.data.reviewMaterials && current.task.snapshot?.reviewMaterials
               ? { reviewMaterials: current.task.snapshot.reviewMaterials } : {}),
           },
           state: req.body.waiting === true ? "waiting" : "running",
@@ -867,14 +903,13 @@ export function analysisExecutionRoutes(db: Db) {
       await tx
         .update(analysisExecutions)
         .set({
-          snapshot: analysisSnapshotSchema.parse(
-            Object.fromEntries(
-              Object.entries(p.data).filter(
-                ([k]) =>
-                  !["inputDigest", "handoffDigest", "artifacts", "analysisMarkdown"].includes(k),
-              ),
-            ),
-          ),
+          snapshot: {
+            ...analysisSnapshotSchema.parse(Object.fromEntries(Object.entries(p.data).filter(([k]) =>
+              !["inputDigest", "handoffDigest", "artifacts", "analysisMarkdown"].includes(k)))),
+            ...(f.snapshot?.reviewMaterials?.inputDigest === p.data.inputDigest &&
+              f.snapshot.reviewMaterials.documents.every(doc => p.data.artifacts.some(a => a.path === doc.path && a.sha256 === doc.sha256))
+              ? {reviewMaterials: f.snapshot.reviewMaterials} : {}),
+          },
           delivery: p.data as AnalysisDelivery,
           state: "local_completed",
           updatedAt: new Date(),

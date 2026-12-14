@@ -1930,6 +1930,11 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     expect(projectIssueIds).toContain(typedOperationIssueId);
     expect(projectIssueIds).toContain(legacyContentMachineOperationIssueId);
 
+    const overview = { managementView: true, excludeRoutineExecutions: true, taskScope: { userId: "board-user", seatIds: [agentId] } };
+    await expect(svc.list(companyId, { ...overview, projectId })).resolves.toEqual([]);
+    const unlinkedIssues = await svc.list(companyId, { ...overview, projectId: "__none__" });
+    expect(unlinkedIssues.map(issue => issue.id).sort()).toEqual([normalIssueId, pluginVisibleIssueId].sort());
+
     const advancedIssueIds = (await svc.list(companyId, { includePluginOperations: true })).map((issue) => issue.id);
     expect(advancedIssueIds).toContain(operationIssueId);
     expect(advancedIssueIds).toContain(typedOperationIssueId);

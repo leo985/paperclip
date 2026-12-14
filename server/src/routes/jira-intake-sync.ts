@@ -84,7 +84,20 @@ export function jiraIntakeSyncRoutes(db: Db, own: (req: Request) => Promise<Agen
     const { raw } = readSeatIntake(agent, task);
     if (task.createdByAgentId || !await canCreateSeatIntake(db, agent, task.createdByUserId)) throw forbidden("申请人未获席位授权");
     const comments = await db.select().from(issueComments).where(and(eq(issueComments.issueId, task.id), eq(issueComments.authorUserId, task.createdByUserId!), isNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)));
-    if (!comments.some(c => c.body.includes(`<!-- DSP7-JIRA-INTAKE-AUTH ${raw} -->`))) throw forbidden("缺少申请人的接入授权");
+    if (!comments.some(c => c.body.includes(`<!-- DSP7-JIRA-INTAKE-AUTH ${raw} -->`))) {
+      // A bridge can see a new intake after fetching its dispatch queue.
+      if (authorizePlatformDispatch && task.status === "backlog") {
+        const [dispatch] = await db.select().from(activityLog).where(and(
+          eq(activityLog.companyId, agent.companyId), eq(activityLog.agentId, agent.id),
+          eq(activityLog.entityId, task.id), eq(activityLog.action, "dsp7.platform.dispatch.changed"),
+        )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+        if (dispatch?.details?.autoIntake === true && dispatch.details.state === "authorized") {
+          await authorizePlatformDispatch(db, agent, task);
+          throw conflict("已保留自动接单申请，等待席位刷新平台派单队列", { code: "jira_intake_deferred" });
+        }
+      }
+      throw forbidden("缺少申请人的接入授权");
+    }
     res.json({ authorized: true });
   });
   // Prepare the one registered task before a model run exists. This grants

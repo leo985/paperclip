@@ -31,8 +31,7 @@ export function deliveryPhaseTimings(
   return [...groups].map(([name, parts]) => {
     const busy = parts.filter(part => part.state === "executing"), waiting = parts.filter(part => part.state === "waiting");
     const executingMs = unionMs(busy, from, to);
-    const overlap = waiting.flatMap(w => busy.map(b => ({ start: Math.max(w.start, b.start), end: Math.min(w.end, b.end) })));
-    const waitingMs = Math.max(0, unionMs(waiting, from, to) - unionMs(overlap, from, to));
+    const waitingMs = unionMs([...busy, ...waiting], from, to) - executingMs;
     return { name, executingMs, waitingMs, unknownMs: Math.max(0, unionMs(parts, from, to) - executingMs - waitingMs), tokenAttribution: "unavailable" as const };
   });
 }

@@ -1,27 +1,64 @@
 import { and, eq } from "drizzle-orm";
 import { agents, deliveryConnections, type Db } from "@paperclipai/db";
-import { conflict } from "../errors.js";
+import { conflict, HttpError } from "../errors.js";
 import { secretService } from "./secrets.js";
 import { seatOwnerId } from "../routes/dsp7-seat-owners.js";
 import { resolveHarnessRoute } from "./harness-execution-routing.js";
 
 type Seat = typeof agents.$inferSelect;
 export interface DeliveryJiraAssignment { account: string; displayName: string; origin: string }
+// Only errors from the upstream lookup qualify for retaining an existing seat.
+export class JiraAssigneeReadError extends HttpError {
+  constructor(readonly origin: string, status: number, message: string, upstreamStatus?: number) {
+    super(status, message, { upstreamStatus });
+  }
+}
 /** Fetch current Jira identities, never infer an account from a display name. */
-export async function readDeliveryJiraAssignments(db: Db, companyId: string, projectId: string, keys: string[]): Promise<Map<string, DeliveryJiraAssignment>> {
+export async function readDeliveryJiraAssignments(db: Db, companyId: string, projectId: string, keys: string[], timeoutMs = 15000): Promise<Map<string, DeliveryJiraAssignment>> {
   const result = new Map<string, DeliveryJiraAssignment>();
   if (!keys.length) return result;
   if (keys.length > 1000 || keys.some(key => !/^[A-Z][A-Z0-9_]*-\d+$/.test(key))) throw conflict("工单查询范围无效");
   const {origin, token} = await deliveryJiraCredentials(db, companyId, projectId);
   const unique=[...new Set(keys)];
   for (let offset=0;offset<unique.length;offset+=50) {
-    const batch=unique.slice(offset,offset+50),url=new URL('/rest/api/2/search',origin);
-    url.search=new URLSearchParams({jql:`key in (${batch.map(k=>'"'+k+'"').join(',')}) ORDER BY key ASC`,fields:'assignee',maxResults:'50',startAt:'0'}).toString();
-    let reply:Response;try{reply=await fetch(url,{headers:{Authorization:'Bearer '+token,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(15000)});}catch{throw conflict("无法读取 Jira 经办人，请稍后重试");}
-    if(!reply.ok)throw conflict("读取 Jira 经办人失败，请核对项目连接与权限");
-    const page=await reply.json() as {total:number;startAt:number;issues:Array<{key:string;fields:{assignee:{name?:string;accountId?:string;displayName?:string}|null}}>};
-    if(!Array.isArray(page.issues)||page.startAt!==0||page.total!==batch.length||page.issues.length!==batch.length||new Set(page.issues.map(i=>i.key)).size!==batch.length||page.issues.some(i=>!batch.includes(i.key)))throw conflict("Jira 工单经办人未完整返回，请核对工单访问权限");
-    for(const row of page.issues)result.set(row.key,{account:row.fields.assignee?.name??row.fields.assignee?.accountId??'',displayName:row.fields.assignee?.displayName??'',origin});
+    const batch = unique.slice(offset, offset + 50);
+    const single = batch.length === 1;
+    // Renewals validate one known issue. Read its resource directly to avoid
+    // treating a missing search-index hit as a change of assignee.
+    const url = new URL(single ? '/rest/api/2/issue/' + batch[0] : '/rest/api/2/search', origin);
+    url.searchParams.set('fields', 'assignee');
+    if (!single) {
+      url.searchParams.set('jql', 'key in (' + batch.map(key => '"' + key + '"').join(',') + ') ORDER BY key ASC');
+      url.searchParams.set('maxResults', '50');
+      url.searchParams.set('startAt', '0');
+    }
+    let reply: Response;
+    try {
+      reply = await fetch(url, { headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+    } catch {
+      throw new JiraAssigneeReadError(origin, 503, "暂时无法连接 Jira 核验经办人，请重试");
+    }
+    if ([408, 429].includes(reply.status) || reply.status >= 500)
+      throw new JiraAssigneeReadError(origin, 503, "Jira 经办人查询暂时不可用，请重试", reply.status);
+    if (!reply.ok) throw new JiraAssigneeReadError(origin, 409, "读取 Jira 经办人失败，请核对项目连接与权限", reply.status);
+    const incomplete = () => new JiraAssigneeReadError(origin, 503, "Jira 工单经办人未完整返回，请重试", reply.status);
+    let data;
+    try {
+      data = await reply.json();
+    } catch {
+      throw new JiraAssigneeReadError(origin, 503, "Jira 经办人查询响应无法读取，请重试", reply.status);
+    }
+    const rows = single ? [data] : data?.issues;
+    if (!Array.isArray(rows) || rows.length !== batch.length ||
+        (!single && (data.startAt !== 0 || data.total !== batch.length))) throw incomplete();
+    const remaining = new Set(batch);
+    for (const row of rows) {
+      if (!remaining.delete(row?.key) || !row?.fields || !Object.hasOwn(row.fields, 'assignee')) throw incomplete();
+      const assignee = row.fields.assignee;
+      const account = assignee?.name || assignee?.accountId;
+      if (assignee !== null && (typeof account !== 'string' || !account.trim())) throw incomplete();
+      result.set(row.key, { account: account ?? '', displayName: assignee?.displayName ?? '', origin });
+    }
   }
   return result;
 }
@@ -40,10 +77,10 @@ export async function deliveryJiraCredentials(db: Db, companyId: string, project
   const token=await secretService(db).resolveSecretValue(companyId,secretId,"latest");
   return {origin,token};
 }
-export function deliverySeatMatchesAssignee(seat: Seat, projectId:string, assignment:DeliveryJiraAssignment) {
+export function deliverySeatMatchesAssignee(seat: Seat, projectId:string, assignment:DeliveryJiraAssignment | JiraAssigneeReadError) {
   const rule=seat.adapterConfig.dsp7JiraDispatch as {projectId?:string;jiraBaseUrl?:string;jiraAssignee?:string;enabled?:boolean;intakePaused?:boolean}|undefined;
   let origin:string;try{origin=new URL(rule?.jiraBaseUrl??'').origin;}catch{return false;}
-  return !!assignment.account && seat.adapterConfig.dsp7Transport==='outbound' && !!seatOwnerId(seat.adapterConfig.dsp7Seat as Record<string,unknown>) && !['paused','terminated','pending_approval'].includes(seat.status) && rule?.enabled===true && !rule.intakePaused && rule.projectId===projectId && origin===assignment.origin && rule.jiraAssignee===assignment.account;
+  return !!rule?.jiraAssignee && seat.adapterConfig.dsp7Transport==='outbound' && !!seatOwnerId(seat.adapterConfig.dsp7Seat as Record<string,unknown>) && !['paused','terminated','pending_approval'].includes(seat.status) && rule?.enabled===true && !rule.intakePaused && rule.projectId===projectId && origin===assignment.origin && (assignment instanceof JiraAssigneeReadError || rule.jiraAssignee===assignment.account);
 }
 export function chooseDeliverySeat(candidates: Seat[], selected:string|undefined, key:string) {
   if(selected){if(!candidates.some(s=>s.id===selected))throw conflict(key+" 所选席位不属于当前 Jira 经办人或不具备执行能力");return selected;}

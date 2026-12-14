@@ -21,7 +21,7 @@ import urllib.parse
 import uuid
 import zipfile
 
-FILES={'analysis_qingzhou.py','heartbeat_health.py','harness_auto_registration.py','device_upgrade.py','seat_remote_upgrade.py','seat_watchdog.py','install_watchdog.py','seat_launch_options.py','seat_profiles.py','harness_repositories.py','delivery_execution.py','harness_routing.py','process_tree.py','harness_launch.py','service_status.py','mac_notifications.py','command_receiver.py','terminal_display.py','seat_lifecycle.py','seat_upgrade.py','jira_workload.py','phase_gate.py','quality_collection.py','managed_sessions.py','session_hook.py','jira_dispatch.py','pilot.py','seats.py','seat_control.py','onboard.py','interactive.py','interactive_wait.py','jira_intake.py','claude-interactive-wrapper','install_launchagent.py','config.example.json','README.md','outbound.py','quick_install.py','install_service.py','platform_support.py','windows_terminal.py','watch_windows.py','harness_entry.py','harness_capabilities.py','analysis_runtime.py','analysis_execution.py','execution_permit.py','install_windows.ps1'}
+FILES={'deepseek_seat.py','deepseek_terminal.py','windows_seat_update.py','windows_seat_launcher.py','diagnostic_sources.py','run_diagnosis.py','analysis_qingzhou.py','heartbeat_health.py','harness_auto_registration.py','device_upgrade.py','seat_remote_upgrade.py','seat_watchdog.py','install_watchdog.py','seat_launch_options.py','seat_profiles.py','harness_repositories.py','delivery_execution.py','harness_routing.py','process_tree.py','harness_launch.py','service_status.py','mac_notifications.py','command_receiver.py','terminal_display.py','seat_lifecycle.py','seat_upgrade.py','jira_workload.py','phase_gate.py','quality_collection.py','managed_sessions.py','session_hook.py','jira_dispatch.py','pilot.py','seats.py','seat_control.py','onboard.py','interactive.py','interactive_wait.py','jira_intake.py','claude-interactive-wrapper','install_launchagent.py','config.example.json','README.md','outbound.py','quick_install.py','install_service.py','platform_support.py','windows_terminal.py','watch_windows.py','harness_entry.py','harness_capabilities.py','analysis_runtime.py','analysis_execution.py','execution_permit.py','install_windows.ps1'}
 
 
 @contextmanager
@@ -133,7 +133,7 @@ def install_bundle(server,install_root):
             if staging.exists():shutil.rmtree(staging)
     return dest
 
-def jira_credentials(root,config_root,explicit=None):
+def jira_credentials(root,config_root,explicit=None,interactive=True):
     if explicit:
         path=Path(explicit).expanduser().resolve(strict=True)
         from platform_support import credential_private
@@ -146,6 +146,7 @@ def jira_credentials(root,config_root,explicit=None):
     try:base,token=module.resolve_jira_config()
     except Exception:
         print('没有发现现有 Jira 凭证。可填写权限 0600 的 JSON 文件路径，或直接回车跳过，接入后在网页“Jira 自动执行规则”配置地址和 PAT。')
+        if not interactive:return None
         selected=input('Jira 凭证文件路径（可回车跳过）：').strip()
         return jira_credentials(root,config_root,selected) if selected else None
     from pilot import atomic_json
@@ -172,6 +173,8 @@ def installation_error(error):
     if isinstance(error,KeyboardInterrupt):return '接入已取消，已有配置保留。'
     # HTTPError is a URLError too: a rejected request is not a connection failure.
     if isinstance(error,urllib.error.HTTPError):
+        if urllib.parse.urlsplit(error.filename or '').path == '/api/dsp7-quick-enroll/inspect' and error.code == 409:
+            return '已有席位与邀请的负责人或运行器不匹配（HTTP 409），请管理员核对原席位。'
         if (urllib.parse.urlsplit(error.filename or '').path == '/api/dsp7-quick-enroll/inspect'
                 and error.code in (403,410)):
             return '接入码无效或已过期（HTTP '+str(error.code)+'）。请在网站“席位 → 接入我的电脑”重新生成接入命令，并在 15 分钟内执行；已有配置和席位保留。'
@@ -358,26 +361,29 @@ def finish_setup(b,bridge,no_service):
     pending=b.cfg.get('quick_setup') or {}
     if not b.cfg.get('seat_runtime'):
         if not pending:raise RuntimeError('本机缺少完整登记信息，请管理员核对现有席位')
-        cli=['seat','register','--claude',pending['claude'],'--environment',pending['environment']]
-        cli+=['--settings',pending['settings']] if pending.get('settings') else ['--use-default-settings']
-        with setup_step('登记本机 Claude 运行配置'):
+        cli=['seat','register','--environment',pending['environment']]
+        if b.cfg.get('runtime_kind')!='deepseek':
+            cli+=['--claude',pending['claude']]
+            cli+=['--settings',pending['settings']] if pending.get('settings') else ['--use-default-settings']
+        with setup_step('登记本机运行配置'):
             command(b,cli)
     with setup_step('核验席位连接及运行配置'):
         command(b,['seat','check'])
     from harness_auto_registration import refresh
     try:
-        with setup_step('登记默认研发 Harness 能力'):
+        with setup_step('登记默认 Harness 能力'):
             refresh(b)
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        print('默认研发能力尚未登记：请核对所选目录中的原生技能文件与客户端版本；上线空闲后会自动重试，也可运行 harness capability register 显式登记。')
+        print('默认 Harness 能力尚未登记：请核对所选目录中的原生技能文件与客户端版本；上线空闲后会自动重试，手动登记时，在「设备与诊断 → 本机 Harness 能力」找到对应用途，点击「登记」或「更新登记」，再点击「生成选目录命令」，复制到该席位电脑执行。')
     if not no_service:
         with setup_step('安装并核验后台自动上线服务'):
             subprocess.run([sys.executable,str(bridge/'install_service.py')],check=True)
     else:print("未启用登录后自动上线（已选择手动运行）；不会停用已有后台服务。")
 
 
-def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--server',required=True);parser.add_argument('--code');parser.add_argument('--config',type=Path);parser.add_argument('--harness',type=Path);parser.add_argument('--jira-credential-file');parser.add_argument('--no-service',action='store_true');parser.add_argument('--upgrade',action='store_true');parser.add_argument('--all-seats',action='store_true');parser.add_argument('--this-seat',action='store_true');parser.add_argument('--agent-id');args=parser.parse_args()
+def main(argv=None, *, enrollment_code=None, seat_name=None, receipt=None):
+    parser=argparse.ArgumentParser();parser.add_argument('--server',required=True);parser.add_argument('--code');parser.add_argument('--config',type=Path);parser.add_argument('--harness',type=Path);parser.add_argument('--jira-credential-file');parser.add_argument('--no-service',action='store_true');parser.add_argument('--upgrade',action='store_true');parser.add_argument('--all-seats',action='store_true');parser.add_argument('--this-seat',action='store_true');parser.add_argument('--agent-id');args=parser.parse_args(argv)
+    if enrollment_code is not None:args.code=enrollment_code
     if sys.version_info<(3,9):raise RuntimeError('需要 Python 3.9 或更新版本')
     server=args.server.rstrip('/');parsed=urllib.parse.urlsplit(server)
     if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment:raise RuntimeError('网站地址无效')
@@ -390,18 +396,44 @@ def main():
     # company gets its own private directory and login service.
     bootstrap=install_bundle(server,Path.home()/'.local/share/paperclip/bridge')
     sys.path.insert(0,str(bootstrap))
-    from seat_profiles import select_config,activate,configurations,default_config
+    if args.code:
+        from platform_support import private_directory, fcntl
+        invite_id, token = args.code.split(':', 1)
+        uuid.UUID(invite_id)
+        if len(token) != 64 or any(c not in '0123456789abcdef' for c in token):
+            raise RuntimeError('邀请格式无效')
+        journal = enrollment_journal(server, invite_id)
+        directory = journal.parent
+        private_directory(directory)
+        with (directory.parent / 'install.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if journal.exists():
+                if receipt is not None: receipt['enrollmentOutcome'] = 'recovered'
+                return complete_claim(journal, server, args, receipt)
+            return install_seat(args, server, bootstrap, seat_name, journal, receipt)
+    return install_seat(args, server, bootstrap, seat_name, None, receipt)
+
+
+def inspect_invite(server, invite_id, token, **options):
+    request = urllib.request.Request(server+'/api/dsp7-quick-enroll/inspect',
+        data=json.dumps({'invitationId':invite_id,'token':token,**options}).encode(),
+        headers={'Content-Type':'application/json'})
+    with setup_step('检查接入码 /api/dsp7-quick-enroll/inspect'):
+        with urllib.request.urlopen(request,timeout=20) as response:
+            return json.load(response)
+
+
+def install_seat(args, server, bootstrap, seat_name, journal, receipt):
+    from seat_profiles import select_config,activate,readable_profiles,default_config
     target=None
     if args.code:
         invite_id,token=args.code.split(':',1);uuid.UUID(invite_id)
         if len(token)!=64 or any(x not in '0123456789abcdef' for x in token):raise RuntimeError('邀请格式无效')
-        request=urllib.request.Request(server+'/api/dsp7-quick-enroll/inspect',data=json.dumps({'invitationId':invite_id,'token':token}).encode(),headers={'Content-Type':'application/json'})
-        with setup_step('检查接入码 /api/dsp7-quick-enroll/inspect'):
-            with urllib.request.urlopen(request,timeout=20) as response:target=json.load(response)
-        config=select_config(server,target['companyId'],args.config)
+        target=inspect_invite(server,invite_id,token)
+        config=select_config(server,target['companyId'],args.config,target.get('runtimeKind','claude'))
         print('目标组织：'+target['companyName']+'；使用独立组织身份，其他组织席位保持原样。')
     elif args.agent_id:
-        matches=[p for p in configurations() if json.loads(p.read_text()).get('agent_id')==args.agent_id and json.loads(p.read_text()).get('paperclip_url','').rstrip('/')==server]
+        matches=[p for p,cfg in readable_profiles() if cfg['agent_id']==args.agent_id and cfg['paperclip_url'].rstrip('/')==server]
         if len(matches)!=1:raise RuntimeError('本机没有唯一匹配的席位配置，请核对席位编号')
         config=matches[0]
     else:config=args.config or Path(os.environ.get('DSP7_BRIDGE_CONFIG') or default_config())
@@ -418,9 +450,17 @@ def main():
     if config.exists():
         print('发现已有席位配置，正在检查并复用：'+str(config))
         previous=json.loads(config.read_text(encoding='utf-8'))
+        if target and target.get('runtimeKind','claude') != previous.get('runtime_kind','claude'):
+            raise RuntimeError('这台电脑已有其他运行器的席位，请在新席位电脑执行邀请')
         if not previous.get('harness_root'):raise RuntimeError('已有席位配置缺少 harness_root，请核对配置文件')
         if previous.get('paperclip_url','').rstrip('/')!=server:raise RuntimeError('已有席位连接的是其他网站，请使用原网站或单独配置，不覆盖现有席位')
         root=Path(previous['harness_root']).expanduser()
+        if target:
+            verified = inspect_invite(server, invite_id, token, existingSeatId=previous['agent_id'])
+            if verified.get('reusableSeatId') != previous['agent_id']:
+                raise RuntimeError('平台未确认已有席位与邀请负责人匹配，请更新平台后重试')
+            if args.harness and root.resolve() != args.harness.expanduser().resolve():
+                raise RuntimeError('已有席位的 Harness 目录与请求不同，请核对原席位或单独登记能力')
         if not root.is_dir():raise RuntimeError('已有席位的 Harness 工程目录不存在：'+str(root))
         bridge=existing_bridge(root,previous)
         pending_setup=bool(not previous.get('seat_runtime') and previous.get('quick_setup') and previous.get('execution_transport')=='outbound')
@@ -454,42 +494,139 @@ def main():
             b=Bridge(config)
         if b.cfg.get('execution_transport')=='outbound':finish_setup(b,bridge,args.no_service)
         else:command(b,['seat','check'])
+        if receipt is not None: receipt['enrollmentOutcome'] = 'reused'
         print('这台电脑已接入，复用原席位。')
-        return
+        return config
     if args.upgrade:raise RuntimeError('当前操作系统用户尚未注册席位，请从网页复制首次接入命令。')
     if not args.code:raise RuntimeError('请从网页“接入我的电脑”复制安装命令')
     invite_id,token=args.code.split(':',1);uuid.UUID(invite_id)
     if len(token)!=64 or any(x not in '0123456789abcdef' for x in token):raise RuntimeError('邀请格式无效')
-    candidates=scan([Path.cwd(),Path.home()/'work',Path.home()/'projects'])
-    root=choose('Harness 工程',([args.harness] if args.harness else [Path.cwd(),*candidates]),lambda p:(p/'harness/bin/harness').is_file() and (p/'harness/scripts/jira_confirmation.py').is_file())
+    candidates=[] if args.harness else scan([Path.cwd(),Path.home()/'work',Path.home()/'projects'])
+    root=choose('Harness 工程',([args.harness] if args.harness else [Path.cwd(),*candidates]),
+                lambda p:(p/'harness/bin/harness').is_file() and
+                ((p/'harness/seat.json').is_file() or (p/'harness/scripts/jira_confirmation.py').is_file()))
+    from pilot import harness_seat_kind
+    seat_kind=harness_seat_kind(root)
     entry=root/'harness/scripts/harness_cli.py'
     if not entry.is_file() or 'cmd_paperclip_terminal' not in entry.read_text(encoding='utf-8'):raise RuntimeError('此 Harness 版本尚不支持 Paperclip 终端入口，请先更新 Harness')
-    if sys.platform=='linux' and 'execution_transport' not in entry.read_text(encoding='utf-8'):raise RuntimeError('此 Harness 版本尚不支持 Linux 主动连接，请先更新 Harness')
-    executable=shutil.which('claude')
-    claude=choose('Claude 可执行文件',([Path(executable)] if executable else []),lambda p:p.is_file() and os.access(p,os.X_OK))
-    settings=root/'.claude/settings.local.json';settings=settings if settings.is_file() else None
-    name=input('电脑席位名称（回车使用 '+Path.home().name+' 的电脑）：').strip() or Path.home().name+' 的电脑'
-    if input('确认使用以上本机路径和现有模型配置，连接 '+server+'？输入 yes：').strip().lower()!='yes':print('已取消接入。');return
+    if seat_kind=='analysis':
+        from harness_capabilities import inspect
+        with setup_step('校验分析 Harness 能力'):
+            inspect(root, 'analysis')
+    elif sys.platform=='linux' and 'execution_transport' not in entry.read_text(encoding='utf-8'):raise RuntimeError('此 Harness 版本尚不支持 Linux 主动连接，请先更新 Harness')
+    deepseek=target.get('runtimeKind','claude')=='deepseek'
+    if not deepseek:
+        executable=shutil.which('claude')
+        claude=choose('Claude 可执行文件',([Path(executable)] if executable else []),lambda p:p.is_file() and os.access(p,os.X_OK))
+        settings=root/'.claude/settings.local.json';settings=settings if settings.is_file() else None
+    name=seat_name or input('电脑席位名称（回车使用 '+Path.home().name+' 的电脑）：').strip() or Path.home().name+' 的电脑'
+    if seat_name is None and input('确认使用以上本机路径和现有模型配置，连接 '+server+'？输入 yes：').strip().lower()!='yes':print('已取消接入。');return
     bridge=install_bundle(server,Path.home()/'.local/share/paperclip/bridge');sys.path.insert(0,str(bridge))
     if sys.platform=='win32':
         from platform_support import private_directory
         private_directory(bridge.parent);private_directory(bridge);private_directory(config.parent)
-    from pilot import Api, Bridge, atomic_json
     from seats import fingerprint,runtime_profile,command
     config.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    jira=jira_credentials(root,config.parent,args.jira_credential_file)
+    jira=jira_credentials(root,config.parent,args.jira_credential_file,interactive=seat_name is None) if seat_kind=='development' or args.jira_credential_file else None
     class Local:cfg={'harness_root':str(root)}
-    with setup_step('校验本机 Claude 运行环境'):
-        runtime_profile(Local(),str(claude),str(settings) if settings else None,'pending')
-    machine_id=str(uuid.uuid4())
-    response=Api(server+'/api','').request('POST','/dsp7-quick-enroll',{'invitationId':invite_id,'token':token,'machine_id':machine_id,'machine_fingerprint':fingerprint(),'profile':{'harnessRoot':str(root),'bridgeRoot':str(bridge),'claudeCommand':str(claude),'settingsFile':str(settings) if settings else None,'name':name}})
-    if target and response['companyId']!=target['companyId']:raise RuntimeError('服务端返回了不同组织，未覆盖本机配置')
-    name=response['name']
-    credential=config.parent/'seat-credential.json';atomic_json(credential,response);credential.chmod(0o600)
-    cfg={'paperclip_url':server,'company_id':response['companyId'],'agent_id':response['agentId'],'credential_file':str(credential),'seat_credential_file':str(credential),'database':str(config.parent/'bridge.sqlite3'),'harness_root':str(root),'execution_transport':'outbound','poll_seconds':20,'notifications':'local','auto_resume':False,'same_session_resume':True,'confirmation_wait_seconds':3600,'web_jira_intake_enabled':True,'paperclip_intake_user_ids':response['intakeUserIds'],'paperclip_replay_approver_user_ids':response['intakeUserIds'],'jira_credential_file':str(jira) if jira else None,'intake_repository_roots':[str(root.parent)],'intake_worktree_root':str(config.parent/'worktrees'),'project_repositories':{},'seat':{'agent_id':response['agentId'],'machine_id':machine_id,'machine_fingerprint':fingerprint(),'name':name}}
-    if target:cfg['company_name']=target['companyName']
-    cfg['quick_setup']={'bridge':str(bridge),'claude':str(claude),'settings':str(settings) if settings else None,'environment':response['environmentId']}
-    atomic_json(config,cfg);config.chmod(0o600)
+    profile={'harnessRoot':str(root),'bridgeRoot':str(bridge),'name':name}
+    if deepseek:
+        import deepseek_seat
+        with setup_step('安装并校验本机 DeepSeek Harness'):
+            python=deepseek_seat.install(config.parent)
+            deepseek_seat.profile(root,config.parent,python,'pending')
+        profile.update(runtimeKind='deepseek',sdkPython=python)
+    else:
+        with setup_step('校验本机 Claude 运行环境'):
+            runtime_profile(Local(),str(claude),str(settings) if settings else None,'pending')
+        profile.update(claudeCommand=str(claude),settingsFile=str(settings) if settings else None)
+    from secrets import token_hex
+    # Persist the identity and exact request before the server can consume the invite.
+    durable_json(journal, {
+        'config': str(config), 'companyId': target['companyId'], 'companyName': target['companyName'],
+        'seatKind': seat_kind, 'jira': str(jira) if jira else None,
+        'request': {'invitationId': invite_id, 'machine_id': str(uuid.uuid4()),
+                    'machine_fingerprint': fingerprint(), 'profile': profile, 'recoverySecret': token_hex(32)},
+    })
+    if receipt is not None: receipt['enrollmentOutcome'] = 'created'
+    return complete_claim(journal, server, args, receipt)
+
+
+def durable_json(path, value):
+    """A committed server claim must always have a recoverable local record."""
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name+'.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as output:
+            json.dump(value, output, ensure_ascii=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        if os.name == 'posix':
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def enrollment_journal(server, invite_id):
+    from seat_profiles import default_config
+    return default_config().parent / 'enrollments' / hashlib.sha256(server.encode()).hexdigest() / (str(uuid.UUID(invite_id))+'.json')
+
+
+def complete_claim(journal, server, args, receipt):
+    from seat_profiles import activate, select_config
+    pending = json.loads(journal.read_text(encoding='utf-8'))
+    request = pending['request']
+    profile = request['profile']
+    config = Path(pending['config'])
+    if args.config and args.config.resolve() != config.resolve():
+        raise RuntimeError('待恢复接入记录绑定了其他配置路径')
+    if not args.config:
+        config = select_config(server, pending['companyId'], runtime_kind=profile.get('runtimeKind','claude'))
+    activate(config)
+    from pilot import Api, Bridge, atomic_json
+    from seats import fingerprint
+    root, bridge = Path(profile['harnessRoot']), Path(profile['bridgeRoot'])
+    if request['machine_fingerprint'] != fingerprint() or (args.harness and args.harness.expanduser().resolve() != root.resolve()):
+        raise RuntimeError('待恢复接入记录的电脑或 Harness 目录不匹配')
+    existing = json.loads(config.read_text(encoding='utf-8')) if config.exists() else None
+    if existing is not None and (existing.get('seat', {}).get('machine_id') != request['machine_id'] or
+            existing.get('paperclip_url') != server or existing.get('company_id') != pending['companyId']):
+        raise RuntimeError('本地已有其他席位身份，不能覆盖')
+    response = Api(server+'/api','').request('POST','/dsp7-quick-enroll',
+        {**request, 'token':args.code.split(':',1)[1]})
+    if response['companyId'] != pending['companyId'] or (existing and response['agentId'] != existing['agent_id']):
+        raise RuntimeError('服务端返回了不同的席位身份')
+    from platform_support import private_directory
+    private_directory(config.parent)
+    credential=config.parent/'seat-credential.json'
+    durable_json(credential,response)
+    if existing is None:
+        cfg = {
+            'paperclip_url': server, 'company_id': response['companyId'], 'agent_id': response['agentId'],
+            'credential_file': str(credential), 'seat_credential_file': str(credential),
+            'database': str(config.parent/'bridge.sqlite3'), 'harness_root': str(root),
+            'execution_transport': 'outbound', 'poll_seconds': 20, 'notifications': 'local',
+            'auto_resume': False, 'same_session_resume': True, 'confirmation_wait_seconds': 3600,
+            'web_jira_intake_enabled': True, 'paperclip_intake_user_ids': response['intakeUserIds'],
+            'paperclip_replay_approver_user_ids': response['intakeUserIds'], 'jira_credential_file': pending['jira'],
+            'intake_repository_roots': [str(root.parent)], 'intake_worktree_root': str(config.parent/'worktrees'),
+            'project_repositories': {},
+            'seat': {'agent_id': response['agentId'], 'machine_id': request['machine_id'],
+                     'machine_fingerprint': request['machine_fingerprint'], 'name': response['name']},
+        }
+        if pending['seatKind']=='analysis':
+            cfg.update(harness_seat_kind='analysis',web_jira_intake_enabled=False)
+        cfg['company_name']=pending['companyName']
+        cfg['quick_setup']={'bridge':str(bridge),'environment':response['environmentId']}
+        if profile.get('runtimeKind')=='deepseek':
+            cfg.update(runtime_kind='deepseek',sdk_python=profile['sdkPython'])
+        else:
+            cfg['quick_setup'].update(claude=profile['claudeCommand'],settings=profile['settingsFile'])
+        durable_json(config,cfg)
     from seat_profiles import service_suffix
     if not service_suffix():
         local_file=root/'.harness-local.json';local=json.loads(local_file.read_text(encoding='utf-8')) if local_file.is_file() else {};local['paperclipBridgeRoot']=str(bridge);atomic_json(local_file,local)
@@ -504,6 +641,10 @@ def main():
     entry=cli_name()
     print('当前组织命令：'+entry+' online 上线 / '+entry+' offline 安全下线 / '+entry+' doctor 诊断 / '+entry+' upgrade 更新。')
     if args.no_service:print('尚未安装后台服务；稍后启用登录后自动上线请运行：'+entry+' service install。临时手动运行：'+sys.executable+' '+str(bridge/'pilot.py')+' --config '+str(config)+' watch')
+
+    if receipt is None:
+        journal.unlink()
+    return config
 
 if __name__=='__main__':
     try:main()

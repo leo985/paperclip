@@ -1,5 +1,6 @@
 import { assertUniqueAutoIntake, jiraIntakeDeferred, verifyAutoIntakeStart } from "../services/seat-jira-auto-intake.js";
-import { jiraBaseUrl } from "../services/seat-jira-identity.js";
+import { findJiraReservation, jiraBaseUrl } from "../services/seat-jira-identity.js";
+import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { startupRetryBlockedReason } from "../services/seat-startup-retry.js";
 import { seatCanAcceptWork } from "@paperclipai/shared";
 import { assertDeliveryCodingAdmission } from "../services/delivery-admission.js";
@@ -7,8 +8,8 @@ import { jiraRequirementRoutes } from "./jira-requirements.js";
 import { canConfigureSeat, canCreateSeatIntake, isSeatManager, isSeatManagerUser } from "./dsp7-seat-owners.js";
 import { Router, type Request } from "express";
 import { HARNESS_REPOSITORY_MANAGEMENT_CAPABILITY } from "@paperclipai/shared";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { activityLog, agents, heartbeatRuns, issueComments, issues, projects, type Db } from "@paperclipai/db";
+import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
+import { activityLog, agents, heartbeatRuns, issueComments, issues, projects, seatExecutionPermits, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { badRequest, conflict, forbidden } from "../errors.js";
 import { secretService } from "../services/secrets.js";
@@ -19,6 +20,58 @@ const word=z.string().trim().min(1).max(100).refine(v=>!/[\r\n\0]/.test(v));
 export const jiraDispatchSchema=z.object({enabled:z.boolean(),autoIntake:z.boolean().optional().default(false),intakePaused:z.boolean().optional().default(false),jiraAssignee:word,jiraProjectKey:z.string().regex(/^[A-Z][A-Z0-9_]*$/),projectId:z.string().uuid(),workspaceId:z.string().uuid().optional(),readyStatuses:z.array(word).min(1).max(1000),jiraBaseUrl:z.string().url().max(2048).refine(v=>{try{const u=new URL(v);return ["http:","https:"].includes(u.protocol)&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{return false;}}),issueTypes:z.array(z.enum(["编码","前端编码","功能","内部缺陷","线上问题","系统设计","系统设计补充","接口联调"])).min(1).max(8)}).strict();
 type Agent=typeof agents.$inferSelect;
 type Rule=z.infer<typeof jiraDispatchSchema>&{revision:number;ownerUserId:string;jiraSecretId?:string;jiraAccountOwnerUserId?:string};
+const seatStartupFailurePrefix = "本机启动校验失败，未启动 Claude：";
+const seatStartupFailureReasons = new Set([
+ "Harness 仓库、profile、文件或版本已变化，请空闲时重新登记",
+ "Harness 路由版本已变化，请重新核验授权",
+ "分析 Harness 文件或版本已变化，请重新登记能力",
+ "本机 Claude 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新",
+ "项目 MCP 未批准或配置已变化，请在席位电脑运行 harness seat project-mcp 核对后重新派单",
+ "已有运行正在使用旧版平台技能，空闲后再启动新版本",
+ "本机 DeepSeek 版本、配置或 Harness 路径已变化，请运行 harness seat register 刷新",
+ "席位正在升级，未启动任务",
+ "本机已暂停新运行，请执行 harness online 恢复",
+ "请查看本机 worker.log 中的具体原因",
+]);
+
+/** A status-change wake cancelled by queue admission never reached the adapter. */
+export async function latestRunForSeatRestart(db: Db, companyId: string, taskId: string) {
+ const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  eq(heartbeatRuns.companyId, companyId),
+  or(eq(heartbeatRuns.nativeIssueId, taskId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${taskId}`,
+   sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${taskId}`),
+  sql`(${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'issue_status_changed'
+    and ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'issue_terminal_status'
+    and ${heartbeatRuns.startedAt} is null and ${heartbeatRuns.finishedAt} is not null
+    and ${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null) is not true`,
+ )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+ return run;
+}
+
+async function reconciliationRun(db: Db, agent: Agent, task: typeof issues.$inferSelect) {
+ if (task.status !== "blocked" || task.unblockDescriptor || task.assigneeAgentId !== agent.id) return null;
+ const hold = await getExecutionBlocker(db, agent.companyId, task.id);
+ return hold?.cause === "legacy_execution_requires_reconciliation" && hold.agentId === agent.id ? hold.runId : null;
+}
+
+async function latestDispatchFailure(db: Db, agent: Agent, taskId: string, authorizedAt: Date | undefined) {
+ const [run] = await db.select({
+  id: heartbeatRuns.id, status: heartbeatRuns.status, error: heartbeatRuns.error,
+  finishedAt: heartbeatRuns.finishedAt, updatedAt: heartbeatRuns.updatedAt,
+ }).from(heartbeatRuns).where(and(
+  eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
+  or(eq(heartbeatRuns.nativeIssueId, taskId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${taskId}`,
+   sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${taskId}`),
+  authorizedAt ? gte(heartbeatRuns.createdAt, authorizedAt) : undefined,
+ )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+ if (!run || (run.status !== "failed" && run.status !== "timed_out")) return null;
+ // Run error text may contain provider or local details. Surface only fixed
+ // startup receipts here and leave other diagnostics to the protected run view.
+ const detail = run.error?.startsWith(seatStartupFailurePrefix) ? run.error.slice(seatStartupFailurePrefix.length) : "";
+ const reason = seatStartupFailureReasons.has(detail) ? seatStartupFailurePrefix + detail
+  : run.status === "timed_out" ? "本次运行已超时，请查看执行记录。" : "本次运行失败，请查看执行记录。";
+ return { runId: run.id, occurredAt: (run.finishedAt ?? run.updatedAt).toISOString(), reason };
+}
 export function dispatchRule(agent:Agent):Rule|null {return agent.adapterConfig.dsp7JiraDispatch as Rule??null;}
 export function publicRule(agent:Agent) {
  const rule=dispatchRule(agent);if(!rule)return null;
@@ -93,8 +146,10 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
  router.use(jiraIntakeSyncRoutes(db,own,board,platformAuthorization));
  router.use(jiraRequirementRoutes(db,board));
  router.post("/companies/:companyId/dsp7-seats/:id/platform-dispatch",async(req,res)=>{
-  const agent=await board(req);const parsed=z.object({taskId:z.string().uuid(),action:z.enum(["authorize","cancel","resume"]).default("authorize")}).strict().safeParse(req.body);
+  const agent=await board(req);const parsed=z.object({taskId:z.string().uuid(),action:z.enum(["authorize","cancel","resume","restart"]).default("authorize")}).strict().safeParse(req.body);
   if(!parsed.success)throw badRequest("派单参数无效");
+  const restarting = parsed.data.action === "restart";
+  if (restarting && !isSeatManager(req, agent.companyId)) throw forbidden("仅管理员可重新派发已取消的工单");
   let syncedRevision:number|undefined;
   let syncedRequest:string|undefined;
   if(parsed.data.action!=="cancel"){
@@ -110,7 +165,8 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
    const [fresh]=await tx.select().from(agents).where(and(eq(agents.id,agent.id),eq(agents.companyId,agent.companyId))).for("update");
    if(!canConfigureSeat(req,fresh.companyId,fresh.adapterConfig.dsp7Seat as Record<string,unknown>))throw forbidden("席位负责人已变化");
    const [task]=await tx.select().from(issues).where(and(eq(issues.id,parsed.data.taskId),eq(issues.companyId,agent.companyId))).for("update");
-   if(!task||["done","cancelled"].includes(task.status))throw conflict("请选择尚未开始的有效接入任务；活动执行请在任务页处理");
+   if(!task||task.status==="done"||(!restarting&&task.status==="cancelled"))throw conflict("请选择尚未开始的有效接入任务；活动执行请在任务页处理");
+   if (restarting && task.status !== "cancelled") throw conflict("原任务状态已变化，请刷新查看当前执行");
    const recoveringStartup=task.status==="in_progress"&&parsed.data.action==="authorize";
    if(task.status==="in_progress"&&parsed.data.action!=="resume"){
     if(!recoveringStartup)throw conflict("活动执行请在任务页处理");
@@ -133,6 +189,19 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
    let retryingStartup=false;
    let requiresApplicantGrant=false;
    if(action!=="cancel") await assertDeliveryCodingAdmission(tx as unknown as Db,agent.companyId,intake.project_id,intake.jira_key);
+   if (restarting) {
+    const claim = await findJiraReservation(tx as unknown as Db, agent.companyId, intake.jira_key, jiraBaseUrl(rule.jiraBaseUrl));
+    if (!task.description?.includes("DSP7-PILOT:") || claim?.details?.taskId !== task.id ||
+        claim.details.seatId !== agent.id || claim.details.request !== raw) {
+      throw conflict("请选择仍由原席位独占登记的 Jira 工单");
+    }
+    await platformAuthorization(tx as unknown as Db, fresh, {...task,status:"backlog"}, {allowStoppedRetry:true,start:true});
+    const lastRun = await latestRunForSeatRestart(tx as unknown as Db, agent.companyId, task.id);
+    if (!lastRun) throw conflict("找不到原执行记录，不能确认旧进程已经停止");
+    await acknowledgeStoppedSeatConversation(tx as unknown as Db, {
+      agent: fresh, task, runId: lastRun.id, actorId: req.actor.userId!, requirePermitExit: true,
+    });
+   }
    if(action==="resume"){
     await platformAuthorization(tx as unknown as Db,fresh,task,{allowStoppedRetry:true,start:true});
     if(!presence?.capabilities?.includes("execution-recovery-v1"))throw conflict("请先更新席位客户端以支持中断恢复");
@@ -141,17 +210,21 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
     if(active)throw conflict("工单仍有活动运行，不能重复启动");
     const stoppedId=presence.tasks?.find(t=>t.taskId===task.id)?.stoppedRunId;
     const [lastRun]=await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId,agent.id),eq(heartbeatRuns.companyId,agent.companyId),sql`(${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id} or ${heartbeatRuns.contextSnapshot}->>'taskId' = ${task.id}) and ${heartbeatRuns.contextSnapshot}->>'wakeReason' like ${'本地研发人员主动启动交互会话；%'}`)).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-    if(!lastRun||lastRun.id!==stoppedId||!["failed","cancelled","timed_out"].includes(lastRun.status))throw conflict("尚未确认本机旧执行已经停止，请稍后刷新");
-    if(task.status!=="blocked"||!String((task.unblockDescriptor as {action?:string}|null)?.action??"").startsWith("执行已中断"))throw conflict("仅支持恢复已确认中断的执行；其他阻塞请先处理原因");
-    await acknowledgeStoppedSeatConversation(tx as unknown as Db,{agent:fresh,task,runId:lastRun.id,actorId:req.actor.userId??"local-board"});
+    const heldRun = await reconciliationRun(tx as unknown as Db, fresh, task);
+    if (!lastRun || !["failed","cancelled","timed_out"].includes(lastRun.status) ||
+        lastRun.id !== (heldRun ?? stoppedId) || (stoppedId && stoppedId !== lastRun.id)) {
+     throw conflict("尚未确认本机旧执行已经停止，请稍后刷新");
+    }
+    if(task.status!=="blocked"||(!heldRun && !String(task.unblockDescriptor?.action??"").startsWith("执行已中断")))throw conflict("仅支持恢复已确认中断的执行；其他阻塞请先处理原因");
+    await acknowledgeStoppedSeatConversation(tx as unknown as Db,{agent:fresh,task,runId:lastRun.id,actorId:req.actor.userId??"local-board",requirePermitExit:Boolean(heldRun && !stoppedId)});
    }
    const commandRequests=await tx.select().from(activityLog).where(and(eq(activityLog.companyId,agent.companyId),eq(activityLog.agentId,agent.id),eq(activityLog.action,"dsp7.seat.command.requested"),sql`${activityLog.details}->>'taskId' = ${task.id}`)).orderBy(desc(activityLog.createdAt));
    for(const request of commandRequests){
     const [last]=await tx.select().from(activityLog).where(and(eq(activityLog.companyId,agent.companyId),eq(activityLog.agentId,agent.id),eq(activityLog.action,"dsp7.seat.command.result"),eq(activityLog.entityId,request.entityId))).orderBy(desc(activityLog.createdAt)).limit(1);
     const state=String(last?.details?.status??"queued");
     if(action==="authorize"&&request===commandRequests[0]&&["failed","denied","expired","cancelled"].includes(state))retryingStartup=true;
-    if(action==="resume"&&["queued","awaiting_local","accepted","running"].includes(state))await tx.insert(activityLog).values({companyId:agent.companyId,agentId:agent.id,actorType:"user",actorId:req.actor.userId!,action:"dsp7.seat.command.result",entityType:"dsp7_seat_command",entityId:request.entityId,details:{commandId:request.entityId,status:["accepted","running"].includes(state)?"failed":"cancelled",sequence:Number(last?.details?.sequence??0)+1,message:"已核验旧进程停止，关闭旧请求并由网页恢复执行"}});
-    if(action!=="resume"&&["accepted","running"].includes(state))throw conflict("本机已领取启动请求，请到任务页处理活动执行");
+    if((action==="resume"||restarting)&&["queued","awaiting_local","accepted","running"].includes(state))await tx.insert(activityLog).values({companyId:agent.companyId,agentId:agent.id,actorType:"user",actorId:req.actor.userId!,action:"dsp7.seat.command.result",entityType:"dsp7_seat_command",entityId:request.entityId,details:{commandId:request.entityId,status:["accepted","running"].includes(state)?"failed":"cancelled",sequence:Number(last?.details?.sequence??0)+1,message:"已核验旧进程停止，关闭旧请求并由网页恢复执行"}});
+    if(action!=="resume"&&!restarting&&["accepted","running"].includes(state))throw conflict("本机已领取启动请求，请到任务页处理活动执行");
     if(action==="cancel"&&["queued","awaiting_local"].includes(state))await tx.insert(activityLog).values({companyId:agent.companyId,agentId:agent.id,actorType:"user",actorId:req.actor.userId!,action:"dsp7.seat.command.result",entityType:"dsp7_seat_command",entityId:request.entityId,details:{commandId:request.entityId,status:"cancelled",sequence:Number(last?.details?.sequence??0)+1,message:"网页已取消平台自动执行"}});
    }
    if(action!=="cancel"){
@@ -186,16 +259,17 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
     if(!stoppedId)throw conflict("尚未确认本机旧执行已经停止，请稍后刷新");
     await acknowledgeStoppedSeatConversation(tx as unknown as Db,{agent:fresh,task,runId:stoppedId,actorId:req.actor.userId??"local-board"});
    }
-   if(action==="resume"||recoveringStartup){
-    await tx.update(issues).set({status:"backlog",unblockDescriptor:null,updatedAt:new Date()}).where(eq(issues.id,task.id));
+   if(action==="resume"||recoveringStartup||restarting){
+    await tx.update(issues).set({status:"backlog",unblockDescriptor:null,...(restarting ? {cancelledAt:null} : {}),updatedAt:new Date()}).where(eq(issues.id,task.id));
     task.status="backlog";task.unblockDescriptor=null;
    }
-   if(!retryingIntake&&!retryingStartup&&action!=="resume"&&previous?.details?.state===state&&previous.details.request===raw&&previous.details.ownerUserId===rule.ownerUserId&&(!managerDispatch||previous.details.managerAuthorizedBy===req.actor.userId))return {taskId:task.id,state,authorizationId:previous.id};
+   if(!retryingIntake&&!retryingStartup&&action!=="resume"&&!restarting&&previous?.details?.state===state&&previous.details.request===raw&&previous.details.ownerUserId===rule.ownerUserId&&(!managerDispatch||previous.details.managerAuthorizedBy===req.actor.userId))return {taskId:task.id,state,authorizationId:previous.id};
    const priorSource=previousAutoIntake?{
     autoIntake:true,jiraBaseUrl:previousAutoIntake.jiraBaseUrl,jiraAssignee:previousAutoIntake.jiraAssignee,ruleRevision:previousAutoIntake.ruleRevision,
    }:{};
-   const [record]=await tx.insert(activityLog).values({companyId:agent.companyId,agentId:agent.id,actorType:"user",actorId:req.actor.userId!,action:"dsp7.platform.dispatch.changed",entityType:"issue",entityId:task.id,responsibleUserId:rule.ownerUserId,details:{state,request:raw,ownerUserId:rule.ownerUserId,...priorSource,...(managerDispatch?{managerAuthorizedBy:req.actor.userId}:{}),...(action==="resume"?{recovery:true}: {}),...(recoveringStartup?{startupRecovery:true}: {})}}).returning();
+   const [record]=await tx.insert(activityLog).values({companyId:agent.companyId,agentId:agent.id,actorType:"user",actorId:req.actor.userId!,action:"dsp7.platform.dispatch.changed",entityType:"issue",entityId:task.id,responsibleUserId:rule.ownerUserId,details:{state,request:raw,ownerUserId:rule.ownerUserId,...priorSource,...(managerDispatch?{managerAuthorizedBy:req.actor.userId}:{}),...(action==="resume"?{recovery:true}: {}),...(recoveringStartup?{startupRecovery:true}: {}),...(restarting?{restartAfterCancellation:true}: {})}}).returning();
    const command=state==="authorized"?await enqueue?.(tx as unknown as Db,fresh,action==="resume"?{...task,status:"backlog",unblockDescriptor:null}:task,req.actor.userId!,record.id):null;
+   if (restarting && !command) throw conflict("当前无法安排本机启动，请检查席位在线状态和设备登记");
    return {taskId:task.id,state,authorizationId:record.id,command};
   });res.json(result);
  });
@@ -211,6 +285,8 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
   let message:string|null=null;
   if(task.status==="in_progress"&&presence?.alerts?.some(a=>a.taskId===task.id&&a.id.endsWith(":terminal_disconnected"))){phase="reconnecting";message=`本机终端已断开，可在 60 秒内运行 harness attach ${intake.jira_key} 重连；等待审批时保留会话。`;}
   if(task.status==="blocked"&&String((task.unblockDescriptor as {action?:string}|null)?.action??"").startsWith("执行已中断")){phase="interrupted";message=String((task.unblockDescriptor as {action:string}).action);}
+  const heldRun = await reconciliationRun(db, agent, task);
+  if (heldRun) phase = "interrupted";
   let startup:null|{stage:string;startedAt:string;elapsedSeconds:number;steps:Array<{stage:string;at:string;elapsedSeconds:number}>}=null;
   if(authorized&&record){
    const [request]=await db.select().from(activityLog).where(and(eq(activityLog.companyId,agent.companyId),eq(activityLog.agentId,agent.id),eq(activityLog.action,"dsp7.seat.command.requested"),sql`${activityLog.details}->>'taskId' = ${task.id}`)).orderBy(desc(activityLog.createdAt)).limit(1);
@@ -239,16 +315,26 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
   if(record?.details?.automaticRetry&&["ready_to_start","preparing","waiting_online","queued"].includes(phase)){phase="retry_pending";message="旧进程已确认停止，已授权一次自动重试；正在等待本机重新核验并打开可见终端，尚未确认执行启动。";}
   const rule=dispatchRule(agent);
   const failedChecks=presence?.checks?.filter(check=>check.status==="fail")??[];
+  const stoppedId = presence?.tasks?.find(t => t.taskId === task.id)?.stoppedRunId;
+  const machineId = (agent.adapterConfig.dsp7Seat as {machineId?:string} | undefined)?.machineId;
+  const [permit] = heldRun && !stoppedId && machineId ? await db.select().from(seatExecutionPermits).where(and(
+   eq(seatExecutionPermits.companyId,agent.companyId),eq(seatExecutionPermits.agentId,agent.id),
+   eq(seatExecutionPermits.taskId,task.id),eq(seatExecutionPermits.runId,heldRun),eq(seatExecutionPermits.machineId,machineId),
+  )).limit(1) : [];
+  const stopVerified = stoppedId ? !heldRun || heldRun === stoppedId : Boolean(permit?.revokedAt && permit.processExitObservedAt && permit.treeStopVerifiedAt);
   const resumeBlockedReason=!online?"席位离线，请先在本机执行 harness online 并等待心跳":
    failedChecks.length||presence?.state==="config_error"?"本机配置检查未通过"+(failedChecks.length?"（"+failedChecks.map(check=>check.label).join("、")+"）":"")+"。请在席位的设备与诊断中刷新登记，等待检查通过后再恢复":
    presence?.acceptingWork===false?"本机已暂停接单，请在本机执行 harness online":
    !rule?.enabled||rule.intakePaused?"席位尚未启用或已暂停平台派单，请先恢复接单设置":
    ["paused","terminated","pending_approval"].includes(agent.status)?"席位已暂停或尚不可执行，请先处理席位状态":
    !seatCanAcceptWork(presence)?"席位配置异常或暂停接单，请检查设备":
-   !presence?.tasks?.find(t=>t.taskId===task.id)?.stoppedRunId?"正在核验本机旧进程是否停止，请稍后再恢复":
+   phase === "interrupted" && presence?.state !== "idle" ? "席位正在处理其他执行，请等待本机空闲后继续":
+   !stopVerified?"正在核验本机旧进程是否停止，请稍后再恢复":
    !authorized?"当前任务缺少有效的平台派单授权，请核对原派单和席位负责人":null;
   const retryStartupBlockedReason=phase==="startup_failed"?await startupRetryBlockedReason(db,agent,task):null;
-  res.json({taskId:task.id,phase,message,authorized,canRetryStartup:phase==="startup_failed"&&!retryStartupBlockedReason,retryStartupBlockedReason,canResume:!resumeBlockedReason,resumeBlockedReason,authorizationId:record?.id??null,startup});
+  const failure = ["startup_failed", "interrupted", "blocked"].includes(phase)
+   ? await latestDispatchFailure(db, agent, task.id, record?.createdAt) : null;
+  res.json({taskId:task.id,phase,message,authorized,canRetryStartup:phase==="startup_failed"&&!retryStartupBlockedReason,retryStartupBlockedReason,canResume:!resumeBlockedReason,resumeBlockedReason,authorizationId:record?.id??null,startup,failure});
  });
  router.post("/agents/:id/dsp7-platform-dispatches",async(req,res)=>{
   const agent=await own(req);

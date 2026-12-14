@@ -5,7 +5,8 @@ import {afterEach,describe,expect,it,vi} from 'vitest';
 import {DEFAULT_DELIVERY_TEMPLATE,type DeliverySavedAutomaticPlan,type DeliverySnapshot} from '@paperclipai/shared';
 import {DeliveryWorkflowPanel} from './DeliveryWorkflowPanel';
 const mocks=vi.hoisted(()=>({
- seats:[] as any[],workflows:[] as any[],start:vi.fn(),
+ seats:[] as any[],workflows:[] as any[],start:vi.fn(),confirmStop:vi.fn(),retry:vi.fn(),
+ answer: vi.fn(),
  savedPlan: null as DeliverySavedAutomaticPlan | null,
  planPending: false, planError: false, refetchPlan: vi.fn(),
 }));
@@ -14,18 +15,18 @@ vi.mock("./AutomaticDeliveryStart",()=>({AutomaticDeliveryStart:()=> <div>自动
 vi.mock('./DeliveryRepairControls',()=>({DeliveryRepairControls:()=>null}));
 vi.mock('@/api/delivery-workflows',async (importOriginal)=>({
  ...await importOriginal<typeof import("@/api/delivery-workflows")>(),
- deliveryWorkflowApi:{start:(...args:any[])=>mocks.start(...args),list:vi.fn(),seats:vi.fn()},
+ deliveryWorkflowApi:{start:(...args:any[])=>mocks.start(...args),confirmStop:mocks.confirmStop,retry:mocks.retry,answer:mocks.answer,list:vi.fn(),seats:vi.fn()},
 }));
 vi.mock('@tanstack/react-query',()=>({
  useQueryClient:()=>({invalidateQueries:vi.fn()}),
  useQuery:({queryKey}:any)=>queryKey[0]==='delivery-plan-preview'
   ? {data:mocks.savedPlan,isPending:mocks.planPending,isError:mocks.planError,refetch:mocks.refetchPlan}
   : {data:queryKey[0]==='delivery-workflows'?mocks.workflows:queryKey[0]==='delivery-workflow-seats'?mocks.seats:{effective:{id:'template',revision:1,definition}},isSuccess:true,refetch:vi.fn()},
- useMutation:({mutationFn}:any)=>({mutate:()=>mutationFn(),isPending:false}),
+ useMutation:({mutationFn}:any)=>({mutate:(...args:any[])=>mutationFn(...args),isPending:false}),
 }));
 const definition=structuredClone(DEFAULT_DELIVERY_TEMPLATE);for(const [key,value] of Object.entries(definition.stages))value.enabled=key==='coding';definition.stages.coding.taskSequence='work_only';delete definition.stages.coding.workExecution;
 const snapshot={id:'snapshot',projectId:'project',plan:{items:[{key:'DEV-1',parentKey:'MAIN-1',type:'编码',title:'开发',status:'待受理',assignee:'张三'}]}} as DeliverySnapshot;
-let cleanup=()=>{};afterEach(()=>{cleanup();mocks.start.mockClear();mocks.workflows=[];mocks.savedPlan=null;mocks.planPending=false;mocks.planError=false;mocks.refetchPlan.mockClear();definition.stages.coding.taskSequence="work_only";});
+let cleanup=()=>{};afterEach(()=>{cleanup();mocks.start.mockClear();mocks.confirmStop.mockClear();mocks.retry.mockClear();mocks.workflows=[];mocks.savedPlan=null;mocks.planPending=false;mocks.planError=false;mocks.refetchPlan.mockClear();definition.stages.coding.taskSequence="work_only";});
 async function mountReview(extraItems: DeliverySnapshot["plan"]["items"] = []) {
  const reviewSnapshot={...snapshot,plan:{...snapshot.plan,items:[...snapshot.plan.items,...extraItems,{key:"REVIEW-1",parentKey:"MAIN-1",type:"代码评审",title:"独立评审",status:"待受理",assignee:"评审人"}]}} as DeliverySnapshot;
  const node=document.createElement('div');document.body.append(node);const root=createRoot(node);
@@ -71,6 +72,25 @@ it('distinguishes human work submission from an approval verdict',async()=>{
  expect(node.querySelector('[id="delivery-node-human-task"]')).not.toBeNull();
 });
 
+it("allows a manager to record the exact old run's stop independently of retrying", async () => {
+ mocks.workflows = [{
+  id: "flow", state: "active", config: { template: { definition, revision: 1 } },
+  stages: [{ stage: "coding", jiraKey: "DEV-1", taskId: "task", state: "interrupted",
+    recoveryStatus: "awaiting_stop", recoveryManualStopRunId: "old-run", seatId: "seat", ownerUserId: "owner" }],
+ }];
+ const node = await mountReview();
+ const button = (scope: ParentNode, name: string) =>
+  [...scope.querySelectorAll("button")].find(item => item.textContent === name)!;
+ expect(button(node, "恢复执行").disabled).toBe(true);
+ flushSync(() => button(node, "离线确认旧运行已停止").click());
+ const dialog = document.querySelector('[role="alertdialog"]')!;
+ expect(dialog.textContent).toContain("old-run");
+ expect(mocks.confirmStop).not.toHaveBeenCalled();
+ flushSync(() => button(dialog, "已在席位核实停止").click());
+ expect(mocks.confirmStop).toHaveBeenCalledExactlyOnceWith("company", "flow", "task", "old-run");
+ expect(mocks.retry).not.toHaveBeenCalled();
+});
+
 it("reopens planning for the remaining mains from an existing partially delivered workflow", async () => {
  const node = document.createElement("div"); document.body.append(node); const root = createRoot(node);
  const entry = { ...snapshot, plan: { ...snapshot.plan, mains: [
@@ -84,7 +104,7 @@ it("reopens planning for the remaining mains from an existing partially delivere
  expect(node.textContent).toContain("部分交付");
  const button = [...node.querySelectorAll("button")].find(item => item.textContent === "查看计划")!;
  flushSync(() => button.click());
- await vi.waitFor(() => expect(node.textContent).toContain("自动计划预览"));
+ await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain("自动计划预览"));
  expect(mocks.start).not.toHaveBeenCalled();
 });
 
@@ -101,7 +121,7 @@ function mountPlanButton(viewPlanRequest?: string) {
  return {node, render, button};
 }
 
-it("offers viewing an already saved delivery plan before a workflow is started", () => {
+it("offers viewing an already saved delivery plan before a workflow is started", async () => {
  mocks.savedPlan = {
   input: { snapshotId: snapshot.id, environmentReference: "" },
   plan: { digest: "saved-plan", ready: false } as DeliverySavedAutomaticPlan["plan"],
@@ -110,8 +130,11 @@ it("offers viewing an already saved delivery plan before a workflow is started",
  expect(node.querySelector("h2")?.textContent).toBe("交付计划");
  expect(button("生成交付计划")).toBeUndefined();
  flushSync(() => button("查看计划")!.click());
- expect(node.textContent).toContain("自动计划预览");
- flushSync(() => button("收起计划")!.click());
+ expect(node.textContent).not.toContain("自动计划预览");
+ const dialog = document.querySelector('[role="dialog"]')!;
+ expect(dialog.textContent).toContain("自动计划预览");
+ flushSync(() => dialog.querySelector<HTMLButtonElement>('[data-slot="dialog-close"]')!.click());
+ await vi.waitFor(() => expect(document.activeElement).toBe(button("查看计划")));
  expect(button("查看计划")).toBeDefined();
 });
 
@@ -124,8 +147,8 @@ it("opens an existing plan from a work link but waits for explicit generation if
   plan: { digest: "saved-plan", ready: false } as DeliverySavedAutomaticPlan["plan"],
  };
  render();
- await vi.waitFor(() => expect(node.textContent).toContain("自动计划预览"));
- expect(button("收起计划")).toBeDefined();
+ await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain("自动计划预览"));
+ expect(document.querySelector('[role="dialog"]')).toBeTruthy();
 });
 
 it("only offers generation after the lookup confirms that there is no saved plan", () => {
@@ -142,4 +165,19 @@ it("only offers generation after the lookup confirms that there is no saved plan
  mocks.planError = false;
  render();
  expect(button("生成交付计划")?.disabled).toBe(false);
+});
+
+
+it("renders the in-flight QA P4 request as a Paperclip review and can import the signed result",async()=>{
+ const sha="a".repeat(64), digest="b".repeat(64);
+ mocks.workflows=[{id:"flow",state:"active",config:{template:{definition,revision:1}},stages:[{
+  stage:"test-cases",jiraKey:"QA-1",taskId:"qa-task",state:"waiting",seatId:"qa",
+  question:{digest,answer:null,text:`QA-1 已在 Jira 评论 1370954 发起 P4 评审。请在本 Jira 工单明确记录对 test-cases.json SHA-256 ${sha} 的通过意见或需修改项。完成后请提供正式 Jira 评论链接或 ID；网页答复本身不作为批准。`},
+ }]}];
+ const node=await mountReview();
+ expect(node.textContent).toContain("提交评审并同步 Jira");
+ expect(node.textContent).not.toContain("答复并续传本机会话");
+ const button=[...node.querySelectorAll("button")].find(b=>b.textContent==="同步已有 Jira 结论")!;
+ flushSync(()=>button.click());
+ expect(mocks.answer).toHaveBeenCalledWith("company","flow",{taskId:"qa-task",digest,formalReview:{importExisting:true}});
 });

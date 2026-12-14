@@ -1,66 +1,21 @@
 import { uiText } from "@/i18n/interface";
-import { useMemo } from "react";
-import { NavLink, useLocation, useNavigate } from "@/lib/router";
-import {
-  House,
-  CircleCheck,
-  SquarePen,
-  Users,
-  Network,
-  Inbox,
-} from "lucide-react";
-import { useCompany } from "../context/CompanyContext";
-import { useDialogActions } from "../context/DialogContext";
+import { Link, useLocation } from "@/lib/router";
+import { CircleCheck, SquarePen, Eye, Network, Inbox } from "lucide-react";
 import { SIDEBAR_SCROLL_RESET_STATE } from "../lib/navigation-scroll";
 import { cn } from "../lib/utils";
-import { useInboxBadge } from "../hooks/useInboxBadge";
-import { Badge } from "@/components/ui/badge";
 
-interface MobileBottomNavProps {
-  visible: boolean;
-}
-
-interface MobileNavLinkItem {
-  type: "link";
-  to: string;
-  label: string;
-  icon: typeof House;
-  badge?: number;
-}
-
-interface MobileNavActionItem {
-  type: "action";
-  label: string;
-  icon: typeof SquarePen;
-  onClick: () => void;
-}
-
-type MobileNavItem = MobileNavLinkItem | MobileNavActionItem;
-
-export function MobileBottomNav({ visible }: MobileBottomNavProps) {
+export function MobileBottomNav({ visible }: { visible: boolean }) {
   const location = useLocation();
-  const navigate = useNavigate();
-  const { selectedCompanyId } = useCompany();
-  const { openNewIssue } = useDialogActions();
-  const inboxBadge = useInboxBadge(selectedCompanyId);
-
-  const items = useMemo<MobileNavItem[]>(
-    () => [
-      { type: "link", to: "/dashboard", label: uiText("Home"), icon: House },
-      { type: "link", to: "/issues", label: uiText("Tasks"), icon: CircleCheck },
-      { type: "link", to: "/jira-intake", label: "接入工单", icon: SquarePen },
-      { type: "link", to: "/seats", label: "席位", icon: Network },
-      {
-        type: "link",
-        to: "/inbox",
-        label: "待处理",
-        icon: Inbox,
-        badge: inboxBadge.inbox,
-      },
-    ],
-    [openNewIssue, inboxBadge.inbox],
-  );
-
+  const params = new URLSearchParams(location.search);
+  const mobileHome = /\/m\/?$/.test(location.pathname);
+  const following = params.get("tab") === "following";
+  const items = [
+    { to: "/m", label: "待我处理", icon: Inbox, active: mobileHome && !following },
+    { to: "/m?tab=following", label: "我的关注", icon: Eye, active: mobileHome && following },
+    { to: "/issues", label: uiText("Tasks"), icon: CircleCheck, active: /\/issues(?:\/|$)/.test(location.pathname) },
+    { to: "/jira-intake", label: "接入工单", icon: SquarePen, active: location.pathname.endsWith("/jira-intake") },
+    { to: "/seats", label: "席位", icon: Network, active: location.pathname.endsWith("/seats") },
+  ];
   return (
     <nav
       className={cn(
@@ -70,59 +25,17 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
       aria-label={uiText("Mobile navigation")}
     >
       <div className="grid h-16 grid-cols-5 px-1">
-        {items.map((item) => {
-          if (item.type === "action") {
-            const Icon = item.icon;
-            const active = /\/issues\/new(?:\/|$)/.test(location.pathname);
-            return (
-              <button
-                key={item.label}
-                type="button"
-                onClick={item.onClick}
-                className={cn(
-                  "relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-(length:--text-nano) font-medium transition-colors",
-                  active
-                    ? "text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <Icon className="h-(--sz-18px) w-(--sz-18px)" />
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          }
-
-          const Icon = item.icon;
-          return (
-            <NavLink
-              key={item.label}
-              to={item.to}
-              state={SIDEBAR_SCROLL_RESET_STATE}
-              className={({ isActive }) =>
-                cn(
-                  "relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-(length:--text-nano) font-medium transition-colors",
-                  isActive
-                    ? "text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )
-              }
-            >
-              {({ isActive }) => (
-                <>
-                  <span className="relative">
-                    <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", isActive && "stroke-(length:--sw-2_3)")} />
-                    {item.badge != null && item.badge > 0 && (
-                      <Badge variant="ghost" className="absolute -right-2 -top-2 bg-primary px-1.5 text-(length:--text-nano) leading-none text-primary-foreground">
-                        {item.badge > 99 ? "99+" : item.badge}
-                      </Badge>
-                    )}
-                  </span>
-                  <span className="truncate">{item.label}</span>
-                </>
-              )}
-            </NavLink>
-          );
-        })}
+        {items.map(({ to, label, icon: Icon, active }) => (
+          <Link key={to} to={to} state={SIDEBAR_SCROLL_RESET_STATE}
+            aria-current={active ? "page" : undefined}
+            className={cn(
+              "flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-(length:--text-nano) font-medium transition-colors",
+              active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
+            )}>
+            <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", active && "stroke-(length:--sw-2_3)")} />
+            <span className="truncate">{label}</span>
+          </Link>
+        ))}
       </div>
     </nav>
   );

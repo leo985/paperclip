@@ -576,6 +576,7 @@ describe("summarizeHeartbeatRunContextSnapshot", () => {
       issueId: "issue-1",
       taskId: "task-1",
       taskKey: "PAP-1",
+      deliveryWorkflowId: "4ac6d1b9-4462-46bf-a28c-05cd9c6de951",
       commentId: "comment-1",
       wakeCommentId: "comment-2",
       wakeReason: "retry_failed_run",
@@ -597,6 +598,7 @@ describe("summarizeHeartbeatRunContextSnapshot", () => {
       issueId: "issue-1",
       taskId: "task-1",
       taskKey: "PAP-1",
+      deliveryWorkflowId: "4ac6d1b9-4462-46bf-a28c-05cd9c6de951",
       commentId: "comment-1",
       wakeCommentId: "comment-2",
       wakeReason: "retry_failed_run",
@@ -608,6 +610,7 @@ describe("summarizeHeartbeatRunContextSnapshot", () => {
   it("returns null when no allowed fields are present", () => {
     expect(
       summarizeHeartbeatRunContextSnapshot({
+        deliveryWorkflowId: "invalid",
         paperclipWake: { comments: [{ body: "hello" }] },
       }),
     ).toBeNull();

@@ -46,7 +46,9 @@ export function isManagedConversationHttpRequest(url:string|undefined):boolean {
 }
 
 const SECRET_SENSITIVE_HTTP_PATHS = [
+  /^\/api\/dsp7-quick-enroll(?:\/|$)/,
   /^\/api\/chat-endpoints\/[^/]+\/setup(?:-secret)?(?:\/|$)/,
+  /^\/api\/companies\/[^/]+\/members\/[^/]+\/reset-password(?:\/|$)/,
 ];
 const SECRET_SENSITIVE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH"]);
 

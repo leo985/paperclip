@@ -1,10 +1,11 @@
 import { deliveryWorkflowApi } from "@/api/delivery-workflows";
 import { DeliveryWorkflowTaskLink } from "./DeliveryWorkflowTaskLink";
 import { useQuery } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import { deliveryRecordLabel, type DeliveryStageRecord, type Issue } from "@paperclipai/shared";
 import { analysisApi } from "@/api/analysis-executions";
 import { Link, useLocation } from "@/lib/router";
 import { readIssueDetailBreadcrumb } from "@/lib/issueDetailBreadcrumb";
+import { isAgentDeliveryTask } from "@/lib/issue-management";
 import { Dsp7ExecutionStatus } from "@/components/Dsp7ExecutionStatus";
 import { JiraRequirementPanel } from "@/components/JiraRequirementPanel";
 import { ManagedSessionPanel } from "@/components/ManagedSessionPanel";
@@ -24,15 +25,45 @@ const statuses: Record<string, string> = {
   cancelled: "已取消",
 };
 
+const deliveryStatuses: Partial<Record<DeliveryStageRecord["state"], string>> = {
+  pending: "等待前置交付",
+  queued: "等待席位领取",
+  waiting: "等待人工答复",
+  review: "等待交付核验",
+  done: "交付已核验",
+  interrupted: "执行已中断",
+};
+
 export function TaskExecutionDetail({ issue }: { issue: Issue }) {
   const location = useLocation();
+  const decisionId = new URLSearchParams(location.search).get("decisionId");
+  const compactExecution = isAgentDeliveryTask(issue);
   const delivery = useQuery({queryKey:["delivery-workflow-task",issue.companyId,issue.id],queryFn:()=>deliveryWorkflowApi.forTask(issue.companyId,issue.id),refetchInterval:5000,retry:false});
   const analysis = useQuery({
-    queryKey: ["task-analysis", issue.companyId, issue.id],
-    queryFn: () => analysisApi.forTask(issue.companyId, issue.id),
+    queryKey: ["task-analysis", issue.companyId, issue.id, decisionId],
+    queryFn: () => analysisApi.forTask(issue.companyId, issue.id, decisionId),
+    enabled: !compactExecution,
     retry: false,
     refetchInterval: 5000,
   });
+  if (compactExecution) {
+    const context = delivery.data;
+    const stage = context?.stage;
+    const assignedAction = context?.actions.find(action => action.kind !== "work");
+    const actionLabel = assignedAction?.actionLabel ??
+      (stage?.state === "waiting" && stage.question && !stage.question.answer ? "处理待答复" :
+        context?.canRecover ? "查看恢复条件" : undefined);
+    const status = stage?.recoveryStatus === "reconciliation_required" ? "旧运行结果待核验" :
+      stage ? deliveryStatuses[stage.state] : delivery.isError ? "交付状态读取失败" : undefined;
+    return <ManagedSessionPanel companyId={issue.companyId} taskId={issue.id} view="execution" execution={{
+      runId: stage?.runId,
+      label: stage ? deliveryRecordLabel(stage) : undefined,
+      status,
+      action: context && actionLabel ? <Button variant="outline" size="sm" asChild>
+        <Link to={assignedAction?.href ?? context.href}>{actionLabel}</Link>
+      </Button> : undefined,
+    }} />;
+  }
   if (analysis.isPending)
     return (
       <p role="status" className="text-sm">
@@ -69,7 +100,8 @@ export function TaskExecutionDetail({ issue }: { issue: Issue }) {
         });
     return (
       <AnalysisTaskDetail
-        key={issue.companyId + issue.id}
+        key={issue.companyId + issue.id + (decisionId ?? "")}
+        decisionId={decisionId}
         detail={analysis.data.analysis}
         listHref={listHref}
         platformDeliverables={<IssuePropertiesArtifactsTab issue={issue} />}

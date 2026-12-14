@@ -5,6 +5,7 @@ export const monthlyFilterKeys = ["mq", "mScope", "mOwner", "mAnalysisOwner", "m
 export const monthlyProgressViews = [
   ["all", "不限进度"], ["completed", "已完成"], ["in_progress", "进行中"], ["not_started", "未开始"], ["unknown", "待确认"],
 ] as const;
+export const monthlyProgressFilters = [...monthlyProgressViews, ["pending_split", "待拆分"]] as const;
 export type MonthlyProgress = Exclude<typeof monthlyProgressViews[number][0], "all">;
 /** Qingzhou demand progress, independent of platform execution and acceptance. */
 export function monthlyProgress(item: Item): MonthlyProgress {
@@ -14,6 +15,12 @@ export function monthlyProgress(item: Item): MonthlyProgress {
   if (/^(部分交付|进行中|处理中|需求分析中|分析中|分析完成待评审|待需求评审|待评审|评审中|需求评审通过|评审通过|待拆分|待排期|待设计|设计中|待开发|开发中|编码中|待测试|测试中|待验收|验收中|待上线|待发布|需求评审不通过|评审不通过|研发打回|需求打回|JIRA工单被打回|已挂起|挂起|in_progress|in progress|running|blocked|on hold)$/i.test(status)) return "in_progress";
   return "unknown";
 }
+export function matchesMonthlyProgress(item: Item, view: string | null) {
+  if (!view || view === "all") return true;
+  if (view === "pending_split") return item.sourceStatus.trim() === "待拆分";
+  return monthlyProgress(item) === view;
+}
+
 export const monthlyRiskViews = [
   ["all", "不限风险"], ["normal", "无上述风险"], ["past_plan", "计划已过待核实"], ["due_week", "本周到期"],
   ["missing_owner", "责任人缺失"], ["missing_date", "计划日期缺失"],
@@ -87,6 +94,7 @@ export function clearMonthlyFilters(params: URLSearchParams) {
 export function filterMonthlyEntries(items: Item[], params: URLSearchParams, now = new Date()) {
   params = normalizeMonthlyFilters(params);
   const statuses = monthlySelectedStatuses(params);
+  const progress = params.get("mProgress");
   const q = (params.get("mq") ?? "").trim().toLocaleLowerCase();
   return items.filter(item => {
     const owner = params.get("mOwner");
@@ -98,7 +106,7 @@ export function filterMonthlyEntries(items: Item[], params: URLSearchParams, now
       && (!owner || sourceFilterValue(item.owner) === owner)
       && (!analysisOwner || sourceFilterValue(item.analysisOwner ?? "") === analysisOwner)
       && (!statuses.length || statuses.includes(sourceFilterValue(item.sourceStatus)))
-      && (!params.get("mProgress") || params.get("mProgress") === "all" || monthlyProgress(item) === params.get("mProgress"))
+      && matchesMonthlyProgress(item, progress)
       && (sync !== "saved" || !!item.snapshotId) && (sync !== "unsynced" || !item.snapshotId)
       && (admission !== "pending" || (!item.chainAdmission?.ready && item.chainAdmission?.state !== "unconfigured"))
       && (!["verified", "unconfigured"].includes(admission ?? "") || monthlyAdmission(item) === admission)

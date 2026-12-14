@@ -1,0 +1,8 @@
+{
+  "name": "@example/delivery-build-report",
+  "version": "1.0.0",
+  "type": "module",
+  "peerDependencies": { "@paperclipai/plugin-sdk": "1.0.0" },
+  "files": ["manifest.mjs", "worker.mjs"],
+  "paperclipPlugin": { "manifest": "./manifest.mjs", "worker": "./worker.mjs" }
+}

@@ -23,7 +23,7 @@ function response(text: string): Row {
 }
 const text = (value: unknown): string => typeof value === "string" ? value.slice(0, 500) : "";
 export const isCancelledJiraDeliveryStatus = (status: string) => /作废|取消|^cancel(?:led|ed)$|^void(?:ed)?$/i.test(status.trim());
-const completeJiraStatuses = new Set(["已完成", "完成", "已关闭", "关闭", "已发版", "已发布", "已验收", "done", "closed", "resolved", "released", "accepted"]);
+const completeJiraStatuses = new Set(["已完成", "完成", "已关闭", "关闭", "已解决", "已发版", "已发布", "已验收", "done", "closed", "resolved", "released", "accepted"]);
 export const isCompletedJiraDeliveryStatus = (status: string) => completeJiraStatuses.has(status.trim().toLowerCase());
 function calendarDate(value: unknown): string | null {
   const day = text(value).slice(0, 10);

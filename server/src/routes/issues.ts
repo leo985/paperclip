@@ -1,5 +1,5 @@
 import { assertDeliveryTaskMutation, assertDeliveryTaskCheckout, assertNoDeliveryTaskLifecycle } from "../services/delivery-workflow-actions.js";
-import { personalTaskScope, type PersonalTaskScope } from "../services/task-access-scope.js";
+import { ownedTaskScope, personalTaskScope, type PersonalTaskScope } from "../services/task-access-scope.js";
 import { listIssueDeliveryStages } from "../services/issue-delivery-stages.js";
 import { dsp7SeatRoutes } from "./dsp7-seats.js";
 import { queuedInteractionId, readQueuedInteractionResponse, hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
@@ -2981,7 +2981,7 @@ class AutoApprovalIssueMissingError extends Error {
   }
 }
 
-function toCompactIssue(issue: any): CompactIssue {
+function toCompactIssue(issue: any, metadataOnly = false): CompactIssue {
   return {
     id: issue.id,
     companyId: issue.companyId,
@@ -3017,8 +3017,8 @@ function toCompactIssue(issue: any): CompactIssue {
     cancelledAt: issue.cancelledAt,
     createdAt: issue.createdAt,
     updatedAt: issue.updatedAt,
-    ...(issue.labelIds ? { labelIds: issue.labelIds } : {}),
-    ...(issue.labels ? { labels: issue.labels } : {}),
+    ...(!metadataOnly && issue.labelIds ? { labelIds: issue.labelIds } : {}),
+    ...(!metadataOnly && issue.labels ? { labels: issue.labels } : {}),
     ...(issue.blockedBy ? { blockedBy: issue.blockedBy } : {}),
     ...(issue.blockerAttention
       ? { blockerAttention: issue.blockerAttention }
@@ -7953,6 +7953,7 @@ export function issueRoutes(
     const sortDir = req.query.sortDir as string | undefined;
     const view = req.query.view as string | undefined;
     const compactView = view === "compact";
+    const metadataOnly = compactView && req.query.metadataOnly === "true";
     const hasPlanDocument = parseOptionalBooleanQuery(
       req.query.hasPlanDocument,
     );
@@ -8086,8 +8087,12 @@ export function issueRoutes(
     }
     const offset = parsedOffset ?? 0;
 
+    const accessScope = await personalTaskScope(db, req.actor, companyId);
+    const mine = req.query.managementScope === "mine" && req.actor.type === "board";
     const listFilters: IssueFilters = {
-      taskScope: await personalTaskScope(db, req.actor, companyId),
+      metadataOnly: metadataOnly || undefined,
+      managementView: compactView && (mine || req.query.managementScope === "company"),
+      taskScope: accessScope ?? (mine ? await ownedTaskScope(db, companyId, req.actor.userId ?? "") : undefined),
       attention: attention === "blocked" ? "blocked" : undefined,
       status: req.query.status as string | string[] | undefined,
       assigneeAgentId,
@@ -8154,6 +8159,19 @@ export function issueRoutes(
           : await filterIssuesForActor(req, rawResult);
         const issueIds = result.map((issue) => issue.id);
         if (compactView) {
+          if (metadataOnly) {
+            const deliveryStages = await listIssueDeliveryStages(db, companyId, issueIds);
+            const body = result.map(issue => toCompactIssue({
+              ...issue,
+              deliveryStages: deliveryStages.get(issue.id) ?? [],
+            }, true));
+            return {
+              kind: "compact",
+              body,
+              etag: compactIssueListEtag(body),
+              cacheControl: "private, must-revalidate",
+            };
+          }
           const [handoffStates, recoveryActionByIssue, deliveryStages] = await Promise.all([
             listSuccessfulRunHandoffStates(db, companyId, issueIds),
             recoveryActionsSvc.listActiveForIssues(companyId, issueIds),

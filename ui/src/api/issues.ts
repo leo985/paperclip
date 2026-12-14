@@ -98,6 +98,9 @@ export type IssueListFilters = {
   originId?: string;
   descendantOf?: string;
   createdFromIssueId?: string;
+  managementScope?: "mine" | "company";
+  metadataOnly?: boolean;
+  excludeRoutineExecutions?: boolean;
   includeRoutineExecutions?: boolean;
   includeBlockedBy?: boolean;
   includeBlockedInboxAttention?: boolean;
@@ -139,6 +142,8 @@ function issueListSearchParams(filters?: IssueListFilters) {
   if (filters?.originId) params.set("originId", filters.originId);
   if (filters?.descendantOf) params.set("descendantOf", filters.descendantOf);
   if (filters?.createdFromIssueId) params.set("createdFromIssueId", filters.createdFromIssueId);
+  if (filters?.managementScope) params.set("managementScope", filters.managementScope);
+  if (filters?.excludeRoutineExecutions) params.set("excludeRoutineExecutions", "true");
   if (filters?.includeRoutineExecutions)
     params.set("includeRoutineExecutions", "true");
   if (filters?.includeBlockedBy) params.set("includeBlockedBy", "true");
@@ -189,6 +194,7 @@ export const issuesApi = {
   ) => {
     const params = issueListSearchParams(filters);
     params.set("view", "compact");
+    if (filters?.metadataOnly) params.set("metadataOnly", "true");
     const path = `/companies/${companyId}/issues?${params.toString()}`;
     return options
       ? api.get<CompactIssue[]>(path, options)

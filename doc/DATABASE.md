@@ -548,6 +548,12 @@ in the target organization, enabled DingTalk source, active person and matching 
 
 交付链席位归属策略存于现有 `delivery_workflows.config` JSON：新流程保存 `seatAssignment: "jira_assignee"`，`workSeats` 保存按工单的显式席位选择，节点中的 `seatId` 固定实际席位。无需数据库迁移；旧流程缺少该标记时沿用原策略。
 
+### 分析发布后交付链启动状态（2026-12-13）
+
+`analysis_executions.publication.deliveryStart` 保存后台启动的待检查时间、等待原因或关联的交付链实例。调度器通过条件更新领取到期记录。分析交付版本摘要使用固定发布依据，不包含自动启动状态。现有 JSON 字段兼容旧发布记录，无数据库迁移。
+
+`delivery_workflow_templates.definition.analysisPublicationRepairGrant` 保存项目模板发布时授权使用的测试环境引用。启动后的实例沿用现有模板快照和返工授权 JSON。启动审计区分项目模板授权和实例授权。
+
 ### 分析轻舟回写（2026-11-10）
 
 迁移 `0303_flawless_stranger` 为 `analysis_executions` 增加可空 `qingzhou_writeback` JSONB，记录保存参数、状态、来源与版本摘要和回读核验时间；旧记录保持空值。冻结的 `delivery` JSON 可附带与 `analysis.md` 文件指纹匹配的正文，供自动保存与失败重试。成功不改写正式 `publication`。正文受分析任务原有组织和负责人访问控制；活动日志仅存版本与结果，不含正文或凭据。
@@ -582,3 +588,7 @@ in the target organization, enabled DingTalk source, active person and matching 
 ### 条目交付分支
 
 条目实例沿用公司、项目、条目编号唯一约束。现有配置 JSON 的 `entryScope` 保存 Jira 来源、按主单登记的范围摘要和快照、显式前置主单及启动请求授权。节点 JSON 保存分支阻塞、适用环境引用和实际启动授权人。范围调整重用现有任务，并在节点历史及活动记录保留变更和旧证据。无需新增数据库列。
+
+## 交付链验收前插件
+
+`delivery_extension_grants` 保存按组织、项目范围与插件贡献区分的授权修订及制品摘要。`delivery_extension_runs` 保存实例中每个绑定、被测对象、输入摘要与重检代次，兼作带租约的持久队列。运行 ID 也是对外幂等操作标识。状态迁移审计写入 `activity_log`。

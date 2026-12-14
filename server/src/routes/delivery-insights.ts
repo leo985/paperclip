@@ -13,6 +13,21 @@ const querySchema=z.object({period:z.enum(["day","week","month","quarter","year"
 function complete<T>(rows:T[],max=20000):T[]{if(rows.length>max)throw badRequest("统计数据超过当前查询上限，请缩小周期或项目范围；未返回部分统计");return rows;}
 export function deliveryInsightsRoutes(db:Db){
   const router=Router(),base="/companies/:companyId/delivery-insights";
+  // Share slots across all report requests on this router, leaving pool capacity for seat traffic.
+  const waitingReads: Array<() => void> = [];
+  let availableReads = 3;
+  async function read<T>(query: PromiseLike<T>): Promise<T> {
+    // Drizzle builders are lazy. Only await the query once it owns a slot.
+    if (availableReads > 0) availableReads--;
+    else await new Promise<void>(resolve => waitingReads.push(resolve));
+    try {
+      return await query;
+    } finally {
+      const next = waitingReads.shift();
+      if (next) next();
+      else availableReads++;
+    }
+  }
   function access(req:Request){const companyId=String(req.params.companyId);assertBoard(req);assertCompanyAccess(req,companyId);return companyId;}
   router.get(base,async(req,res)=>{
     const companyId=access(req),parsed=querySchema.safeParse(req.query);if(!parsed.success)throw badRequest("统计筛选参数无效");
@@ -20,35 +35,46 @@ export function deliveryInsightsRoutes(db:Db){
     const ownerId=ownOnly?req.actor.userId??"local-board":q.ownerId;
     if(ownOnly&&q.ownerId&&q.ownerId!==ownerId)throw forbidden("只能查看本人执行记录");
     if(q.projectId&&q.projectId!=="__none__"){
-      const [p]=await db.select({id:projects.id}).from(projects).where(and(eq(projects.companyId,companyId),eq(projects.id,q.projectId)));
+      const [p]=await read(db.select({id:projects.id}).from(projects).where(and(eq(projects.companyId,companyId),eq(projects.id,q.projectId))));
       if(!p)throw forbidden("项目不属于当前组织");
     }
-    const allSeats=complete(await db.select().from(agents).where(eq(agents.companyId,companyId)).limit(20001));
+    const [allSeats, facts, costs] = await Promise.all([
+      read(db.select().from(agents).where(eq(agents.companyId,companyId)).limit(20001)).then(rows => complete(rows)),
+      read(db.select().from(managedTaskFacts).where(and(eq(managedTaskFacts.companyId,companyId),eq(managedTaskFacts.simulated,false),gte(managedTaskFacts.at,new Date(from)),lt(managedTaskFacts.at,new Date(to)),lte(managedTaskFacts.at,new Date(now)),ownerId?eq(managedTaskFacts.ownerUserId,ownerId):undefined,q.seatId?eq(managedTaskFacts.seatId,q.seatId):undefined)).limit(20001)).then(rows => complete(rows)),
+      read(db.select().from(costEvents).where(and(eq(costEvents.companyId,companyId),gte(costEvents.occurredAt,new Date(from)),lt(costEvents.occurredAt,new Date(to)),lte(costEvents.occurredAt,new Date(now)))).limit(20001)).then(rows => complete(rows)),
+    ]);
     const registered=allSeats.filter(a=>a.adapterConfig.dsp7Seat&&a.adapterConfig.dsp7WebJiraIntake===true);
     const currentSeats=registered.filter(a=>!ownOnly||seatOwnerId(a.adapterConfig.dsp7Seat as Record<string,unknown>)===ownerId);
-    const current= currentSeats.length?complete(await db.select().from(issues).where(and(eq(issues.companyId,companyId),inArray(issues.assigneeAgentId,currentSeats.map(s=>s.id)),notInArray(issues.status,["done","cancelled"]))).orderBy(desc(issues.updatedAt)).limit(20001)):[];
-    const facts=complete(await db.select().from(managedTaskFacts).where(and(eq(managedTaskFacts.companyId,companyId),eq(managedTaskFacts.simulated,false),gte(managedTaskFacts.at,new Date(from)),lt(managedTaskFacts.at,new Date(to)),lte(managedTaskFacts.at,new Date(now)),ownerId?eq(managedTaskFacts.ownerUserId,ownerId):undefined,q.seatId?eq(managedTaskFacts.seatId,q.seatId):undefined)).limit(20001));
-    const costs=complete(await db.select().from(costEvents).where(and(eq(costEvents.companyId,companyId),gte(costEvents.occurredAt,new Date(from)),lt(costEvents.occurredAt,new Date(to)),lte(costEvents.occurredAt,new Date(now)))).limit(20001));
+    const current= currentSeats.length?complete(await read(db.select({id:issues.id}).from(issues).where(and(eq(issues.companyId,companyId),inArray(issues.assigneeAgentId,currentSeats.map(s=>s.id)),notInArray(issues.status,["done","cancelled"]))).orderBy(desc(issues.updatedAt)).limit(20001))):[];
     const costRunIds=[...new Set(costs.map(c=>c.heartbeatRunId).filter((v):v is string=>!!v))];
     const taskIds=[...new Set([...current.map(t=>t.id),...facts.map(f=>f.taskId)])];
-    const sessions=complete(await db.select().from(managedSessions).where(and(eq(managedSessions.companyId,companyId),eq(managedSessions.simulated,false),lte(managedSessions.startedAt,new Date(now)),ownerId?eq(managedSessions.ownerUserId,ownerId):undefined,q.seatId?eq(managedSessions.seatId,q.seatId):undefined,
-      or(isNull(managedSessions.endedAt),gte(managedSessions.endedAt,new Date(from)),taskIds.length?inArray(managedSessions.taskId,taskIds):undefined,costRunIds.length?inArray(managedSessions.runId,costRunIds):undefined))).orderBy(desc(managedSessions.startedAt)).limit(20001));
+    const sessions=complete(await read(db.select().from(managedSessions).where(and(eq(managedSessions.companyId,companyId),eq(managedSessions.simulated,false),lte(managedSessions.startedAt,new Date(now)),ownerId?eq(managedSessions.ownerUserId,ownerId):undefined,q.seatId?eq(managedSessions.seatId,q.seatId):undefined,
+      or(isNull(managedSessions.endedAt),gte(managedSessions.endedAt,new Date(from)),taskIds.length?inArray(managedSessions.taskId,taskIds):undefined,costRunIds.length?inArray(managedSessions.runId,costRunIds):undefined))).orderBy(desc(managedSessions.startedAt)).limit(20001)));
     const selectedTaskIds=[...new Set([...taskIds,...sessions.map(s=>s.taskId)])];
-    const tasks=selectedTaskIds.length?complete(await db.select().from(issues).where(and(eq(issues.companyId,companyId),inArray(issues.id,selectedTaskIds))).orderBy(desc(issues.updatedAt),desc(issues.id)).limit(20001)):[];
     const sessionIds=sessions.map(s=>s.id);
-    const bindings=sessionIds.length?complete(await db.select().from(managedBindings).where(and(eq(managedBindings.companyId,companyId),inArray(managedBindings.sessionId,sessionIds))).limit(20001)):[];
-    const runIds=[...new Set([...sessions.map(s=>s.runId),...bindings.map(b=>b.runId)])];
-    const permits=runIds.length?complete(await db.select().from(seatExecutionPermits).where(and(eq(seatExecutionPermits.companyId,companyId),inArray(seatExecutionPermits.runId,runIds))).limit(20001)):[];
-    const runs=runIds.length?complete(await db.select({id:heartbeatRuns.id,startedAt:heartbeatRuns.startedAt,createdAt:heartbeatRuns.createdAt,finishedAt:heartbeatRuns.finishedAt}).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId,companyId),inArray(heartbeatRuns.id,runIds))).limit(20001)):[];
-    // Metadata only: never read content manifests, private bodies or tool output.
-    const events=sessionIds.length?complete(await db.select({id:managedEvents.id,sessionId:managedEvents.sessionId,eventType:managedEvents.eventType,occurredAt:managedEvents.occurredAt,observedAt:managedEvents.observedAt,payload:managedEvents.payload}).from(managedEvents).where(and(eq(managedEvents.companyId,companyId),inArray(managedEvents.sessionId,sessionIds),inArray(managedEvents.eventType,["phase","execution"]),lte(managedEvents.occurredAt,new Date(now)))).orderBy(asc(managedEvents.occurredAt)).limit(200001),200000):[];
     const visibleSeatIds=[...new Set([...currentSeats.map(s=>s.id),...sessions.map(s=>s.seatId),...facts.map(f=>f.seatId)])];
     const seats=registered.filter(s=>visibleSeatIds.includes(s.id));
-    const samples=visibleSeatIds.length&&!q.projectId&&!q.domain?complete(await db.select().from(managedSeatSamples).where(and(eq(managedSeatSamples.companyId,companyId),inArray(managedSeatSamples.seatId,visibleSeatIds),gte(managedSeatSamples.through,new Date(from-90000)),lt(managedSeatSamples.at,new Date(Math.min(to,now))),ownerId?eq(managedSeatSamples.ownerUserId,ownerId):undefined)).orderBy(asc(managedSeatSamples.at)).limit(20001)):[];
-    const qualities=selectedTaskIds.length?complete(await db.select().from(managedQuality).where(and(eq(managedQuality.companyId,companyId),inArray(managedQuality.taskId,selectedTaskIds),ownerId?eq(managedQuality.ownerUserId,ownerId):undefined)).limit(20001)):[];
     const ownersIds=[...new Set([...seats.map(s=>seatOwnerId(s.adapterConfig.dsp7Seat as Record<string,unknown>)),...sessions.map(s=>s.ownerUserId),...facts.map(f=>f.ownerUserId)].filter((v):v is string=>!!v))].filter(id=>!ownOnly||id===ownerId);
-    const owners=ownersIds.length?await db.select({id:authUsers.id,name:authUsers.name}).from(authUsers).where(inArray(authUsers.id,ownersIds)):[];
-    const parents=selectedTaskIds.length?complete(await db.select({parentId:issues.parentId}).from(issues).where(and(eq(issues.companyId,companyId),inArray(issues.parentId,selectedTaskIds))).limit(20001)):[];
+    const eventFields = {id:managedEvents.id,sessionId:managedEvents.sessionId,eventType:managedEvents.eventType,occurredAt:managedEvents.occurredAt,observedAt:managedEvents.observedAt,payload:managedEvents.payload};
+    // Closed sessions before this period still contribute coverage and their latest phase.
+    const closedIds = sessions.filter(s => s.endedAt && s.endedAt.getTime() <= from).map(s => s.id);
+    const timelineIds = sessions.filter(s => !s.endedAt || s.endedAt.getTime() > from).map(s => s.id);
+    const [tasks, bindings, timeline, priorPhases, samples, qualities, owners, parents] = await Promise.all([
+      selectedTaskIds.length ? read(db.select().from(issues).where(and(eq(issues.companyId,companyId),inArray(issues.id,selectedTaskIds))).orderBy(desc(issues.updatedAt),desc(issues.id)).limit(20001)).then(rows => complete(rows)) : [],
+      sessionIds.length ? read(db.select().from(managedBindings).where(and(eq(managedBindings.companyId,companyId),inArray(managedBindings.sessionId,sessionIds))).limit(20001)).then(rows => complete(rows)) : [],
+      timelineIds.length ? read(db.select(eventFields).from(managedEvents).where(and(eq(managedEvents.companyId,companyId),inArray(managedEvents.sessionId,timelineIds),inArray(managedEvents.eventType,["phase","execution"]),lte(managedEvents.occurredAt,new Date(now)))).orderBy(asc(managedEvents.occurredAt)).limit(200001)) : [],
+      closedIds.length ? read(db.selectDistinctOn([managedEvents.sessionId],eventFields).from(managedEvents).where(and(eq(managedEvents.companyId,companyId),inArray(managedEvents.sessionId,closedIds),eq(managedEvents.eventType,"phase"),lte(managedEvents.occurredAt,new Date(now)))).orderBy(managedEvents.sessionId,desc(managedEvents.occurredAt),desc(managedEvents.id))) : [],
+      visibleSeatIds.length && !q.projectId && !q.domain ? read(db.select().from(managedSeatSamples).where(and(eq(managedSeatSamples.companyId,companyId),inArray(managedSeatSamples.seatId,visibleSeatIds),gte(managedSeatSamples.through,new Date(from-90000)),lt(managedSeatSamples.at,new Date(Math.min(to,now))),ownerId?eq(managedSeatSamples.ownerUserId,ownerId):undefined)).orderBy(asc(managedSeatSamples.at)).limit(20001)).then(rows => complete(rows)) : [],
+      selectedTaskIds.length ? read(db.select().from(managedQuality).where(and(eq(managedQuality.companyId,companyId),inArray(managedQuality.taskId,selectedTaskIds),ownerId?eq(managedQuality.ownerUserId,ownerId):undefined)).limit(20001)).then(rows => complete(rows)) : [],
+      ownersIds.length ? read(db.select({id:authUsers.id,name:authUsers.name}).from(authUsers).where(inArray(authUsers.id,ownersIds))) : [],
+      selectedTaskIds.length ? read(db.select({parentId:issues.parentId}).from(issues).where(and(eq(issues.companyId,companyId),inArray(issues.parentId,selectedTaskIds))).limit(20001)).then(rows => complete(rows)) : [],
+    ]);
+    const events = complete([...timeline,...priorPhases],200000);
+    const runIds=[...new Set([...sessions.map(s=>s.runId),...bindings.map(b=>b.runId)])];
+    const [permits, runs] = await Promise.all([
+      runIds.length ? read(db.select().from(seatExecutionPermits).where(and(eq(seatExecutionPermits.companyId,companyId),inArray(seatExecutionPermits.runId,runIds))).limit(20001)).then(rows => complete(rows)) : [],
+      runIds.length ? read(db.select({id:heartbeatRuns.id,startedAt:heartbeatRuns.startedAt,createdAt:heartbeatRuns.createdAt,finishedAt:heartbeatRuns.finishedAt}).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId,companyId),inArray(heartbeatRuns.id,runIds))).limit(20001)).then(rows => complete(rows)) : [],
+    ]);
     const input:InsightsInput={tasks,seats,sessions,events,facts,qualities,costs,permits,bindings,samples,owners,runs,parentIds:[...new Set(parents.map(p=>p.parentId!))]};
     const report=buildDeliveryInsights(input,{...q,from,to,now,ownerId});
     res.setHeader("Cache-Control","no-store");res.json(report);

@@ -48,6 +48,12 @@ import type {
   SuggestTasksInteraction,
 } from "@paperclipai/shared";
 
+import {
+  DELIVERY_EXTENSION_CAPABILITIES,
+  deliveryExtensionInvocationSchema,
+  parseDeliveryExtensionResult,
+} from "@paperclipai/shared";
+
 import type { PaperclipPlugin } from "./define-plugin.js";
 import type {
   PluginApiRequestInput,
@@ -1607,6 +1613,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "handleApiRequest":
         return handleApiRequest(params as PluginApiRequestInput);
 
+      case "evaluateDeliveryExtension":
+        return handleDeliveryExtension(params);
+
       case "getData":
         return handleGetData(params as GetDataParams);
 
@@ -1717,6 +1726,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     currentConfig = params.config;
     databaseNamespace = params.databaseNamespace ?? null;
 
+    if (manifest.deliveryExtensions?.length && !plugin.definition.onEvaluateDeliveryExtension) {
+      throw new Error("Declared delivery extensions require onEvaluateDeliveryExtension");
+    }
+
     // Call the plugin's setup function
     await plugin.definition.setup(ctx);
 
@@ -1729,6 +1742,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onHealth) supportedMethods.push("health");
     if (plugin.definition.onShutdown) supportedMethods.push("shutdown");
     if (plugin.definition.onApiRequest) supportedMethods.push("handleApiRequest");
+    if (manifest.deliveryExtensions?.length) supportedMethods.push("evaluateDeliveryExtension");
     if (plugin.definition.onDetectExternalObjects) supportedMethods.push("detectExternalObjects");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
@@ -1909,6 +1923,39 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       );
     }
     return plugin.definition.onApiRequest(params);
+  }
+
+  async function handleDeliveryExtension(params: unknown): Promise<unknown> {
+    const parsed = deliveryExtensionInvocationSchema.safeParse(params);
+    if (!parsed.success) {
+      throw Object.assign(new Error("Invalid delivery extension invocation"), {
+        code: JSONRPC_ERROR_CODES.INVALID_PARAMS,
+      });
+    }
+    const input = parsed.data;
+    if (invocationContextStorage.getStore()?.scope.companyId !== input.companyId) {
+      throw Object.assign(new Error("Delivery extension invocation is outside the host company scope"), {
+        code: PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED,
+      });
+    }
+    const declaration = manifest?.deliveryExtensions?.find((item) =>
+      item.key === input.contributionKey && item.kind === input.kind,
+    );
+    if (!initialized || !declaration || !manifest?.capabilities.includes(DELIVERY_EXTENSION_CAPABILITIES[input.kind])) {
+      throw Object.assign(new Error("Delivery extension is not declared with the required capability"), {
+        code: PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED,
+      });
+    }
+    const evaluate = plugin.definition.onEvaluateDeliveryExtension;
+    if (!evaluate) {
+      throw Object.assign(new Error("Delivery extension handler is unavailable"), {
+        code: PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED,
+      });
+    }
+    if (Date.parse(input.deadlineAt) <= Date.now()) {
+      throw new Error("Delivery extension invocation deadline expired");
+    }
+    return parseDeliveryExtensionResult(input, await evaluate.call(plugin.definition, structuredClone(input)));
   }
 
   async function handleGetData(params: GetDataParams): Promise<unknown> {

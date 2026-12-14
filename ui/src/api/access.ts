@@ -126,6 +126,7 @@ export type CompanyMember = {
   updatedAt: string;
   user: { id: string; email: string | null; name: string | null; image: string | null } | null;
   grants: CompanyMemberGrant[];
+  canResetPassword?: boolean;
   removal?: {
     canArchive: boolean;
     reason: string | null;
@@ -318,6 +319,11 @@ export const accessApi = {
 
   listMembers: (companyId: string) =>
     api.get<CompanyMembersResponse>(`/companies/${companyId}/members`),
+
+  resetMemberPassword: (companyId: string, memberId: string, password: string) =>
+    api.post<{ ok: true }>(`/companies/${companyId}/members/${memberId}/reset-password`, {
+      credentials: { password },
+    }),
 
   listUserDirectory: (companyId: string) =>
     api.get<CompanyUserDirectoryResponse>(`/companies/${companyId}/user-directory`),
