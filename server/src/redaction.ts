@@ -909,6 +909,12 @@ export function sanitizeRecord(
       redacted[key] = REDACTED_EVENT_VALUE;
       continue;
     }
+    // This is the only SDK version accepted by DeepSeek seat registration.
+    // Preserve its public metadata despite the dotted JWT-like shape.
+    if (key === "sdkVersion" && value === "0.2.3a3") {
+      redacted[key] = value;
+      continue;
+    }
     // Interpret a validated schema field before applying generic value-shape
     // heuristics. The exemption is deliberately closed to this one PRP v1
     // discriminator; the same dotted string in any other field is redacted.

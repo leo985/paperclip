@@ -172,12 +172,15 @@ def verify_intake_runtime(b):
         return verify_runtime(b)
     except RefreshableRuntimeDrift:
         pass
+    transient={key:b.cfg[key] for key in ('_platform_dispatches','_dispatch_rule') if key in b.cfg}
     try:
         auto_refresh_runtime(b)
     except RuntimeRefreshDeferred as error:
         if error.reason=='busy':
             raise JiraIntakeDeferred('席位忙，空闲后重新核验登记') from error
         raise
+    finally:
+        b.cfg.update(transient)
     return verify_runtime(b)
 
 

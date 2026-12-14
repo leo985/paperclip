@@ -67,10 +67,14 @@ class DispatchFailureTest(unittest.TestCase):
 
 class IntakeDriftTest(unittest.TestCase):
     def test_busy_defers_and_eligible_refresh_requires_reverification(self):
-        b = Mock()
-        with patch('seats.verify_runtime', side_effect=[seats.RefreshableRuntimeDrift('drift'), 'verified']), patch('seats.auto_refresh_runtime') as refresh:
+        def reload_config(bridge):
+            bridge.cfg = {}
+
+        b = Mock(cfg={'_platform_dispatches': {'task': 'authorization'}})
+        with patch('seats.verify_runtime', side_effect=[seats.RefreshableRuntimeDrift('drift'), 'verified']), patch('seats.auto_refresh_runtime', side_effect=reload_config) as refresh:
             self.assertEqual(seats.verify_intake_runtime(b), 'verified')
             refresh.assert_called_once_with(b)
+            self.assertEqual(b.cfg['_platform_dispatches'], {'task': 'authorization'})
         with patch('seats.verify_runtime', side_effect=seats.RefreshableRuntimeDrift('drift')), patch('seats.auto_refresh_runtime', side_effect=seats.RuntimeRefreshDeferred('busy')):
             with self.assertRaises(JiraIntakeDeferred):
                 seats.verify_intake_runtime(b)

@@ -744,3 +744,25 @@ DSP 项目启用「复用轻舟设计评审单」后，系统设计完成即将�
 选择独立双评审时，每张设计工作单同时绑定技术设计评审和需求符合性评审。符合性评审使用同一主单下独立的设计评审子单，标题以「【需求符合性评审】」开头，或使用「设计需求符合性评审」类型。Jira 经办人与指定席位的统计账号一致。指定席位须上报 requirements-coverage-v1 并在同一需求分析 Harness 登记 requirements-review 技能（更新工程后执行 harness capability check）。分析阶段须提供当前正式发布版本的原始诉求、需求清单和分析正文。评审报告 requirements-coverage.json 逐条核对验收条件、被审工作单和设计章节。两项评审通过后才进入编码，设计修改后重新评审。
 
 受管会话的终端采集按连续完整行合并，每块目标 16 KiB。长行单独处理，运行中的半行留到后续采集，原始终端日志保留在席位本机。上传优先发送对话、阶段等非终端事件，每批也为终端补传保留位置。已入队的历史事件沿用原有序号和回执。上传请求失败时，可在该运行的 collection-status.json 查看 uploadFailure 中的接口、批量大小、耗时、错误类型和可用的 HTTP 状态码。
+
+### 接入 DeepSeek Harness 席位
+
+在「席位 → 接入我的电脑」选择 DeepSeek Harness 和负责人，在目标电脑运行生成的命令。安装器准备席位专用 Python 虚拟环境，提示输入 API Key 并保存到席位私有目录。可通过 `DSH_MODEL` 指定模型（默认 `deepseek-v4-flash`），通过 `DEEPSEEK_BASE_URL` 指定支持 Anthropic Messages 的模型端点，或通过 `PAPERCLIP_DEEPSEEK_PYTHON` 指定已安装对应 SDK 的解释器绝对路径。
+
+同一台电脑可在同一组织登记一个 Claude 席位和一个 DeepSeek 席位。DeepSeek 使用独立的配置目录、登录服务、CLI 入口和席位凭据。安装器会输出当前席位的命令名。既有邀请和默认接入选项使用 Claude。DeepSeek 任务由登记的设备领取，服务端签发执行许可，客户端回传用量检查点和终态结果。工具授权在席位终端确认，分析和交付中的业务决策通过对应工作流处理。
+
+#### 独立运行 SDK 探针
+
+使用独立的 Python 虚拟环境安装 `deepseek-harness-sdk==0.2.3a3`。通过当前终端的环境提供 `DEEPSEEK_API_KEY`。自建端点通过 `DEEPSEEK_BASE_URL` 配置，该版本使用 Anthropic Messages 协议请求 `/v1/messages`。在仓库根目录运行以下命令。
+
+```sh
+python integrations/dsp7-bridge/probe_deepseek_harness.py --model deepseek-v4-flash
+```
+
+探针在临时工作区执行一条固定提示词，输出结束原因、回复校验和 SDK 已提交消息事件中的用量。运行结束后清理临时会话。通过条件为完成提示词、收到预期回复并观察到有效用量；报告仅用于验证 SDK 数据链路。
+
+安装 SDK 后可用以下命令运行回环测试。测试启动真实 SDK 运行时，由本地 HTTP 服务返回固定的流式响应。
+
+```sh
+python -m unittest discover -s integrations/dsp7-bridge/tests -p test_probe_deepseek_harness.py
+```
