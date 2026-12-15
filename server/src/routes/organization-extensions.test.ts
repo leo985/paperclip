@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq, inArray } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, companies, companyMemberships, companySkills, companySkillVersions, connectionGrantMembers, connectionGrants, createDb, deliveryExtensionGrants, deliveryWorkflowTemplates, pluginCompanySettings,
   environments, instanceSettings, plugins, projects, toolApplications, toolConnections, type Db,
@@ -33,7 +33,13 @@ describe.skipIf(!support.supported)("organization extension directory", () => {
   const pluginEnvironment = randomUUID();
   const unlinkedEnvironment = randomUUID();
   const agentId = randomUUID();
+  const secondSeatId = randomUUID();
   const harnessId = agentId + ":" + "a".repeat(64);
+  const qaCapability = {
+    kind: "qa", roles: ["functional-test"], repository: "git.example.test/PRIVATE_HARNESS_GROUP/qa-harness",
+    profile: "default", protocolVersion: 1, root: "/PRIVATE_HARNESS_ROOT",
+    commit: "a".repeat(40), manifestDigest: "b".repeat(64), executionReady: false,
+  };
   const pluginKey = "example.build-report";
   const digest = "sha256:" + "a".repeat(64);
   const base = `/companies/${companyId}/extensions`;
@@ -148,8 +154,7 @@ describe.skipIf(!support.supported)("organization extension directory", () => {
         dsp7WebJiraIntake: true, dsp7Seat: { ownerUserId: "extension-user-member" },
         dsp7JiraDispatch: { enabled: true, projectId: projectA },
         dsp7HarnessCapabilities: { version: 1, revision: 1, routing: { qa: "a".repeat(64) }, items: [
-          { id: "a".repeat(64), kind: "qa", roles: ["functional-test"], root: "/PRIVATE_HARNESS_ROOT",
-            repository: "PRIVATE_HARNESS_REPOSITORY", executionReady: false },
+          { ...qaCapability, id: "a".repeat(64) },
         ] },
       },
     });
@@ -157,10 +162,33 @@ describe.skipIf(!support.supported)("organization extension directory", () => {
 
   afterAll(async () => { await running?.cleanup(); });
 
+  it("keeps directory read queries constant as the organization adds agents", async () => {
+    const member = request(app("member"));
+    const select = vi.spyOn(db, "select");
+    const extraAgents = Array.from({ length: 40 }, (_, index) => ({
+      id: randomUUID(), companyId, name: `Runtime ${index}`, adapterType: "process" as const,
+    }));
+    try {
+      await member.get(base).expect(200);
+      const baselineQueries = select.mock.calls.length;
+      await db.insert(agents).values(extraAgents);
+      select.mockClear();
+      await member.get(base).expect(200);
+      expect(select.mock.calls.length).toBe(baselineQueries);
+      const detail = await member.get(base + "/adapter/process").expect(200);
+      expect(detail.body.item.resource).toMatchObject({ agentCount: 41 });
+      expect(detail.body.sources).toEqual({ adapter: "ok" });
+    } finally {
+      select.mockRestore();
+      await db.delete(agents).where(inArray(agents.id, extraAgents.map(row => row.id)));
+    }
+  });
+
   it("groups contributions and distinguishes a project revocation from inherited authorization", async () => {
     const admin = request(app("admin"));
     const listing = await admin.get(base).query({ q: "build", purpose: "deliveryCheck" }).expect(200);
     expect(listing.body.items).toEqual([expect.objectContaining({ id: pluginKey, contributionCount: 4 })]);
+    expect(listing.body.sources).toEqual({ plugin: "ok", delivery: "ok" });
     expect(listing.body.items[0]).not.toHaveProperty("contributions");
     const url = base + "/plugin/" + pluginKey;
     const a = await admin.get(url).query({ projectId: projectA }).expect(200);
@@ -252,13 +280,63 @@ describe.skipIf(!support.supported)("organization extension directory", () => {
     const harness = await member.get(base + "/harness/" + harnessId).query({ projectId: projectA }).expect(200);
     expect(harness.body.item).toMatchObject({
       scope: "project", runtimeState: "registered",
-      resource: { kind: "harness", roles: ["functional-test"], selectedForRouting: true },
-      actions: [{ target: "seat", seatId: agentId }],
+      resource: { kind: "harness", registrations: [{ seatId: agentId, projectName: "A", roles: ["functional-test"], selectedForRouting: true }] },
     });
     expect(harness.text).not.toMatch(/PRIVATE_HARNESS/);
     await member.get(base + "/harness/" + harnessId).query({ projectId: projectB }).expect(404);
     await request(app("viewer")).get(base + "/harness/" + harnessId).expect(404);
     await request(app("admin")).get(base + "/harness/" + harnessId).expect(200);
+  });
+
+  it("groups a shared Harness across seats while preserving versions, project scope, and old links", async () => {
+    await db.insert(agents).values({
+      id: secondSeatId, companyId, name: "Second QA seat", adapterType: "deepseek_seat",
+      adapterConfig: {
+        dsp7WebJiraIntake: true, dsp7Seat: { ownerUserId: "extension-user-admin" },
+        dsp7HarnessCapabilities: { version: 1, revision: 1, routing: { qa: "b".repeat(64) }, items: [
+          { ...qaCapability, id: "b".repeat(64), root: "C:\\PRIVATE_HARNESS_ROOT", commit: "c".repeat(40) },
+          { ...qaCapability, id: "c".repeat(64), profile: "nightly", roles: ["test-cases"] },
+        ] },
+      },
+    });
+    const admin = request(app("admin"));
+    const list = await admin.get(base).query({ kind: "harness" }).expect(200);
+    const [shared, nightly] = list.body.items;
+    expect(list.body.items).toHaveLength(2);
+    expect(shared).toMatchObject({ name: "质量验证 · qa-harness · default", seatCount: 2, scope: "mixed" });
+    expect(nightly).toMatchObject({ name: "质量验证 · qa-harness · nightly", seatCount: 1 });
+    expect(shared).not.toHaveProperty("resource");
+    const detailPath = `${base}/harness/${shared.id}`;
+    const detail = await admin.get(detailPath).expect(200);
+    expect(detail.body.item.resource.registrations).toEqual([
+      expect.objectContaining({ seatId: agentId, commit: "a".repeat(12), projectName: "A" }),
+      expect.objectContaining({ seatId: secondSeatId, commit: "c".repeat(12), scope: "organization" }),
+    ]);
+    expect(detail.text).not.toMatch(/PRIVATE_HARNESS|git\.example\.test/);
+    const legacy = await admin.get(`${base}/harness/${harnessId}`).expect(200);
+    expect(legacy.body.item.id).toBe(shared.id);
+    const scoped = await admin.get(detailPath).query({ projectId: projectB }).expect(200);
+    expect(scoped.body.item.seatCount).toBe(1);
+    expect(scoped.body.item.resource.registrations[0].seatId).toBe(secondSeatId);
+    const member = request(app("member"));
+    const memberDetail = await member.get(detailPath).expect(200);
+    expect(memberDetail.body.item.seatCount).toBe(1);
+    expect(memberDetail.text).not.toContain("Second QA seat");
+    const viewer = request(app("viewer"));
+    const viewerList = await viewer.get(base).query({ kind: "harness", q: "functional-test" }).expect(200);
+    expect(viewerList.body.items).toEqual([expect.objectContaining({ id: shared.id, seatCount: 0, scope: "mixed" })]);
+    const viewerDetail = await viewer.get(detailPath).query({ projectId: projectB }).expect(200);
+    expect(viewerDetail.body.item).toMatchObject({
+      seatCount: 0, scope: "organization", resource: { roles: ["functional-test"], registrations: [] }, actions: [],
+    });
+    expect(viewerDetail.text).not.toMatch(/QA seat|aaaaaaaaaaaa|cccccccccccc|test-cases/);
+    await viewer.get(`${base}/harness/${nightly.id}`).expect(404);
+    await viewer.get(`${base}/harness/${harnessId}`).expect(404);
+    await viewer.get(detailPath).query({ projectId: foreignProject }).expect(404);
+    await request(app("viewer", otherCompany)).get(`/companies/${otherCompany}/extensions/harness/${shared.id}`).expect(404);
+    await member.get(`${base}/harness/${secondSeatId}:${"b".repeat(64)}`).expect(404);
+    const hiddenSearch = await member.get(base).query({ kind: "harness", q: "Second QA seat" }).expect(200);
+    expect(hiddenSearch.body.items).toEqual([]);
   });
 
 });

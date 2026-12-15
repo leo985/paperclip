@@ -7,11 +7,13 @@ import {
   organizationExtensionKinds,
   organizationExtensionListSchema,
   organizationExtensionScopeSchema,
+  type OrganizationExtensionKind,
+  type OrganizationExtensionSources,
   type OrganizationExtensionSummary,
 } from "@paperclipai/shared";
 import { badRequest, HttpError, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { accessService } from "../services/access.js";
+import { authorizationService } from "../services/authorization.js";
 import { readOrganizationExtensionResources } from "../services/organization-extension-resources.js";
 import { organizationExtensions } from "../services/organization-extensions.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
@@ -24,15 +26,21 @@ function sortKey(item: OrganizationExtensionSummary) {
 
 export function organizationExtensionRoutes(db: Db) {
   const router = Router();
-  const access = accessService(db);
   const base = "/companies/:companyId/extensions";
 
-  async function read(req: Request, projectId?: string) {
+  async function read(req: Request, scope: {
+    projectId?: string;
+    kind?: OrganizationExtensionKind;
+    detail?: boolean;
+  }) {
     assertAuthenticated(req);
     assertBoard(req);
     const companyId = String(req.params.companyId);
     if (!isUuidLike(companyId)) throw badRequest("组织标识无效");
     assertCompanyAccess(req, companyId);
+    const { projectId, kind, detail } = scope;
+    if (detail && !kind) throw notFound("扩展不存在");
+    const access = authorizationService(db, { requestScoped: true });
     if (projectId) {
       const [project] = await db.select({ id: projects.id }).from(projects).where(and(
         eq(projects.companyId, companyId), eq(projects.id, projectId), isNull(projects.archivedAt),
@@ -43,7 +51,8 @@ export function organizationExtensionRoutes(db: Db) {
       })).allowed) throw notFound("项目不存在");
     }
     const instanceAdmin = req.actor.isInstanceAdmin || req.actor.source === "local_implicit";
-    const [pluginResult, resources] = await Promise.all([organizationExtensions(db, {
+    const readPlugins = !kind || kind === "plugin" || (detail && (kind === "environment" || kind === "connection"));
+    const [pluginResult, resources] = await Promise.all([readPlugins ? organizationExtensions(db, {
       companyId, projectId,
       canManageTemplates: isSeatManager(req, companyId),
       canManagePlugins: instanceAdmin && !getHiddenSettings().has("instance.plugins"),
@@ -53,20 +62,24 @@ export function organizationExtensionRoutes(db: Db) {
     }).catch((err: unknown) => {
       logger.warn({ err, companyId, projectId }, "organization extension directory unavailable");
       return null;
-    }), readOrganizationExtensionResources(db, req, companyId, projectId)]);
+    }) : null, readOrganizationExtensionResources(db, req, { companyId, projectId, kind, access })]);
     const pluginItems = pluginResult?.items ?? [];
-    const visiblePluginKeys = new Set(pluginItems.map(item => item.id));
-    for (const item of resources.items) {
-      item.actions = item.actions.filter(action =>
-        action.target !== "extensionPlugin" || visiblePluginKeys.has(action.pluginKey));
+    if (detail && (kind === "environment" || kind === "connection")) {
+      const visiblePluginKeys = new Set(pluginItems.map(item => item.id));
+      for (const item of resources.items) {
+        item.actions = item.actions.filter(action =>
+          action.target !== "extensionPlugin" || visiblePluginKeys.has(action.pluginKey));
+      }
+    }
+    const sources: OrganizationExtensionSources = { ...resources.sources };
+    if (readPlugins) {
+      sources.delivery = pluginResult?.sources.delivery ?? "unavailable";
+      sources.plugin = pluginResult ? "ok" : "unavailable";
     }
     return {
-      items: [...pluginItems, ...resources.items],
-      sources: {
-        delivery: pluginResult?.sources.delivery ?? "unavailable",
-        plugin: pluginResult ? "ok" as const : "unavailable" as const,
-        ...resources.sources,
-      },
+      items: kind && kind !== "plugin" ? resources.items : [...pluginItems, ...resources.items],
+      harnessAliases: resources.harnessAliases,
+      sources,
     };
   }
 
@@ -77,7 +90,9 @@ export function organizationExtensionRoutes(db: Db) {
     const context = createHash("sha256").update(JSON.stringify([
       req.params.companyId, req.actor.userId, filters,
     ])).digest("base64url");
-    const { items, sources } = await read(req, filters.projectId);
+    const { items, sources } = await read(req, {
+      projectId: filters.projectId, kind: filters.kind ?? (filters.purpose ? "plugin" : undefined),
+    });
     let after = "";
     if (cursor) {
       const [scope, encoded, extra] = cursor.split(".");
@@ -96,7 +111,10 @@ export function organizationExtensionRoutes(db: Db) {
       return !term || [item.name, item.description, item.id, ...item.contributions.flatMap(c => [c.name, c.key]),
         ...(item.resource?.kind === "connection" ? [item.resource.application, item.resource.transport] : []),
         ...(item.resource?.kind === "environment" ? [item.resource.driver] : []),
-        ...(item.resource?.kind === "harness" ? item.resource.roles : [])]
+        ...(item.resource?.kind === "harness" ? [
+          ...(item.resource.roles ?? []),
+          ...item.resource.registrations.flatMap(row => [row.seatName, row.adapterType, row.projectName, ...row.roles]),
+        ] : [])]
         .some(value => value?.normalize("NFKC").toLowerCase().includes(term));
     }).map(item => ({ key: sortKey(item), item }))
       .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
@@ -120,9 +138,11 @@ export function organizationExtensionRoutes(db: Db) {
   router.get(base + "/:kind/:id", async (req, res) => {
     const parsed = organizationExtensionScopeSchema.safeParse(req.query);
     if (!parsed.success) throw badRequest("项目参数无效");
-    const { items, sources } = await read(req, parsed.data.projectId);
     const kind = organizationExtensionKinds.find(value => value === req.params.kind);
-    const item = items.find(row => row.kind === kind && row.id === req.params.id);
+    const { items, sources, harnessAliases } = await read(req, { projectId: parsed.data.projectId, kind, detail: true });
+    const requestedId = String(req.params.id);
+    const id = kind === "harness" ? harnessAliases.get(requestedId) ?? requestedId : requestedId;
+    const item = items.find(row => row.kind === kind && row.id === id);
     if (!item && kind && sources[kind] === "unavailable") throw new HttpError(503, "此类扩展暂时无法读取");
     if (!item) throw notFound("扩展不存在");
     res.setHeader("Cache-Control", "no-store");

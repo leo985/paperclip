@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   organizationExtensionKinds, organizationExtensionPurposes, organizationExtensionStates,
@@ -12,6 +12,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { organizationExtensionsApi } from "@/api/organization-extensions";
 import { projectsApi } from "@/api/projects";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
+import { findUIAdapter } from "@/adapters/registry";
 import { skillRoute } from "@/lib/company-skill-routes";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
@@ -27,7 +28,7 @@ const kindLabels = {
   plugin: "系统插件", skill: "Skill", connection: "Apps / MCP", adapter: "Adapter", environment: "执行环境", harness: "Harness",
 };
 const sourceLabels = { ...kindLabels, delivery: "交付配置" };
-const scopeLabels = { organization: "组织通用", personal: "个人使用", project: "项目范围" };
+const scopeLabels = { organization: "组织通用", personal: "个人使用", project: "项目范围", mixed: "多种范围" };
 const transportLabels = { mcp_remote: "远程 MCP", local_stdio: "本地 MCP", rest_api: "REST API", chat_sdk: "消息通道", runtime_auth: "运行认证" };
 const healthLabels = {
   unknown: "未知", healthy: "正常", degraded: "降级", failed: "失败",
@@ -90,19 +91,37 @@ function DirectoryLink({ to, children }: { to: string; children: string }) {
 }
 
 function ResourceDetails({ resource }: { resource: OrganizationExtensionResource }) {
-  const labels = { analysis: "需求分析", development: "研发", qa: "质量验证" };
+  if (resource.kind === "harness") {
+    return <section className="grid gap-3">
+      {!!resource.roles?.length && <p className="text-sm">能力角色 · {resource.roles.map(role => roleLabels[role]).join("、")}</p>}
+      <h2 className="font-semibold">席位登记</h2>
+      <p className="text-sm text-muted-foreground">执行就绪由派单时核验。</p>
+      {resource.registrations.length ? <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+        {resource.registrations.map(row => <li key={row.id} className="grid gap-3 p-4 sm:grid-cols-2">
+          <div className="grid gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="break-words font-medium">{row.seatName}</h3>
+              <Badge variant="secondary">{findUIAdapter(row.adapterType)?.label ?? getAdapterDisplay(row.adapterType).label}</Badge>
+              <Badge variant="outline">{row.selectedForRouting ? "路由已选用" : "路由未选用"}</Badge>
+            </div>
+            <p className="text-sm text-muted-foreground">{row.projectName ?? scopeLabels[row.scope]}</p>
+            <p className="text-sm">{row.roles.map(role => roleLabels[role]).join("、")}</p>
+          </div>
+          <div className="flex flex-wrap items-start gap-2 sm:justify-end">
+            {row.commit && <Badge variant="outline">提交 <code className="font-mono">{row.commit}</code></Badge>}
+            {row.manifestDigest && <Badge variant="outline">内容摘要 <code className="font-mono">{row.manifestDigest}</code></Badge>}
+            <ActionLink action={{ target: "seat", seatId: row.seatId }} />
+          </div>
+        </li>)}
+      </ul> : <p className="text-sm text-muted-foreground">当前账号没有可查看的席位登记。</p>}
+    </section>;
+  }
   const groups: [string, string][] = (() => {
     switch (resource.kind) {
       case "skill": return [["来源", resource.source === "catalog" ? "平台技能目录" : "组织技能"]];
       case "connection": return [["所属应用", resource.application], ["接入方式", transportLabels[resource.transport]], ["最近登记的健康状态", healthLabels[resource.health]]];
       case "adapter": return [["适配器类型", resource.adapterType], ["可见 Agent", String(resource.agentCount)]];
       case "environment": return [["驱动", driverLabels[resource.driver] ?? resource.driver], ["关联的可见 Agent", String(resource.agentCount)]];
-      case "harness": return [
-        ["席位", resource.seatName], ["能力领域", labels[resource.domain]],
-        ["登记角色", resource.roles.map(role => roleLabels[role] ?? role).join("、")],
-        ["席位路由", resource.selectedForRouting ? "已选用" : "未选用"],
-        ["执行就绪", "由派单时核验"],
-      ];
     }
   })();
   return <dl className="grid gap-3 rounded-lg border border-border bg-card p-4 sm:grid-cols-2">
@@ -158,16 +177,23 @@ export function OrganizationExtensions() {
   const [search, setSearch] = useSearchParams();
   const projectId = search.get("projectId") || undefined;
   const q = search.get("q") || "";
+  const [settledSearch, setSettledSearch] = useState(q);
+  const searchPending = !id && q !== settledSearch;
   const kind = organizationExtensionKinds.find(value => value === search.get("kind"));
   const purpose = !kind || kind === "plugin" ? organizationExtensionPurposes.find(value => value === search.get("purpose")) : undefined;
   const state = organizationExtensionStates.find(value => value === search.get("state"));
   const cursor = search.get("cursor") || undefined;
-  const filters = { projectId, q, kind, purpose, state, cursor };
+  const filters = { projectId, q: settledSearch, kind, purpose, state, cursor };
   const returnTo = "/extensions" + (search.size ? "?" + search.toString() : "");
 
   useEffect(() => {
     setBreadcrumbs([{ label: "扩展中心", href: id ? returnTo : undefined }]);
   }, [setBreadcrumbs, id, returnTo]);
+  useEffect(() => {
+    if (!searchPending) return;
+    const timeout = window.setTimeout(() => setSettledSearch(q), 250);
+    return () => window.clearTimeout(timeout);
+  }, [q, searchPending]);
 
   const projects = useQuery({
     queryKey: ["extension-directory-projects", sessionId, companyId],
@@ -176,15 +202,17 @@ export function OrganizationExtensions() {
   });
   const list = useQuery({
     queryKey: ["organization-extensions", sessionId, companyId, filters],
-    queryFn: () => organizationExtensionsApi.list(companyId!, filters),
-    enabled: !!companyId && !id,
+    queryFn: ({ signal }) => organizationExtensionsApi.list(companyId!, filters, signal),
+    enabled: !!companyId && !id && !searchPending,
     refetchOnMount: "always",
+    retry: false,
   });
   const detail = useQuery({
     queryKey: ["organization-extensions", sessionId, companyId, projectId, detailKind, id],
-    queryFn: () => organizationExtensionsApi.detail(companyId!, detailKind!, id!, projectId),
+    queryFn: ({ signal }) => organizationExtensionsApi.detail(companyId!, detailKind!, id!, projectId, signal),
     enabled: !!companyId && !!detailKind && !!id,
     refetchOnMount: "always",
+    retry: false,
   });
 
   function setFilter(key: string, value: string) {
@@ -241,14 +269,14 @@ export function OrganizationExtensions() {
       </label>
     </div>}
     {!id && projects.isError && <p role="alert" className="text-sm text-destructive">项目列表无法读取。<Button variant="ghost" size="sm" onClick={() => void projects.refetch()}>重试</Button></p>}
-    {query.isPending && <p role="status" className="text-sm text-muted-foreground">正在读取扩展…</p>}
-    {query.isError && <div role="alert" className="flex items-center gap-3 rounded-md border border-border p-4 text-sm">
+    {(query.isPending || searchPending) && <p role="status" className="text-sm text-muted-foreground">正在读取扩展…</p>}
+    {!searchPending && query.isError && <div role="alert" className="flex items-center gap-3 rounded-md border border-border p-4 text-sm">
       <p>{query.error.message}</p><Button variant="outline" size="sm" onClick={() => void query.refetch()}>重试</Button>
     </div>}
-    {!query.isError && failedSources.length > 0 && <div role="status" className="flex items-center gap-3 rounded-md border border-border p-4 text-sm">
+    {!searchPending && !query.isError && failedSources.length > 0 && <div role="status" className="flex items-center gap-3 rounded-md border border-border p-4 text-sm">
       <span>暂时无法读取：{failedSources.join("、")}</span><Button variant="outline" size="sm" onClick={() => void query.refetch()}>重试</Button>
     </div>}
-    {!id && !query.isError && list.data && <section aria-label="扩展列表" className="grid gap-3">
+    {!id && !searchPending && !query.isError && list.data && <section aria-label="扩展列表" className="grid gap-3">
       {list.data.items.length ? <ul className="divide-y divide-border rounded-lg border border-border bg-card">
         {list.data.items.map(row => <li key={row.kind + ":" + row.id} className="grid gap-3 p-4 sm:grid-cols-3 sm:items-center">
           <div className="flex min-w-0 items-start gap-3 sm:col-span-2">
@@ -264,6 +292,9 @@ export function OrganizationExtensions() {
             <Badge variant="secondary">{kindLabels[row.kind]}</Badge>
             <Badge variant="outline">{runtimeLabels[row.runtimeState]}</Badge>
             {row.scope && <span className="text-sm text-muted-foreground">{scopeLabels[row.scope]}</span>}
+            {row.kind === "harness" && !!row.seatCount && <span className="text-sm text-muted-foreground">
+              {row.seatCount} 个可见席位
+            </span>}
             {row.states.includes("needsAttention") && <Badge variant="outline">待处理</Badge>}
             {row.kind === "plugin" && <span className="text-sm text-muted-foreground">
               {row.configuredCount} 项已绑定 · {row.contributionCount} 项可见贡献

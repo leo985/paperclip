@@ -538,26 +538,36 @@ export function authorizationDeniedDetails(decision: AuthorizationDecision) {
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-export function authorizationService(db: Db | DbTransaction) {
-  async function isInstanceAdmin(userId: string | null | undefined): Promise<boolean> {
-    if (!userId) return false;
-    if (
-      await db
-        .select({ id: instanceUserRoles.id })
-        .from(instanceUserRoles)
-        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-        .then((rows) => rows[0] ?? null)
-    ) {
-      return true;
-    }
-    return false;
+/** Create this service inside a single request when reusing principal lookups. */
+export function authorizationService(db: Db | DbTransaction, options?: { requestScoped: true }) {
+  function reuseLookup<Args extends string[], Result>(lookup: (...args: Args) => Promise<Result>) {
+    if (!options?.requestScoped) return lookup;
+    const pending = new Map<string, Promise<Result>>();
+    return (...args: Args) => {
+      const key = JSON.stringify(args);
+      const existing = pending.get(key);
+      if (existing) return existing;
+      const result = lookup(...args);
+      pending.set(key, result);
+      return result;
+    };
   }
 
-  async function getActiveMembership(
+  const lookupInstanceAdmin = reuseLookup(async (userId: string) => {
+    const rows = await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
+      .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")));
+    return rows.length > 0;
+  });
+
+  async function isInstanceAdmin(userId: string | null | undefined): Promise<boolean> {
+    return userId ? lookupInstanceAdmin(userId) : false;
+  }
+
+  const getActiveMembership = reuseLookup(async (
     companyId: string,
     principalType: PrincipalType,
     principalId: string,
-  ) {
+  ) => {
     return db
       .select()
       .from(companyMemberships)
@@ -570,7 +580,7 @@ export function authorizationService(db: Db | DbTransaction) {
         ),
       )
       .then((rows) => rows[0] ?? null);
-  }
+  });
 
   async function loadResponsibleUserSnapshot(companyId: string, userId: string): Promise<ResponsibleUserSnapshot> {
     const [user, membership] = await Promise.all([

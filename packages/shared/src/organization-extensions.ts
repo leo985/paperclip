@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { PluginStatus, ToolConnectionHealthStatus } from "./constants.js";
+import type { HarnessCapabilityInput } from "./harness-capabilities.js";
 import type { ToolConnectionTransport } from "./types/tool-access.js";
 
 export const organizationExtensionKinds = ["plugin", "skill", "connection", "adapter", "environment", "harness"] as const;
@@ -67,7 +68,8 @@ export interface OrganizationExtensionSummary {
   version?: string;
   runtimeState: PluginStatus | "missing" | "organizationDisabled" | "registered" | "active" |
     "archived" | "draft" | "restricted" | "attention" | "incompatible";
-  scope?: "organization" | "personal" | "project";
+  scope?: "organization" | "personal" | "project" | "mixed";
+  seatCount?: number;
   contributionCount: number;
   configuredCount: number;
   states: OrganizationExtensionState[];
@@ -78,8 +80,21 @@ export type OrganizationExtensionResource =
   | { kind: "connection"; application: string; transport: ToolConnectionTransport; health: ToolConnectionHealthStatus }
   | { kind: "adapter"; adapterType: string; agentCount: number }
   | { kind: "environment"; driver: string; agentCount: number }
-  | { kind: "harness"; seatName: string; domain: "analysis" | "development" | "qa"; roles: string[];
-      selectedForRouting: boolean };
+  | { kind: "harness"; domain: HarnessCapabilityInput["kind"]; repositoryName?: string; profile?: string;
+      roles?: HarnessCapabilityInput["roles"]; registrations: OrganizationExtensionHarnessRegistration[] };
+
+export interface OrganizationExtensionHarnessRegistration {
+  id: string;
+  seatId: string;
+  seatName: string;
+  adapterType: string;
+  scope: "organization" | "project";
+  projectName?: string;
+  roles: HarnessCapabilityInput["roles"];
+  commit?: string;
+  manifestDigest?: string;
+  selectedForRouting: boolean;
+}
 
 export interface OrganizationExtensionDetail extends OrganizationExtensionSummary {
   resource?: OrganizationExtensionResource;
@@ -88,7 +103,7 @@ export interface OrganizationExtensionDetail extends OrganizationExtensionSummar
 }
 
 export interface OrganizationExtensionSources {
-  delivery: "ok" | "unavailable";
+  delivery?: "ok" | "unavailable";
   plugin?: "ok" | "unavailable";
   skill?: "ok" | "unavailable";
   connection?: "ok" | "unavailable";

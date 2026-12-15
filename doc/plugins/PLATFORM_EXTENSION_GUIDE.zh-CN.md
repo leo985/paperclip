@@ -39,20 +39,29 @@
 
 ### 组织级扩展中心
 
-页面布局、目录接口、授权判定、分期实施和验收用例见[组织级扩展中心详细设计](../plans/2026-12-14-organization-extension-center.md)。
+在组织侧栏选择「资源 → 扩展中心」，可查看当前组织可见的扩展。列表地址为 `/:companyPrefix/extensions`，详情地址为 `/:companyPrefix/extensions/:kind/:id`。详情链接保留组织和筛选条件，点击「返回扩展中心」可回到原列表。
 
-原生 Paperclip 在 `/company/settings/instance/plugins` 提供实例插件管理页，列出随发行版提供的插件和已安装插件，可查看版本、状态及错误，执行安装、启停、卸载和配置。DSP7 保留该页面，实例管理员可从「管理中心 → 高级管理 → 插件」进入。组织技能、Apps 连接和项目交付模板各有自己的管理入口。[管理中心](../../ui/src/pages/ManagementCenter.tsx) · [插件管理页](../../ui/src/pages/PluginManager.tsx)
+默认查看「组织默认」范围。要确认某个项目使用了哪些交付扩展，先切换「项目范围」，再按名称、用途或贡献键搜索，也可按「扩展类型」「贡献类型」和「状态」筛选。贡献类型包括独立页面、看板组件、交付证据和必需检查。状态可选「可用」「已绑定」「待处理」。
 
-在组织导航的「资源」下打开「扩展中心」，使用组织内路由 `/extensions`。目录展示插件及其页面、看板与交付链贡献，也可按 Skill、Apps/MCP、Adapter、执行环境和 Harness 筛选。首页默认展示当前组织可见条目，支持按名称或用途搜索，并按类型和项目筛选。选择条目后可查看登记信息、状态及有权访问的原业务入口。
+下图使用本地演示数据。在「示例交付项目」中筛选「系统插件」和「必需检查」，再点击列表中的「构建质量检查」打开详情。
+
+![扩展中心目录，左侧高亮资源下的扩展中心，列表按项目、系统插件和必需检查筛选](../assets/organization-extension-center/extension-directory.png)
 
 | 展示对象 | 详情及操作 |
 | --- | --- |
-| 系统插件与看板 | 每个插件显示一次，下列其页面、看板组件等贡献。分别显示包安装状态和宿主挂载位置。可访问的页面提供「打开」，实例管理员可进入原生插件设置 |
-| 交付链证据与检查 | 展示所属插件、证据或必需检查、组织或项目授权情况、所选模板是否已绑定。组织管理员可进入「AI交付链」配置 |
+| 系统插件与看板 | 每个插件显示一次，详情列出版本、运行状态和可见贡献。具备权限的独立页面显示「打开页面」。当前工作台未挂载的看板组件会显示原因 |
+| 交付链证据与检查 | 贡献详情显示授权状态及来源、当前生效模板的绑定和固定版本，也会提示固定制品或共享连接异常。组织管理员可点击「配置交付模板」进入「AI交付链」，查看具体报告和检查结果请打开对应交付实例 |
 | Skills、Apps 与 MCP | 展示组织可用技能、连接及其各自状态，链接到已有技能或连接页面。连接详情沿用原有凭据访问权限 |
-| Adapter、环境与 Harness | 展示已登记的运行器、环境或席位能力，链接到对应管理入口。标明能力来源与使用范围 |
+| Adapter 与执行环境 | 展示运行器和环境的登记状态及其关联的可见 Agent，提供有权限的管理入口 |
+| Harness | 按 Git 仓库、能力领域和 profile 合并展示。组织成员可浏览当前范围可路由的 Harness 及其能力角色。对有权限的席位，详情显示运行器、适用范围、登记角色、版本和席位入口。选择项目后，目录展示该项目范围内和组织通用的能力 |
 
-目录查询应在服务端按组织、项目和角色过滤。普通成员只看到有权使用的条目，组织管理员可管理组织范围的绑定，实例插件的安装和启停沿用原生权限。接口应区分“无可用扩展”和“读取失败”。验收时分别用三个角色打开目录，并验证同一插件提供看板和交付检查时，两项贡献各自显示正确的入口和状态。
+在同一个插件详情里，`build-check` 已绑定到项目模板 v2，固定插件版本为 1.0.0。`build-report` 已获授权，仍需通过「配置交付模板」将它添加到当前模板。
+
+![构建质量检查详情，显示组织授权来源、必需检查的项目模板绑定和交付证据的配置入口](../assets/organization-extension-center/delivery-plugin-detail.png)
+
+扩展中心是只读目录。普通成员按权限查看资源及当前生效模板已绑定的插件贡献。组织管理员还可查看可供配置的交付贡献。实例管理员可从「管理中心 → 高级管理 → 插件」安装、配置、启停或卸载插件。[管理中心](../../ui/src/pages/ManagementCenter.tsx) · [插件管理页](../../ui/src/pages/PluginManager.tsx)
+
+排查交付插件时，在同一项目范围依次核对插件运行状态、贡献授权和模板绑定。插件升级后若提示「当前制品待授权」或「模板固定版本待更新」，从「配置交付模板」核对授权并发布匹配的模板。部分目录来源读取失败时，页面会标出受影响的来源，可点击「重试」。[管理员安装并绑定模板](#管理员安装并绑定模板) · [组织级扩展中心详细设计](../plans/2026-12-14-organization-extension-center.md)
 
 ## 2. 开发一个普通系统插件
 
@@ -60,7 +69,7 @@
 
 ```bash
 # 终端一：启动开发实例
-PAPERCLIP_SERVER_PORT=3120 pnpm dev
+PORT=3120 pnpm dev
 ```
 
 ```bash
@@ -94,7 +103,7 @@ Worker 和同源 UI 都按受信代码安装。Worker 调宿主的权限由 capa
 
 原生 Paperclip 的 Dashboard 页面提供 `dashboardWidget` 插槽。插件在 manifest 中声明 `ui.dashboardWidget.register` 和对应的 `dashboardWidget` 插槽，在 UI 包中按 `exportName` 导出 React 组件。宿主向组件提供当前组织上下文，插件可以通过 SDK 和宿主授权接口读取 Agent、任务及运行信息，并展示指标、待处理事项或自定义图表。查询与操作须校验当前组织及用户权限。完整声明和组件示例见 [Hello World 示例](../../packages/plugins/examples/plugin-hello-world-example/README.md) 和 [综合示例](../../packages/plugins/examples/plugin-kitchen-sink-example/README.md)。
 
-需要完整筛选、钻取或专用操作时，可以声明 `page` 插槽提供独立插件页面，并使用侧栏入口导航。当前仪表盘挂载点提供组织上下文，插件需要自行选择要展示的 Agent。Agent 详情页以及待我处理工作台当前没有专用的 Agent 看板插槽，在这些页面内嵌组件需要扩展宿主页面和插件契约。
+需要自己的地址、完整筛选或专用操作时，使用 `page` 插槽提供独立插件页面。当前仪表盘挂载点提供组织上下文，插件需要自行选择要展示的 Agent。Agent 详情页以及待我处理工作台当前没有专用的 Agent 看板插槽，在这些页面内嵌组件需要扩展宿主页面和插件契约。[开发独立任务看板](#开发独立任务看板)
 
 ### 从分支到第一个 Agent 看板组件
 
@@ -120,7 +129,7 @@ pnpm install
 Node.js 需要 24.11 或更高版本。开发实例使用的数据库、端口和凭据由当前工作区配置决定，确认使用隔离的开发数据。另开终端，从同一个宿主工作区启动服务。
 
 ```bash
-PAPERCLIP_SERVER_PORT=3120 pnpm dev
+PORT=3120 pnpm dev
 ```
 
 保持服务运行。CLI 的 `plugin target` 显示地址、健康状态和宿主版本。确认启动命令所在的 worktree 和当前进程对应目标分支。
@@ -233,13 +242,51 @@ paperclipai plugin list
 paperclipai plugin inspect acme.agent-work-widget
 ```
 
-确认安装目标为 `http://127.0.0.1:3120`，插件状态为 `ready`。在挂载原生 Dashboard 的实例登录并选择组织，打开仪表盘找到“Agent 工作状态”组件，核对名称、状态、刷新、空列表和错误提示。切换组织检查数据范围，再用实际业务角色验证插件 UI 发现及数据访问权限。DSP7 分支的 `/dashboard` 指向 Workbench，当前未挂载该插槽。要在此分支验收界面，可为插件声明独立页面，或先在 Workbench 接入 `dashboardWidget`。
+确认安装目标为 `http://127.0.0.1:3120`，插件状态为 `ready`。在挂载原生 Dashboard 的实例登录并选择组织，打开仪表盘找到“Agent 工作状态”组件，核对名称、状态、刷新、空列表和错误提示。切换组织检查数据范围，再用实际业务角色验证插件 UI 发现及数据访问权限。DSP7 分支的 `/dashboard` 指向 Workbench，当前未挂载该插槽。本分支可按下节添加独立页面并验收同一个组件。[开发独立任务看板](#开发独立任务看板)
 
 后续迭代可在插件目录运行 `pnpm dev` 持续构建。普通本地路径插件的 Worker 会随构建产物更新而重启，界面加载和 manifest 更新应按[本地开发指引](./LOCAL_PLUGIN_DEVELOPMENT.md#reload-semantics-honestly)核对。检查 `plugin inspect` 的版本、状态与错误，确认当前运行实例已加载预期制品。
 
 #### 7. 交付与回归
 
 提交前在插件目录重新运行 `pnpm typecheck`、`pnpm test` 和 `pnpm build`。验证至少覆盖组织切换、无 Agent、读取失败及实际使用角色。通过固定版本包或 distribution catalog 分发时，记录宿主分支、插件版本、SDK 版本与构建制品。先在目标环境验证安装和回滚，再按该环境既有发布流程交付。[分发策略](./DISTRIBUTION-PLUGINS.md)
+
+### 开发独立任务看板
+
+完成上面的第 1–5 步后，在同一个插件中增加一个独立页面。页面复用 `DashboardWidget` 和它的 Worker 数据处理器，并用 SDK 的 `IssuesList` 展示当前组织的任务。
+
+1. **注册页面。** 在 `src/manifest.ts` 的 `capabilities` 中追加 `"ui.page.register"`。在 `ui.slots` 数组里追加以下对象，并保留现有 `dashboardWidget` 插槽。`routePath` 选用未被宿主或其他插件占用的路径段。
+
+   ```ts
+   {
+     type: "page",
+     id: "agent-work-board-page",
+     displayName: "Agent 任务看板",
+     exportName: "AgentWorkBoardPage",
+     routePath: "agent-work-board",
+   },
+   ```
+
+2. **导出页面组件。** 在 `src/ui/index.tsx` 现有 SDK 导入中加入 `IssuesList` 和 `type PluginPageProps`，然后追加以下导出。任务列表使用宿主的当前用户权限。页面和 Agent 组件都使用 `context.companyId`，切换组织时读取对应的数据。
+
+   ```tsx
+   export function AgentWorkBoardPage({ context }: PluginPageProps) {
+     if (!context.companyId) return <p>请先选择组织。</p>;
+
+     return (
+       <main className="grid gap-5">
+         <h2 className="text-xl font-semibold">Agent 任务看板</h2>
+         <DashboardWidget context={context} />
+         <IssuesList companyId={context.companyId} />
+       </main>
+     );
+   }
+   ```
+
+3. **构建并打开。** 执行第 6 步的构建和安装命令，确认插件为 `ready`。实例管理员在「扩展中心」把「扩展类型」设为「系统插件」，把「贡献类型」设为「独立页面」，再进入插件详情点击「打开页面」。也可访问 `/:companyPrefix/agent-work-board`，或用 `plugin list` 返回的安装记录 `id` 打开 `/:companyPrefix/plugins/:pluginId`。验证 Agent 状态、任务列表及组织切换。DSP7 当前的插件页面发现和桥接接口受实例管理员权限约束，交付前用实际使用角色核对入口和数据权限。[插件页面实现](../../ui/src/pages/PluginPage.tsx) · [宿主任务列表](./PLUGIN_AUTHORING_GUIDE.md#shared-host-components)
+
+下图是本地演示实例中的独立页面。上方是插件提供的 Agent 状态组件，下方是在任务列表中切换到「看板视图」后的效果。
+
+![独立 Agent 任务看板，上方显示 Agent 工作状态，下方按任务状态排列演示任务卡片](../assets/organization-extension-center/independent-task-board.png)
 
 交付链插件使用相同的分支、脚手架、构建和安装流程，随后按下一节增加 `deliveryExtensions` 声明及 `onEvaluateDeliveryExtension` 处理器。交付链授权固定制品摘要，修改制品后需要重新核对授权和模板固定版本。
 

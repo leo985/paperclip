@@ -6,10 +6,26 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import help from "@/content/dsp7-help.json";
+import helpData from "@/content/dsp7-help.json";
+import { extensionGuideBody, extensionGuideId, extensionGuideImagePrefix } from "@/content/extension-guide.mjs";
+import extensionGuide from "../../../doc/plugins/PLATFORM_EXTENSION_GUIDE.zh-CN.md?raw";
 import { HelpWorkflowDiagram } from "@/components/HelpWorkflowDiagram";
 
 const directoryPreference = "zhiyan:help-directory-collapsed";
+const help = {
+  ...helpData,
+  sections: helpData.sections.map(section => section.id === extensionGuideId
+    ? { ...section, body: extensionGuideBody(extensionGuide, "/help.html") }
+    : section),
+};
+const extensionGuideImages = import.meta.glob<string>("../../../doc/assets/organization-extension-center/*.png", {
+  eager: true, import: "default", query: "?inline",
+});
+
+function resolveExtensionGuideImage(src: string) {
+  if (!src.startsWith(extensionGuideImagePrefix)) return null;
+  return extensionGuideImages[`../../../doc/${src.slice(3)}`] ?? null;
+}
 
 export function Help() {
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -88,7 +104,7 @@ export function Help() {
           <header className="help-reading-width"><p className="text-xs text-muted-foreground">{selected.category}</p><h2 id="help-article-title" className="mt-2 text-xl font-semibold">{selected.title}</h2><p className="mt-2 text-sm text-muted-foreground">{selected.summary}</p></header>
           <section className="rounded-md bg-muted p-4" aria-label="适用场景"><h3 className="mb-2 text-sm font-semibold">什么时候使用</h3><ul className="help-reading-width list-disc space-y-1 pl-5 text-sm">{selected.scenarios.map((scenario) => <li key={scenario}>{scenario}</li>)}</ul></section>
           {selected.id === "workflow" && <HelpWorkflowDiagram />}
-          <MarkdownBody className="help-prose" linkIssueReferences={false}>{selected.body}</MarkdownBody>
+          <MarkdownBody className="help-prose" linkIssueReferences={false} resolveImageSrc={selected.id === extensionGuideId ? resolveExtensionGuideImage : undefined}>{selected.body}</MarkdownBody>
           <footer className="flex flex-wrap items-center gap-4 border-t border-border pt-4 text-sm">{selected.link && <Link to={selected.link} className="text-primary underline underline-offset-4">打开相关功能</Link>}<a href={`/help.html#${selected.id}`} target="_blank" rel="noreferrer" className="text-muted-foreground underline underline-offset-4">在完整手册中查看本节</a></footer>
         </article>
       </div>

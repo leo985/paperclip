@@ -1,12 +1,43 @@
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, readdir, writeFile, mkdir } from 'node:fs/promises';
 import React from 'react';
 import { createHash } from 'node:crypto';
 import { renderToStaticMarkup } from 'react-dom/server';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { extensionGuideBody, extensionGuideHeadingId, extensionGuideId, extensionGuideImagePrefix } from '../src/content/extension-guide.mjs';
 const help = JSON.parse(await readFile(new URL('../src/content/dsp7-help.json', import.meta.url), 'utf8'));
+const guideFile = new URL('../../doc/plugins/PLATFORM_EXTENSION_GUIDE.zh-CN.md', import.meta.url);
+const guideBody = extensionGuideBody(await readFile(guideFile, 'utf8'));
+const guideImages = new Map(await Promise.all(
+  (await readdir(new URL(extensionGuideImagePrefix, guideFile))).filter(name => name.endsWith('.png')).map(async name => {
+    const path = extensionGuideImagePrefix + name;
+    return [path, `data:image/png;base64,${(await readFile(new URL(path, guideFile))).toString('base64')}`];
+  }),
+));
+
+function guideHeadings() {
+  return tree => {
+    for (const heading of tree.children.filter(node => node.type === 'heading')) {
+      const title = heading.children.map(node => node.value ?? '').join('');
+      heading.data = { hProperties: { id: extensionGuideHeadingId(title) } };
+    }
+  };
+}
+
+function renderBody(section) {
+  const isGuide = section.id === extensionGuideId;
+  return renderToStaticMarkup(React.createElement(Markdown, {
+    remarkPlugins: isGuide ? [remarkGfm, guideHeadings] : [remarkGfm],
+    children: isGuide ? guideBody : section.body,
+    components: isGuide ? {
+      img: ({ node, src, ...props }) => React.createElement('img', {
+        ...props, src: guideImages.get(src) ?? src, loading: 'lazy', style: { maxWidth: '100%', height: 'auto' },
+      }),
+    } : undefined,
+  }));
+}
 const escape = (value) => String(value).replace(/[&<>"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-const sections = help.sections.map(section => `<article id="${escape(section.id)}"><p class="category">${escape(section.category)}</p><h2>${escape(section.title)}</h2><p>${escape(section.summary)}</p><aside><strong>什么时候使用</strong><ul>${section.scenarios.map(s => `<li>${escape(s)}</li>`).join('')}</ul></aside>${section.id === "workflow" ? `<figure class="workflow"><a href="/zhiyan-workflow.svg" target="_blank" rel="noreferrer">打开完整流程图 / 放大查看</a><button type="button" class="diagram-zoom" aria-pressed="false">放大阅读</button><div class="workflow-scroll" tabindex="0" role="region" aria-label="工作流程图，可横向滚动"><img src="/zhiyan-workflow.svg" width="1200" height="1180" alt="人员与 Jira、智研协同平台、研发电脑、Harness Tracker 四条泳道，从指派、执行、阻塞决策到交付验收。详细步骤见下方文字。"></div><figcaption>从上往下阅读；橙色表示人工决策分支，虚线表示无需决策时继续。默认适应页面宽度；点击“放大阅读”后可左右滚动。</figcaption></figure>` : ""}${renderToStaticMarkup(React.createElement(Markdown, {remarkPlugins: [remarkGfm], children: section.body}))}<a href="#top">返回目录 ↑</a></article>`).join('\n');
+const sections = help.sections.map(section => `<article id="${escape(section.id)}"><p class="category">${escape(section.category)}</p><h2>${escape(section.title)}</h2><p>${escape(section.summary)}</p><aside><strong>什么时候使用</strong><ul>${section.scenarios.map(s => `<li>${escape(s)}</li>`).join('')}</ul></aside>${section.id === "workflow" ? `<figure class="workflow"><a href="/zhiyan-workflow.svg" target="_blank" rel="noreferrer">打开完整流程图 / 放大查看</a><button type="button" class="diagram-zoom" aria-pressed="false">放大阅读</button><div class="workflow-scroll" tabindex="0" role="region" aria-label="工作流程图，可横向滚动"><img src="/zhiyan-workflow.svg" width="1200" height="1180" alt="人员与 Jira、智研协同平台、研发电脑、Harness Tracker 四条泳道，从指派、执行、阻塞决策到交付验收。详细步骤见下方文字。"></div><figcaption>从上往下阅读；橙色表示人工决策分支，虚线表示无需决策时继续。默认适应页面宽度；点击“放大阅读”后可左右滚动。</figcaption></figure>` : ""}${renderBody(section)}<a href="#top">返回目录 ↑</a></article>`).join('\n');
 const categories = [...new Set(help.sections.map(s => s.category))];
 const directory = categories.map((category, index) => `<details data-category="${escape(category)}"${index === 0 ? ' open' : ''}><summary>${escape(category)}<span>${help.sections.filter(s => s.category === category).length}</span></summary><div>${help.sections.filter(s => s.category === category).map(s => `<a href="#${escape(s.id)}" data-topic="${escape(s.id)}">${escape(s.title)}</a>`).join('')}</div></details>`).join('');
 const css = await readFile(new URL('help-manual.css', import.meta.url), 'utf8');

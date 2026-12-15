@@ -1,18 +1,20 @@
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { Request } from "express";
 import {
   agents, companySkills, companySkillVersions, connectionGrantMembers, connectionGrants,
-  environments, plugins, toolApplications, toolConnections, type Db,
+  environments, plugins, projects, toolApplications, toolConnections, type Db,
 } from "@paperclipai/db";
 import {
-  HARNESS_ROLES, isToolConnectionAttentionHealth,
-  type HarnessCapabilityRegistry, type OrganizationExtensionDetail,
+  HARNESS_ROLES, harnessCapabilityInputSchema, isToolConnectionAttentionHealth, isUuidLike,
+  type HarnessCapabilityRegistry, type OrganizationExtensionDetail, type OrganizationExtensionHarnessRegistration,
+  type OrganizationExtensionKind,
   type OrganizationExtensionResource, type OrganizationExtensionSources,
 } from "@paperclipai/shared";
 import { listEnabledServerAdapters, listServerAdapters } from "../adapters/registry.js";
 import { logger } from "../middleware/logger.js";
 import { canConfigureSeat, isSeatManager } from "../routes/dsp7-seat-owners.js";
-import { accessService } from "./access.js";
+import type { authorizationService } from "./authorization.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { canBrowseProjectRepositoryGrant } from "./project-repositories.js";
 import { seatDisplayName } from "./seat-presentation.js";
@@ -20,6 +22,8 @@ import { getHiddenSettings } from "./settings-visibility.js";
 
 type ResourceSource = OrganizationExtensionResource["kind"];
 type DirectoryItem = OrganizationExtensionDetail;
+type HarnessResource = Extract<OrganizationExtensionResource, { kind: "harness" }>;
+const harnessLabels = { analysis: "需求分析", development: "研发", qa: "质量验证" };
 
 function item(input: Pick<DirectoryItem, "id" | "name" | "description" | "version" | "runtimeState"> & {
   resource: OrganizationExtensionResource;
@@ -34,28 +38,44 @@ function item(input: Pick<DirectoryItem, "id" | "name" | "description" | "versio
   };
 }
 
-export async function readOrganizationExtensionResources(db: Db, req: Request, companyId: string, projectId?: string) {
+export async function readOrganizationExtensionResources(db: Db, req: Request, scope: {
+  companyId: string;
+  projectId?: string;
+  kind?: OrganizationExtensionKind;
+  access: ReturnType<typeof authorizationService>;
+}) {
+  const { companyId, projectId, kind, access } = scope;
   const instanceAdmin = req.actor.isInstanceAdmin === true || req.actor.source === "local_implicit";
   const manager = isSeatManager(req, companyId);
   const userId = req.actor.userId ?? null;
   const member = req.actor.memberships?.find(row => row.companyId === companyId && row.status === "active");
-  const access = accessService(db);
   const hidden = getHiddenSettings();
-  const hostSettings = instanceSettingsService(db).readEnvironmentAndAppsSettings();
-  const visibleAgents = db.select({
-    id: agents.id, name: agents.name, adapterType: agents.adapterType, config: agents.adapterConfig,
+  const loadHostSettings = () => instanceSettingsService(db).readEnvironmentAndAppsSettings();
+  let hostSettings: ReturnType<typeof loadHostSettings> | undefined;
+  const readHostSettings = () => hostSettings ??= loadHostSettings();
+  const loadOrganizationAgents = () => db.select({
+    id: agents.id, name: agents.name, adapterType: agents.adapterType,
+    config: !kind || kind === "harness" ? sql<Record<string, unknown>>`jsonb_build_object(
+      'dsp7WebJiraIntake', ${agents.adapterConfig}->'dsp7WebJiraIntake',
+      'dsp7Seat', ${agents.adapterConfig}->'dsp7Seat',
+      'dsp7HarnessCapabilities', ${agents.adapterConfig}->'dsp7HarnessCapabilities',
+      'dsp7JiraDispatch', ${agents.adapterConfig}->'dsp7JiraDispatch'
+    )` : sql<Record<string, unknown>>`'{}'::jsonb`,
     defaultEnvironmentId: agents.defaultEnvironmentId,
-  }).from(agents).where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated"))).then(async rows => {
-    const result = await Promise.all(rows.map(async row => ({
-      row,
-      allowed: (await access.decide({
-        actor: req.actor, action: "agent:read", resource: { type: "agent", companyId, agentId: row.id },
-      })).allowed,
+  }).from(agents).where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated"))).execute();
+  let organizationAgents: ReturnType<typeof loadOrganizationAgents> | undefined;
+  const readOrganizationAgents = () => organizationAgents ??= loadOrganizationAgents();
+  let visibleAgents: ReturnType<typeof loadOrganizationAgents> | undefined;
+  const readVisibleAgents = () => visibleAgents ??= readOrganizationAgents().then(async rows => {
+    const decisions = await Promise.all(rows.map(row => access.decide({
+      actor: req.actor, action: "agent:read", resource: { type: "agent", companyId, agentId: row.id },
     })));
-    return result.filter(value => value.allowed).map(value => value.row);
+    return rows.filter((_, index) => decisions[index].allowed);
   });
   const sources: Partial<Record<ResourceSource, NonNullable<OrganizationExtensionSources[ResourceSource]>>> = {};
+  const harnessAliases = new Map<string, string>();
   async function read(source: ResourceSource, operation: () => Promise<DirectoryItem[]>) {
+    if (kind && kind !== source) return [];
     try {
       const items = await operation();
       sources[source] = "ok";
@@ -70,11 +90,11 @@ export async function readOrganizationExtensionResources(db: Db, req: Request, c
     read("skill", async () => manager ? readSkills(db, companyId) : []),
     read("connection", async () => {
       if (!instanceAdmin && (!member?.membershipRole || member.membershipRole === "viewer")) return [];
-      const { enableApps } = await hostSettings;
+      const { enableApps } = await readHostSettings();
       return readConnections(db, { companyId, instanceAdmin, manager, userId, enableApps });
     }),
     read("adapter", async () => {
-      const counts = countBy((await visibleAgents).map(row => row.adapterType));
+      const counts = countBy((await readVisibleAgents()).map(row => row.adapterType));
       const registered = new Set(listServerAdapters().map(adapter => adapter.type));
       const enabled = new Set(listEnabledServerAdapters().map(adapter => adapter.type));
       return [...counts].map(([adapterType, agentCount]) => {
@@ -88,7 +108,7 @@ export async function readOrganizationExtensionResources(db: Db, req: Request, c
       });
     }),
     read("environment", async () => {
-      const [rows, settings] = await Promise.all([visibleAgents, hostSettings]);
+      const [rows, settings] = await Promise.all([readVisibleAgents(), readHostSettings()]);
       const counts = countBy(rows.flatMap(row => {
         const id = row.defaultEnvironmentId ?? settings.defaultEnvironmentId;
         return id ? [id] : [];
@@ -119,34 +139,98 @@ export async function readOrganizationExtensionResources(db: Db, req: Request, c
         });
       });
     }),
-    read("harness", async () => (await visibleAgents).flatMap(agent => {
-      if (agent.config.dsp7WebJiraIntake !== true) return [];
-      const seat = agent.config.dsp7Seat as Record<string, unknown> | undefined;
-      if (!seat || !canConfigureSeat(req, companyId, seat)) return [];
-      const registry = agent.config.dsp7HarnessCapabilities as HarnessCapabilityRegistry | undefined;
-      if (registry?.version !== 1 || !Array.isArray(registry.items)) return [];
-      const dispatch = agent.config.dsp7JiraDispatch as { enabled?: boolean; projectId?: string } | undefined;
-      const seatProject = dispatch?.enabled === true && typeof dispatch.projectId === "string" ? dispatch.projectId : undefined;
-      if (projectId && seatProject && seatProject !== projectId) return [];
-      const seatName = seatDisplayName(agent.name, seat);
-      return registry.items.flatMap(capability => {
-        if (!capability || typeof capability.id !== "string" || !["analysis", "development", "qa"].includes(capability.kind) ||
-          !Array.isArray(capability.roles)) return [];
-        const roles = HARNESS_ROLES.filter(role => capability.roles.includes(role));
-        const domain = capability.kind;
-        const labels = { analysis: "需求分析", development: "研发", qa: "质量验证" };
-        return [item({
-          id: agent.id + ":" + capability.id, name: labels[domain] + " · " + seatName, runtimeState: "registered",
-          state: registry.routing?.[domain] === capability.id ? "configured" : "available",
-          scope: seatProject ? "project" : "organization",
-          resource: { kind: "harness", seatName, domain, roles,
-            selectedForRouting: registry.routing?.[domain] === capability.id },
-          actions: [{ target: "seat", seatId: agent.id }],
-        })];
+    read("harness", async () => {
+      const [allAgents, permittedAgents] = await Promise.all([readOrganizationAgents(), readVisibleAgents()]);
+      const visibleIds = new Set(permittedAgents.map(agent => agent.id));
+      const registrations = allAgents.flatMap(agent => {
+        if (agent.config.dsp7WebJiraIntake !== true) return [];
+        const seat = agent.config.dsp7Seat as Record<string, unknown> | undefined;
+        if (!seat) return [];
+        const canSeeSeat = visibleIds.has(agent.id) && canConfigureSeat(req, companyId, seat);
+        const registry = agent.config.dsp7HarnessCapabilities as HarnessCapabilityRegistry | undefined;
+        if (registry?.version !== 1 || !Array.isArray(registry.items)) return [];
+        const dispatch = agent.config.dsp7JiraDispatch as { enabled?: boolean; projectId?: string } | undefined;
+        const seatProject = dispatch?.enabled === true && typeof dispatch.projectId === "string" ? dispatch.projectId : undefined;
+        if (projectId && seatProject && seatProject !== projectId) return [];
+        return registry.items.flatMap(capability => {
+          if (!capability || typeof capability.id !== "string" || !["analysis", "development", "qa"].includes(capability.kind) ||
+            !Array.isArray(capability.roles)) return [];
+          const selected = registry.routing?.[capability.kind];
+          const routable = selected ? selected === capability.id :
+            registry.items.filter(entry => entry?.kind === capability.kind).length === 1;
+          if (!routable && !canSeeSeat) return [];
+          return [{ capability, seatProject, seatId: agent.id, adapterType: agent.adapterType, canSeeSeat, routable,
+            seatName: seatDisplayName(agent.name, seat), selectedForRouting: selected === capability.id }];
+        });
       });
-    })),
+      const seatProjectIds = [...new Set(registrations.flatMap(row =>
+        row.seatProject && isUuidLike(row.seatProject) ? [row.seatProject] : [],
+      ))];
+      const projectNames = new Map<string, string>();
+      if (seatProjectIds.length) {
+        const rows = await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(
+          eq(projects.companyId, companyId), isNull(projects.archivedAt), inArray(projects.id, seatProjectIds),
+        ));
+        await Promise.all(rows.map(async project => {
+          if ((await access.decide({ actor: req.actor, action: "project:read",
+            resource: { type: "project", companyId, projectId: project.id } })).allowed) {
+            projectNames.set(project.id, project.name);
+          }
+        }));
+      }
+
+      const groups = new Map<string, { resource: HarnessResource; scopes: Set<OrganizationExtensionHarnessRegistration["scope"]>;
+        states: Set<DirectoryItem["states"][number]>; sharedRoles: Set<OrganizationExtensionHarnessRegistration["roles"][number]> }>();
+      const fields = harnessCapabilityInputSchema.shape;
+      for (const { capability, seatProject, seatId, seatName, adapterType, canSeeSeat, routable, selectedForRouting } of registrations) {
+        if (seatProject && !projectNames.has(seatProject)) continue;
+        const registrationId = `${seatId}:${capability.id}`;
+        const repository = fields.repository.safeParse(capability.repository).data;
+        const repositoryName = repository?.split("/").slice(1).filter(Boolean).at(-1);
+        const profile = fields.profile.safeParse(capability.profile).data;
+        const hasIdentity = !!(repositoryName && profile);
+        if (!hasIdentity && !canSeeSeat) continue;
+        const id = hasIdentity
+          ? "group-" + createHash("sha256").update(JSON.stringify([companyId, repository, capability.kind, profile])).digest("hex")
+          : registrationId;
+        const scope = seatProject ? "project" : "organization";
+        const roles = HARNESS_ROLES.filter(role => capability.roles.includes(role));
+        let group = groups.get(id);
+        if (!group) {
+          group = { resource: { kind: "harness", domain: capability.kind, repositoryName,
+            profile, roles: [], registrations: [] }, scopes: new Set(), states: new Set(), sharedRoles: new Set() };
+          groups.set(id, group);
+        }
+        group.scopes.add(scope);
+        group.states.add(routable ? "configured" : "available");
+        if (routable) for (const role of roles) group.sharedRoles.add(role);
+        if (canSeeSeat) {
+          group.resource.registrations.push({
+            id: registrationId, seatId, seatName, adapterType, selectedForRouting, scope, roles,
+            projectName: seatProject ? projectNames.get(seatProject) : undefined,
+            commit: fields.commit.safeParse(capability.commit).data?.slice(0, 12),
+            manifestDigest: fields.manifestDigest.safeParse(capability.manifestDigest).data?.slice(0, 12),
+          });
+          harnessAliases.set(registrationId, id);
+        }
+      }
+
+      return [...groups].map(([id, { resource, scopes, states, sharedRoles }]): DirectoryItem => {
+        const rows = resource.registrations.sort((a, b) => a.seatName.localeCompare(b.seatName, "zh-CN") || a.id.localeCompare(b.id));
+        resource.roles = HARNESS_ROLES.filter(role => states.has("configured") ? sharedRoles.has(role) : rows.some(row => row.roles.includes(role)));
+        const seatCount = new Set(rows.map(row => row.seatId)).size;
+        const name = resource.repositoryName && resource.profile
+          ? `${harnessLabels[resource.domain]} · ${resource.repositoryName} · ${resource.profile}`
+          : `${harnessLabels[resource.domain]} · ${rows[0]!.seatName}`;
+        return {
+          ...item({ id, name, runtimeState: "registered", state: states.has("configured") ? "configured" : "available",
+            scope: scopes.size > 1 ? "mixed" : scopes.has("project") ? "project" : "organization", resource, actions: [] }),
+          seatCount, states: [...states],
+        };
+      });
+    }),
   ]);
-  return { sources, items: groups.flat() };
+  return { sources, items: groups.flat(), harnessAliases };
 }
 
 function countBy(keys: string[]) {
