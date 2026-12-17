@@ -4,10 +4,10 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { HARNESS_REPOSITORY_MANAGEMENT_CAPABILITY } from "@paperclipai/shared";
-import { activityLog, agents, companies, createDb, issues, projects } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { platformAuthorization } from "../routes/dsp7-jira-dispatch.js";
-import { assertUniqueAutoIntake, createSeatJiraIntakeScheduler, matchesAutoIntake } from "./seat-jira-auto-intake.js";
+import { assertUniqueAutoIntake, createSeatJiraIntakeScheduler, matchesAutoIntake, verifyAutoIntakeStart } from "./seat-jira-auto-intake.js";
 import { findJiraReservation, findTaskJiraReservation } from "./seat-jira-identity.js";
 import { dsp7SeatRoutes } from "../routes/dsp7-seats.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -79,6 +79,29 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(activityLog).values({companyId,agentId:seat.id,entityType:"agent",entityId:seat.id,actorId:seatRule.ownerUserId,actorType:"user",action:"dsp7.jira.dispatch.configured",details:seatRule});
     return {...seat,machineId,machineFingerprint};
   }
+
+  it("rechecks the original seat, run and assignee when a started Jira ticket is in progress", async () => {
+    const { companyId, projectId } = await seedCompany("CONTINUE");
+    const seatRule = { ...rule, projectId, readyStatuses: ["待受理"] };
+    const seat = await seedSeat(companyId, seatRule);
+    const [task] = await db.insert(issues).values({ companyId, projectId, title: "原任务" }).returning();
+    const current = { ...ticket, fields: { ...ticket.fields, status: { name: "处理中", statusCategory: { key: "indeterminate" } } } };
+    vi.stubGlobal("fetch", async () => Response.json(current));
+    expect(matchesAutoIntake(seatRule, current)).toBe(false);
+    const start = () => verifyAutoIntakeStart(db, seat, ticket.key, task.id, "original");
+    await db.insert(activityLog).values({
+      companyId, agentId: seat.id, actorType: "agent", actorId: seat.id, entityType: "dsp7_jira_claim",
+      entityId: ticket.key, action: "dsp7.jira.reserved",
+      details: { taskId: task.id, seatId: seat.id, request: "original", jiraBaseUrl: rule.jiraBaseUrl },
+    });
+    await expect(start()).rejects.toThrow("不能自动开工");
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId: seat.id, contextSnapshot: { issueId: task.id }, startedAt: new Date(), status: "cancelled",
+    });
+    await expect(start()).resolves.toBeUndefined();
+    current.fields.assignee = { name: "other" };
+    await expect(start()).rejects.toThrow("不能自动开工");
+  });
 
   it("replaces only an unregistered request for a former assignee, even when a worker reads a stale search page", async () => {
     const { companyId, projectId } = await seedCompany("REASSIGN");

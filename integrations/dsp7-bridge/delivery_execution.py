@@ -529,7 +529,7 @@ def artifact_index(folder):
     return result
 
 
-def matches_completion_archive(content, folder, artifacts):
+def matches_completion_archive(content, folder, artifacts, *, required_files=frozenset({"completion-report.md"})):
     # Compare the archived files to the ticket without extracting untrusted paths.
     index={a['path']:a['sha256'] for a in artifacts}
     try:
@@ -550,7 +550,7 @@ def matches_completion_archive(content, folder, artifacts):
                 digest=hashlib.sha256(archive.read(member)).hexdigest()
                 expected=index[name] if name in index else hashlib.sha256(path.read_bytes()).hexdigest()
                 if digest!=expected:return False
-            return 'completion-report.md' in seen and 'completion-report.md' in index
+            return required_files <= seen and required_files <= index.keys()
     except (zipfile.BadZipFile,OSError,RuntimeError,NotImplementedError):
         return False
 

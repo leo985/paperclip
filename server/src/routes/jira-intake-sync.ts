@@ -5,7 +5,7 @@ import { z } from "zod";
 import { badRequest, conflict, forbidden } from "../errors.js";
 import { secretService } from "../services/secrets.js";
 import { canCreateSeatIntake } from "./dsp7-seat-owners.js";
-import { findTaskJiraReservation, jiraBaseUrl } from "../services/seat-jira-identity.js";
+import { findTaskJiraReservation, canContinueJiraTask, jiraBaseUrl } from "../services/seat-jira-identity.js";
 
 type Agent = typeof agents.$inferSelect;
 type Intake = { version: number; seat_id: string; jira_key: string; project_id: string; workspace_id?: string };
@@ -39,7 +39,7 @@ export function jiraIntakeReasons(rule: Record<string, any>, intake: Intake, fie
 
 /** Read Jira afresh; source state never fabricates execution completion. */
 export async function syncJiraIntake(db: Db, agent: Agent, task: typeof issues.$inferSelect, userId: string) {
-  const { intake } = readSeatIntake(agent, task);
+  const { raw, intake } = readSeatIntake(agent, task);
   const rule = agent.adapterConfig.dsp7JiraDispatch as Record<string, any> | undefined;
   if (!rule?.jiraSecretId) throw conflict("请先在席位接单设置中配置 Jira 连接和 PAT");
   const target = new URL(rule.jiraBaseUrl);
@@ -52,7 +52,11 @@ export async function syncJiraIntake(db: Db, agent: Agent, task: typeof issues.$
   if (!response.ok) throw badRequest(response.status === 401 || response.status === 403 ? "Jira PAT 无效或没有查询权限" : "Jira 同步失败（HTTP " + response.status + "）");
   const body = await response.json(); const f = body.fields;
   if (!f?.status?.name || !f.issuetype?.name) throw badRequest("Jira 返回数据缺少状态或工单类型");
-  const reasons = jiraIntakeReasons(rule, intake, f);
+  const continuing = [3, 4].includes(intake.version) && await canContinueJiraTask(db, {
+    companyId: agent.companyId, seatId: agent.id, taskId: task.id, key: intake.jira_key,
+    source: rule.jiraBaseUrl, request: raw,
+  }, rule.readyStatuses, f.status.name);
+  const reasons = jiraIntakeReasons(continuing ? { ...rule, readyStatuses: ["处理中"] } : rule, intake, f);
   const snapshot: JiraIntakeSnapshot = { jiraKey: intake.jira_key, summary: String(f.summary ?? ""), status: f.status.name, issueType: f.issuetype.name, assignee: f.assignee?.name ?? f.assignee?.accountId ?? null, assigneeName: f.assignee?.displayName ?? null, jiraUpdatedAt: f.updated ?? null, checkedAt: new Date().toISOString(), eligible: reasons.length === 0, reasons, ruleRevision: Number(rule.revision ?? 0) };
   const [last] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, agent.companyId), eq(activityLog.agentId, agent.id), eq(activityLog.entityId, task.id), eq(activityLog.action, "dsp7.jira.intake.synced"))).orderBy(desc(activityLog.createdAt)).limit(1);
   const comparable = (v: Record<string, unknown>) => JSON.stringify(Object.fromEntries(Object.entries(v).filter(([k]) => k !== "checkedAt").sort(([a], [b]) => a.localeCompare(b))));

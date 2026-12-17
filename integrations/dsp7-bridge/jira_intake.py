@@ -39,7 +39,16 @@ def git(repo, *args):
 
 
 
-def manual_rule(b,request,issue=None,allow_paused=False):
+def previously_started(b, key, task_id, details):
+    if not task_id or details.get('intake_task_id') != task_id or not details.get('seat_rule_intake'):
+        return False
+    return b.db.execute(
+        "SELECT 1 FROM events WHERE jira_key=? AND kind IN ('claimed','interactive_started') "
+        "AND run_id IS NOT NULL LIMIT 1", (key,)
+    ).fetchone() is not None
+
+
+def manual_rule(b,request,issue=None,allow_paused=False,*,started=False):
     """Use current saved seat scope without granting automatic execution."""
     from pilot import BridgeError, JiraIntakeDeferred
     from jira_dispatch import rule_for
@@ -54,7 +63,8 @@ def manual_rule(b,request,issue=None,allow_paused=False):
     if issue is not None:
         f=issue['fields']
         if (f['status'].get('statusCategory') or {}).get('key')=='done':raise BridgeError('已完成工单不能接入真实开发')
-        if f['status']['name'] not in rule['readyStatuses']:
+        continuing = started and f['status']['name'] == '处理中' and '待受理' in rule['readyStatuses']
+        if not continuing and f['status']['name'] not in rule['readyStatuses']:
             raise BridgeError('Jira 当前状态“'+f['status']['name']+'”不在席位允许状态内：'+'、'.join(rule['readyStatuses']))
         if f['issuetype']['name'] not in rule['issueTypes']:raise BridgeError('当前工单类型“'+f['issuetype']['name']+'”不在席位接单范围内')
     return rule
@@ -121,7 +131,8 @@ def process_requests(b):
                 if existing:
                     d=json.loads(existing['config'])
                     if existing['task_id']!=task['id'] or d.get('intake_task_id')!=task['id']:raise ValueError('该 Jira 已登记到另一任务，不能重复登记')
-                    if uses_seat_rule:manual_rule(b,request,b.jira_issue(key))
+                    if uses_seat_rule:
+                        manual_rule(b, request, b.jira_issue(key), started=previously_started(b, key, task['id'], d))
                     reserve(b,task['id'])
                     finish(b,task,request,d)
                     continue

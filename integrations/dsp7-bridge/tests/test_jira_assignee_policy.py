@@ -1,5 +1,8 @@
 """Platform dispatch chooses the executor independently of Jira assignees."""
 import copy
+import io
+import tempfile
+import zipfile
 from pathlib import Path
 import sys
 import unittest
@@ -26,6 +29,45 @@ class JiraAssigneePolicyTest(unittest.TestCase):
                     manual_rule(b, {**self.request, field: value}, self.issue)
             bad = copy.deepcopy(self.issue); bad['fields']['status']['name'] = '未允许状态'
             with self.assertRaises(BridgeError):manual_rule(b, self.request, bad)
+
+    def test_started_design_accepts_only_matching_local_output_and_unchanged_inputs(self):
+        with tempfile.TemporaryDirectory() as root, patch('seats.check'), patch('jira_dispatch.rule_for', return_value=self.rule):
+            key = self.request['jira_key']
+            folder = Path(root) / ('design-' + key)
+            folder.mkdir()
+            self.rule.update(readyStatuses=['待受理'], issueTypes=['系统设计'])
+            fields = self.issue['fields']
+            fields['issuetype']['name'] = '系统设计'
+            fields['status']['name'] = '处理中'
+            details = dict(workflow='design', intake_task_id='task', seat_rule_intake=True,
+                           project_id='project', repository_management='harness',
+                           state_path=str(folder/'state.json'), jira_fingerprint=jira_fingerprint(self.issue))
+            pilot = dict(task_id='task', jira_key=key, details=details, enabled=False)
+            bridge = Mock(cfg={'company_id': 'company'})
+            bridge.jira_issue.return_value = self.issue
+            bridge.pc.request.return_value = {'companyId': 'company', 'projectId': 'project',
+                                              'assigneeAdapterOverrides': {'useProjectWorkspace': False}}
+            started = bridge.db.execute.return_value.fetchone
+            started.return_value = None
+            with self.assertRaisesRegex(BridgeError, '允许状态'):
+                Bridge.validate_jira(bridge, pilot)
+            started.return_value = (1,)
+            self.assertEqual(Bridge.validate_jira(bridge, pilot), self.issue)
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, 'w') as archive:
+                for name in ['需求解析.md', '开发设计文档.md', '设计评审报告.md']:
+                    (folder/name).write_bytes(b'local')
+                    archive.writestr(folder.name + '/' + name, b'local')
+            bridge.read_jira_archive.return_value = output.getvalue()
+            fields['attachment'].append({'filename': folder.name + '-completedArtifacts.zip'})
+            self.assertEqual(Bridge.validate_jira(bridge, pilot), self.issue)
+            fields['attachment'].append({'filename': 'new-requirement.pdf'})
+            with self.assertRaisesRegex(BridgeError, '需求或附件变化'):
+                Bridge.validate_jira(bridge, pilot)
+            fields['attachment'].pop()
+            (folder/'开发设计文档.md').write_bytes(b'stale')
+            with self.assertRaisesRegex(BridgeError, '需求或附件变化'):
+                Bridge.validate_jira(bridge, pilot)
 
     def test_registered_pilot_continues_after_reassignment_and_clears_only_obsolete_error(self):
         b = Mock(); b.jira_issue.return_value = self.issue

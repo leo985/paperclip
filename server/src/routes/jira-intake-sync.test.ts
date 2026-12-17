@@ -17,7 +17,7 @@ const agent = { id: seatId, companyId: "company", status: "idle", adapterConfig:
 const task = { id: taskId, companyId: "company", projectId: "project", createdByUserId: "admin", status: "backlog", description: `人工补充说明\n<!-- DSP7-JIRA-INTAKE ${raw} -->` } as any;
 function fixture(rows: unknown[][]) {
   const updates: any[] = [], events: any[] = [];
-  const db: any = { select: () => { if (!rows.length) throw new Error("Unexpected query"); const result = rows.shift(); const chain: any = { then: (ok: any, no: any) => Promise.resolve(result).then(ok, no) }; for (const name of ["from", "where", "limit", "orderBy", "for"]) chain[name] = () => chain; return chain; }, update: () => ({ set: (data: any) => ({ where: async () => updates.push(data) }) }), insert: () => ({ values: async (data: any) => events.push(data) }) };
+  const db: any = { select: () => { if (!rows.length) throw new Error("Unexpected query"); const result = rows.shift(); const chain: any = { then: (ok: any, no: any) => Promise.resolve(result).then(ok, no) }; for (const name of ["from", "leftJoin", "where", "limit", "orderBy", "for"]) chain[name] = () => chain; return chain; }, update: () => ({ set: (data: any) => ({ where: async () => updates.push(data) }) }), insert: () => ({ values: async (data: any) => events.push(data) }) };
   db.transaction = (run: any) => run(db); return { db: db as Db, updates, events };
 }
 async function post(db: Db, path: string, body: unknown, seat = agent) {
@@ -30,6 +30,24 @@ async function post(db: Db, path: string, body: unknown, seat = agent) {
 }
 afterEach(() => { vi.unstubAllGlobals(); auth.allowed.mockReset().mockResolvedValue(true); auth.manager.mockReset().mockResolvedValue(true); });
 describe("Jira intake synchronization and bounded machine receipts", () => {
+  it("allows 处理中 only for the original registration with a started run", async () => {
+    const seat = { ...agent, adapterConfig: { ...agent.adapterConfig, dsp7JiraDispatch: {
+      ...rule, readyStatuses: ["待受理"], issueTypes: ["系统设计"],
+    } } };
+    const fields = { status: { name: "处理中", statusCategory: { key: "indeterminate" } }, issuetype: { name: "系统设计" } };
+    vi.stubGlobal("fetch", async () => Response.json({ fields }));
+    const claim = { details: { taskId, seatId, request: raw } };
+    const run = { id: "previous-run" };
+    const cancelled = { ...task, status: "cancelled" };
+    const sync = (rows: unknown[][]) => syncJiraIntake(fixture([...rows, []]).db, seat, cancelled, "admin");
+    expect((await sync([[]])).eligible).toBe(false);
+    expect((await sync([[{ details: { ...claim.details, seatId: "other" } }]])).eligible).toBe(false);
+    expect((await sync([[claim], []])).eligible).toBe(false);
+    expect((await sync([[claim], [run]])).eligible).toBe(true);
+    fields.status.statusCategory.key = "done";
+    expect((await sync([[claim], [run]])).eligible).toBe(false);
+    expect(seat.adapterConfig.dsp7JiraDispatch.readyStatuses).toEqual(["待受理"]);
+  });
   it("reads a reassignment afresh and preserves the distinction from execution", async () => {
     const responses = ["chenjj1708", "zhangzl"].map(name => new Response(JSON.stringify({ fields: { summary: "测试工单", status: { name: "修复中", statusCategory: { key: "indeterminate" } }, issuetype: { name: "线上问题" }, assignee: { name } } })));
     const fetcher = vi.fn(async () => responses.shift()!); vi.stubGlobal("fetch", fetcher);

@@ -269,6 +269,37 @@ def jira_fingerprint(issue):
     f=issue['fields']
     return digest({k:f.get(k) for k in ('summary','description','issuetype','parent','attachment')})
 
+def matches_registered_input(bridge, issue, details, started):
+    """Only remove an added, locally verified output from the registration comparison."""
+    expected = details['jira_fingerprint']
+    if jira_fingerprint(issue) == expected:
+        return True
+    if not started:
+        return False
+    from delivery_execution import matches_completion_archive
+
+    folder = Path(details['state_path']).parent
+    attachments = issue['fields'].get('attachment') or []
+    for index, item in enumerate(attachments):
+        if item.get('filename') != folder.name + '-completedArtifacts.zip':
+            continue
+        original = {**issue['fields'], 'attachment': attachments[:index] + attachments[index+1:]}
+        if jira_fingerprint({'fields': original}) != expected:
+            continue
+        content = bridge.read_jira_archive(item)
+        required = {'completion-report.md'}
+        if details['workflow'] == 'design':
+            required = {'需求解析.md', '开发设计文档.md', '设计评审报告.md'}
+        files = []
+        for name in required:
+            path = folder / name
+            if not path.is_file() or path.is_symlink() or not 0 < path.stat().st_size <= 10 * 1024 * 1024:
+                return False
+            files.append({'path': name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+        return matches_completion_archive(content, folder, files, required_files=required)
+    return False
+
+
 def harness_seat_kind(root):
     declaration = root / 'harness/seat.json'
     if not declaration.exists():
@@ -357,6 +388,42 @@ class Bridge:
         base,token=self.jira_config();return Api(base,token)
     def jira_issue(self,key):
         return self.jira().request('GET','/rest/api/2/issue/'+urllib.parse.quote(key,safe='-'))
+    def read_jira_archive(self, item):
+        # Jira attachment IDs are immutable. Cache one archive per bridge process,
+        # but compare its members with the current local files on every check.
+        base, token = self.jira_config()
+        name = item['filename']
+        attachment_id = item.get('id')
+        size = item.get('size')
+        if not re.fullmatch(r'[0-9]+', str(attachment_id)) or type(size) is not int or not 0 < size <= 10 * 1024 * 1024:
+            raise BridgeError('Jira 交付附件编号或大小无效')
+        url = base.rstrip('/') + '/secure/attachment/' + str(attachment_id) + '/' + urllib.parse.quote(name, safe='')
+        if item.get('content') != url:
+            raise BridgeError('Jira 交付附件来源不匹配')
+        cached = getattr(self, '_jira_archive', None)
+        if cached and cached[0] == url and len(cached[1]) == size:
+            return cached[1]
+        request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect)
+        try:
+            with opener.open(request, timeout=15) as response:
+                content = response.read(size + 1)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code in (408, 429) or error.code >= 500:
+                raise TransientApiError('Jira 交付附件读取失败，请稍后重试') from error
+            raise BridgeError('Jira 交付附件无法核验，请检查来源和读取权限') from error
+        except (OSError, http.client.IncompleteRead) as error:
+            raise TransientApiError('Jira 交付附件读取失败，请稍后重试') from error
+        if len(content) != size:
+            raise TransientApiError('Jira 交付附件未完整读取，请稍后重试')
+        self._jira_archive = (url, content)
+        return content
+
     def event(self,key,kind,data,run_id=None):
         with self.db:self.db.execute('INSERT INTO events(jira_key,run_id,kind,data,created_at) VALUES(?,?,?,?,?)',(key,run_id,kind,json.dumps(data,ensure_ascii=False),now()))
     def update(self,key,**fields):
@@ -391,13 +458,15 @@ class Bridge:
                     from jira_intake import git
                     if git(d['worktree'],'rev-parse','--path-format=absolute','--git-common-dir')!=git(d['source_repo'],'rev-parse','--path-format=absolute','--git-common-dir'):raise BridgeError('工作树不再属于该席位登记的源仓库')
         if TYPE_WORKFLOW.get(f['issuetype']['name'])!=d['workflow']:raise BridgeError('Jira 工单类型变化')
-        if jira_fingerprint(issue)!=d['jira_fingerprint']:raise BridgeError('Jira 需求或附件变化，停止自动续传并重新核验')
-        allowed_statuses=d['ready_statuses']
+        from jira_intake import manual_rule, previously_started
+        started = previously_started(self, pilot['jira_key'], pilot.get('task_id'), d)
         if d.get('seat_rule_intake'):
-            from jira_intake import manual_rule
-            rule=manual_rule(self,{'jira_key':pilot['jira_key'],'project_id':d['project_id'],'workspace_id':d.get('source_workspace_id')},issue,allow_paused=bool(pilot['enabled']))
-            allowed_statuses=rule['readyStatuses']
-        if f['status']['name'] not in allowed_statuses:raise BridgeError('Jira 状态不在明确授权的可执行范围')
+            request = {'jira_key': pilot['jira_key'], 'project_id': d['project_id'], 'workspace_id': d.get('source_workspace_id')}
+            manual_rule(self, request, issue, allow_paused=bool(pilot['enabled']), started=started)
+        elif f['status']['name'] not in d['ready_statuses']:
+            raise BridgeError('Jira 状态不在明确授权的可执行范围')
+        if not matches_registered_input(self, issue, d, started):
+            raise BridgeError('Jira 需求或附件变化，停止自动续传并重新核验')
         # Retire only errors from the removed assignee gate after all remaining
         # checks pass. This never enables a pilot or resumes a blocked task.
         if pilot.get('last_error') in ('Jira 经办人变化，需人工重新登记','Jira 已重新指派，停止自动接入','Jira 经办人与席位规则不一致，请核对 Jira 登录名和指派','Jira 经办人与席位规则不一致，请使用 Jira 登录名并核对指派'):

@@ -7,7 +7,7 @@ import { issueService } from "./issues.js";
 import { secretService } from "./secrets.js";
 import { assertDeliveryCodingAdmission } from "./delivery-admission.js";
 import { deliveryActiveIssueIdentity } from "./delivery-entry-scope.js";
-import { findJiraReservation, jiraBaseUrl, jiraIssueSourceMatches } from "./seat-jira-identity.js";
+import { findJiraReservation, canContinueJiraTask, jiraBaseUrl, jiraIssueSourceMatches } from "./seat-jira-identity.js";
 
 type Seat = typeof agents.$inferSelect;
 type Rule = {
@@ -63,14 +63,18 @@ async function jiraReader(db: Db, seat: Seat, rule: Rule) {
 
 type JiraReader = Awaited<ReturnType<typeof jiraReader>>;
 
-async function verifyJiraTicket(read: JiraReader, rule: Rule, key: string) {
+async function verifyJiraTicket(read: JiraReader, rule: Rule, key: string, canContinue?: (status: string) => Promise<boolean>) {
   const ticket = await read("issue/" + encodeURIComponent(key) + "?fields=assignee,status,issuetype") as Ticket;
-  if (ticket?.key !== key || !matchesAutoIntake(rule, ticket)) throw jiraIntakeDeferred("工单经办人、类型或状态已变化，不能自动开工");
+  const continuing = await canContinue?.(ticket?.fields?.status?.name ?? "");
+  if (ticket?.key !== key || !matchesAutoIntake(continuing ? { ...rule, readyStatuses: ["处理中"] } : rule, ticket)) throw jiraIntakeDeferred("工单经办人、类型或状态已变化，不能自动开工");
 }
 
-export async function verifyAutoIntakeStart(db: Db, seat: Seat, key: string) {
+export async function verifyAutoIntakeStart(db: Db, seat: Seat, key: string, taskId: string, request: string) {
   const rule = ruleOf(seat)!;
-  await verifyJiraTicket(await jiraReader(db, seat, rule), rule, key);
+  await verifyJiraTicket(await jiraReader(db, seat, rule), rule, key, status =>
+    canContinueJiraTask(db, {
+      companyId: seat.companyId, seatId: seat.id, taskId, key, source: rule.jiraBaseUrl, request,
+    }, rule.readyStatuses, status));
 }
 
 async function queueTicket(db: Db, seat: Seat, rule: Rule, key: string, read: JiraReader) {

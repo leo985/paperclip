@@ -321,7 +321,8 @@ def wrapper(args):
         prompt=sys.stdin.read(2*1024*1024+1)
         if len(prompt)>131072:raise BridgeError('启动上下文过大')
         d=pilot['details']
-        b.validate_jira(pilot);b.worktree_check(d)
+        verified_issue = b.validate_jira(pilot)
+        b.worktree_check(d)
         from harness_launch import launch_context, native_args, task_prompt
         context=launch_context(b,d,replay_cwd=os.getcwd())
         cwd=context['cwd'];source_cwd=context['source_cwd']
@@ -420,7 +421,13 @@ def wrapper(args):
         elif analysis:
             from analysis_execution import prompt as analysis_prompt
             prompt=analysis_prompt(analysis_context)
-        else:prompt=task_prompt(pilot['jira_key'],clean_prompt(prompt,platform_dispatch=bool(d.get('platform_dispatch'))),context)
+        else:
+            from pilot import jira_fingerprint
+            prompt = task_prompt(pilot['jira_key'], clean_prompt(prompt, platform_dispatch=bool(d.get('platform_dispatch'))), context)
+            if jira_fingerprint(verified_issue) != d['jira_fingerprint']:
+                prompt += ('\n\n接入桥已核对 Jira 交付压缩包与本机文件一致。先核对原工单领域状态、'
+                           '交付评论、流转和 Tracker 回执。复用已核验的成果和上传记录，'
+                           '按原流程从尚未完成的步骤继续，避免重复上传或重复提交。')
         if unattended:
             prompt+='\n\n席位启动前已核验执行登记。任务运行中不要调用 harness seat register 或 harness seat check 刷新登记；需要重新登记时，由席位负责人在空闲后处理。'
         initial_prompt=prompt+('' if managed else '\n\n本次为研发人员可见的交互会话。在领域操作前 inspect、claim；正式需求确认仍在 Jira。'+instruction+' 不要绕过领域门禁。')

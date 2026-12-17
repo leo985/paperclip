@@ -124,7 +124,7 @@ export async function platformAuthorization(db:Db,agent:Agent,task:typeof issues
  }
  if(["done","cancelled"].includes(task.status))throw forbidden("任务已结束或阻塞，不能自动启动");
  if(options.start && rule.intakePaused)throw jiraIntakeDeferred("席位已暂停接单，当前运行可继续");
- if(options.start && record.details.autoIntake===true)await verifyAutoIntakeStart(db,agent,intake.jira_key);
+ if(options.start && record.details.autoIntake===true)await verifyAutoIntakeStart(db,agent,intake.jira_key,task.id,raw!);
  return rule;
 }
 export async function dispatchAuthorization(db:Db,agent:Agent,task:typeof issues.$inferSelect,options:{start?:boolean}={}) {
@@ -247,7 +247,7 @@ export function dsp7JiraDispatchRoutes(db:Db,own:(req:Request)=>Promise<Agent>,b
    }
    if(action==="authorize"&&previousAutoIntake){
     assertAutoIntakeScope(rule,previousAutoIntake);
-    await verifyAutoIntakeStart(tx as unknown as Db,fresh,intake.jira_key);
+    await verifyAutoIntakeStart(tx as unknown as Db,fresh,intake.jira_key,task.id,raw!);
    }
    if(action==="authorize"&&retryingStartup&&!recoveringStartup&&previous?.details?.state==="authorized"){
     const reason=await startupRetryBlockedReason(tx as unknown as Db,fresh,task);
