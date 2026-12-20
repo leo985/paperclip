@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   agents, companies, createDb, deliverySnapshots, deliveryWorkflows, heartbeatRuns,
-  issues, managedBindings, managedContents, managedSessions, projects, type Db,
+  issueComments, issues, managedBindings, managedContents, managedSessions, projects, type Db,
 } from "@paperclipai/db";
 import type { DeliveryPlan, DeliveryStageRecord, DeliveryWorkflowConfig } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -22,6 +22,35 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   afterAll(async () => { await database?.cleanup(); });
 
+  it("accepts a scoped Tracker receipt once without reopening a completed task",async()=>{
+    const companyId=randomUUID(),seatId=randomUUID(),taskId=randomUUID(),runId=randomUUID(),machineId=randomUUID();
+    const machineFingerprint="b".repeat(64);
+    await db.insert(companies).values({id:companyId,name:"Tracker",issuePrefix:"TRR"});
+    await db.insert(agents).values({id:seatId,companyId,name:"Seat",role:"engineer",status:"idle",adapterType:"claude_local",
+      adapterConfig:{dsp7WebJiraIntake:true,dsp7Seat:{machineId,machineFingerprint}}});
+    await db.insert(issues).values({id:taskId,companyId,title:"Tracker",description:"DSP7-PILOT:ABC-1",assigneeAgentId:seatId,status:"done",completedAt:new Date()});
+    await db.insert(heartbeatRuns).values({id:runId,companyId,agentId:seatId,status:"succeeded",startedAt:new Date()});
+    await db.insert(managedSessions).values({companyId,taskId,runId,seatId,machineId,machineFingerprint,nativeSessionId:runId});
+    const app=express();
+    app.use(express.json());
+    app.use((req,_res,next)=>{req.actor={type:"agent",source:"agent_key",agentId:seatId,companyId,companyIds:[companyId]};next()});
+    app.use(managedSessionRoutes(db));
+    const send=(change={})=>request(app).post("/agents/"+seatId+"/managed-tracker-receipt").send({
+      seat_id:seatId,machine_id:machineId,machine_fingerprint:machineFingerprint,taskId,runId,jiraKey:"ABC-1",
+      ticketId:23,projectId:2,pendingUnit:true,pendingTiming:false,pendingComplexity:false,...change});
+    await send().expect(409);
+    await db.insert(issueComments).values({companyId,issueId:taskId,authorAgentId:seatId,createdByRunId:runId,body:"done\ntracker: allowed_degradation\nJira comment: 3"});
+    await send({machine_id:randomUUID()}).expect(403);
+    await send({jiraKey:"ABC-12"}).expect(403);
+    await send({runId:randomUUID()}).expect(409);
+    await send().expect(200);
+    await send().expect(200);
+    await send({pendingUnit:false}).expect(200);
+    const comments=await db.select().from(issueComments).where(eq(issueComments.issueId,taskId));
+    expect(comments).toHaveLength(3);
+    expect(comments.some(c=>c.body.includes("已归属"))).toBe(true);
+    expect((await db.select().from(issues).where(eq(issues.id,taskId)))[0].status).toBe("done");
+  });
   it("binds the current real delivery run without a legacy marker, and rejects a wrong dispatch or owner", async () => {
     const companyId = randomUUID(), projectId = randomUUID(), seatId = randomUUID(), machineId = randomUUID();
     const taskId = randomUUID(), runId = randomUUID(), dispatchId = randomUUID(), workflowId = randomUUID(), snapshotId = randomUUID();

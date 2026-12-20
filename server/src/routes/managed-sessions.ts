@@ -1,7 +1,7 @@
 import { analysisExecutions, deliveryWorkflows } from "@paperclipai/db";
 import { Router, type Request } from "express";
 import { and, asc, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
-import { activityLog, agents, heartbeatRuns, issues, managedSessions, managedBindings, managedStreams, managedEvents, managedContents, managedParts, managedQuality, managedTaskFacts, managedJiraWorkloads, type Db } from "@paperclipai/db";
+import { issueComments, activityLog, agents, heartbeatRuns, issues, managedSessions, managedBindings, managedStreams, managedEvents, managedContents, managedParts, managedQuality, managedTaskFacts, managedJiraWorkloads, type Db } from "@paperclipai/db";
 import { isLegacyClaudeTitleCoverage, MANAGED_BATCH_BYTES, MANAGED_PART_BYTES, managedBatchSchema, managedRegisterSchema, managedControlSchema, managedIdentitySchema, managedPartSchema, managedManifestSchema, managedMetadataSchemas } from "@paperclipai/shared";
 import { z } from "zod";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
@@ -66,6 +66,44 @@ export function managedSessionRoutes(db:Db) {
       if(!rule||rule.revision!==data.data.revision||!rule.jiraSecretId||rule.ownerUserId!==seatOwnerId(agent.adapterConfig.dsp7Seat as Record<string,unknown>))throw conflict("Jira 查询范围或负责人已变化");
       await tx.insert(managedJiraWorkloads).values({companyId:agent.companyId,seatId:agent.id,ownerUserId:rule.ownerUserId,total:data.data.total,revision:rule.revision,scope:{project:rule.jiraProjectKey,assignee:rule.jiraAssignee,issueTypes:rule.issueTypes,status:"statusCategory != Done"}});
     });res.json({ok:true});
+  });
+  router.post("/agents/:id/managed-tracker-receipt",async(req,res)=>{
+    const parsed=z.object({
+      taskId:z.string().uuid(),runId:z.string().uuid(),jiraKey:z.string().regex(/^[A-Z][A-Z0-9_]*-\d+$/).max(64),
+      ticketId:z.number().int().positive().safe(),projectId:z.number().int().positive().safe(),
+      pendingUnit:z.boolean(),pendingComplexity:z.boolean(),pendingTiming:z.boolean(),
+    }).safeParse(req.body);
+    if(!parsed.success)throw badRequest("Tracker 回执无效");
+    const v=parsed.data;
+    await db.transaction(async tx=>{
+      const agent=await own(req,tx as unknown as Db);
+      const [task]=await tx.select().from(issues).where(and(eq(issues.id,v.taskId),eq(issues.companyId,agent.companyId),
+        eq(issues.assigneeAgentId,agent.id),eq(issues.status,"done"))).for("update");
+      if(!task?.completedAt||!task.description?.split(/\r?\n/).some(line=>line.trim().endsWith("DSP7-PILOT:"+v.jiraKey))
+          || task.description.includes("明确模式：replay"))throw forbidden("仅允许原席位核验已交付的正式工单");
+      const [session]=await tx.select().from(managedSessions).where(and(eq(managedSessions.companyId,agent.companyId),
+        eq(managedSessions.taskId,task.id),eq(managedSessions.seatId,agent.id),eq(managedSessions.simulated,false)))
+        .orderBy(desc(managedSessions.startedAt)).limit(1);
+      if(!session||session.runId!==v.runId||session.machineId!==req.body.machine_id||
+          session.machineFingerprint!==req.body.machine_fingerprint)throw conflict("执行身份已变化");
+      const scope=and(eq(issueComments.companyId,agent.companyId),eq(issueComments.issueId,task.id),
+        eq(issueComments.authorAgentId,agent.id),sql`${issueComments.deletedAt} IS NULL`);
+      const [proof]=await tx.select({id:issueComments.id}).from(issueComments).where(and(scope,
+        eq(issueComments.createdByRunId,v.runId),sql`position(${"\ntracker: allowed_degradation\n"} in ${issueComments.body}) > 0`)).limit(1);
+      if(!proof)throw conflict("未找到该运行的降级交付记录");
+      const prefix="Tracker 补报 · "+v.jiraKey+" · ";
+      const body=prefix+(v.pendingUnit?"已入库，待归属":"已入库，已归属")+
+        (v.pendingComplexity?"，复杂度待评估":"")+(v.pendingTiming?"，耗时待核验":"")+" · 记录 #"+v.ticketId;
+      const [last]=await tx.select({body:issueComments.body}).from(issueComments).where(and(scope,
+        sql`position(${prefix} in ${issueComments.body}) = 1`)).orderBy(desc(issueComments.createdAt)).limit(1);
+      if(last?.body===body)return;
+      // A receipt is not a request to run the task again. No checkout or wakeup.
+      const [comment]=await tx.insert(issueComments).values({companyId:agent.companyId,issueId:task.id,
+        authorAgentId:agent.id,authorType:"agent",body}).returning({id:issueComments.id});
+      await tx.insert(activityLog).values({companyId:agent.companyId,agentId:agent.id,actorType:"agent",actorId:agent.id,
+        action:"dsp7.tracker.receipt",entityType:"issue",entityId:task.id,details:{...v,commentId:comment.id}});
+    });
+    res.json({ok:true});
   });
   router.post("/agents/:id/managed-task-quality",async(req,res)=>{
     const data=z.object({taskId:z.string().uuid(),jiraKey:z.string().regex(/^[A-Z][A-Z0-9_]*-\d+$/),windowDays:z.literal(14),source:z.literal("jira-explicit-links"),defects:z.array(z.object({key:z.string().regex(/^[A-Z][A-Z0-9_]*-\d+$/),createdAt:z.string().datetime({offset:true}),severity:z.string().max(100)})).max(1000)}).safeParse(req.body);

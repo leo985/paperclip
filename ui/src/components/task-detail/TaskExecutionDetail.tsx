@@ -1,3 +1,4 @@
+import { TrackerReportStatus } from "./TrackerReportStatus";
 import { deliveryWorkflowApi } from "@/api/delivery-workflows";
 import { DeliveryWorkflowTaskLink } from "./DeliveryWorkflowTaskLink";
 import { useQuery } from "@tanstack/react-query";
@@ -125,6 +126,7 @@ export function TaskExecutionDetail({ issue }: { issue: Issue }) {
           />
           <DeliveryWorkflowTaskLink companyId={issue.companyId} taskId={issue.id}/>
           <p>任务状态：{statuses[issue.status] ?? issue.status}</p>
+          <TrackerReportStatus issue={issue} />
           <p className="text-xs text-muted-foreground">
             任务状态、实际执行与正式交付分别核对。
           </p>

@@ -766,3 +766,11 @@ python integrations/dsp7-bridge/probe_deepseek_harness.py --model deepseek-v4-fl
 ```sh
 python -m unittest discover -s integrations/dsp7-bridge/tests -p test_probe_deepseek_harness.py
 ```
+
+### Tracker 历史补报
+
+研发席位后台逐单扫描已登记的正式完成事件。仅处理最后一次完成回执明确标记为 `allowed_degradation`、本地降级记录存在、平台仍已完成且仍归属当前席位的任务。会复核 Jira、Tracker 项目及统计代次。无业务单元时通过 `reconcile_degraded` 写入项目内的待归属单元。已有正式归属不会被覆盖，补齐本机业务单元后沿用原 ID，人工在 Tracker 分配也会保留。无可信工时保留空值。完成日期优先取领域记录，缺失时取原完成回执日期，禁止用补报日期代替。
+
+补报成功回读后写入 `tracker-recovery.json`，保留原始降级凭证。任务详情分开展示任务和 Tracker 状态。检查席位设备诊断的 Tracker 历史补报项可定位失败阶段。每分钟最多启动一次扫描，异常约两分钟后重试，待归属或缺度量的记录约半小时后复核。
+
+当知言拒绝为未暂停的绑定生成快照时，接入桥按项目、工单、会话和 Agent 逐条核对。只有本机同任务会话明确记录退出、计时开始落在会话内且进程已退出时，才在原会话目录保存绑定证据，并调用知言按原退出时间暂停。其余绑定保留，诊断仅显示分类与数量。缺失的度量不补零，分批补报省略空明细数组，避免清除已有记录。

@@ -891,6 +891,10 @@ Jira: {self.jira_config()[0]}/browse/{pilot['jira_key']}
             from quality_collection import tick as quality_tick
             quality_tick(self)
         except (BridgeError,ValueError,OSError):errors.append({'quality_error':'Jira 质量关联未更新，页面保留无数据或已有快照'})
+        try:
+            from tracker_recovery import schedule
+            schedule(self)
+        except (OSError,sqlite3.Error):errors.append({'tracker_recovery_error':'历史回执扫描启动失败，继续保留原记录'})
         return errors
     def current_pilot(self):
         task_id=self.env['PAPERCLIP_TASK_ID'];row=self.db.execute('SELECT jira_key FROM pilots WHERE task_id=?',(task_id,)).fetchone()

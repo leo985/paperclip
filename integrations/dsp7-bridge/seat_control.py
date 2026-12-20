@@ -506,6 +506,10 @@ def tick(b):
             if failures:
                 reported = [c for c in reported if not c['id'].startswith('task_state:')]
                 reported.append({**failures[0], 'message': f"共 {len(failures)} 项工单状态解析失败。" + failures[0]['message']})
+        from tracker_recovery import diagnostic as tracker_check
+        tracker = tracker_check(b)
+        if tracker and len(reported)<12:
+            reported = [*reported,tracker]
         return api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-heartbeat',
                            {**identity(b), **presence, 'checks': reported})
     response=publish_presence()
