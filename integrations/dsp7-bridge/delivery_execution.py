@@ -517,26 +517,32 @@ def prompt(c):
       '测试环境准入引用（执行前仍需按 Harness 核验访问和待测构建）：'+c['environmentReference'])
 
 
+def is_artifact_path(relative):
+    return (not any(part.startswith('.') for part in relative.parts)
+            and relative.name not in ('delivery-question.json','delivery-design-rework.json')
+            and relative.suffix.lower() in ('.md','.json','.docx','.xlsx','.pdf','.html','.txt','.csv'))
+
+
 def artifact_index(folder):
     result=[]
     for p in sorted(folder.rglob('*')):
         if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(folder.resolve()):continue
-        if any(x.startswith('.') for x in p.relative_to(folder).parts) or p.name in ('delivery-question.json','delivery-design-rework.json'):continue
-        if p.suffix.lower() not in ('.md','.json','.docx','.xlsx','.pdf','.html','.txt','.csv'):continue
+        if not is_artifact_path(p.relative_to(folder)):continue
         if p.stat().st_size==0 or p.stat().st_size>10*1024*1024:continue
         result.append({'path':p.relative_to(folder).as_posix(),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()})
         if len(result)>100:raise BridgeError('交付物过多，请核对工单目录')
     return result
 
 
-def matches_completion_archive(content, folder, artifacts, *, required_files=frozenset({"completion-report.md"})):
+def matches_completion_archive(content, folder, artifacts, *, required_files=frozenset()):
     # Compare the archived files to the ticket without extracting untrusted paths.
-    index={a['path']:a['sha256'] for a in artifacts}
+    index={a['path']:a['sha256'] for a in artifacts or ()}
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
             members=archive.infolist()
             if len(members)>256 or sum(m.file_size for m in members)>32*1024*1024:return False
             seen=set()
+            has_evidence=False
             for member in members:
                 if member.is_dir():continue
                 prefix=folder.name+'/'
@@ -550,7 +556,13 @@ def matches_completion_archive(content, folder, artifacts, *, required_files=fro
                 digest=hashlib.sha256(archive.read(member)).hexdigest()
                 expected=index[name] if name in index else hashlib.sha256(path.read_bytes()).hexdigest()
                 if digest!=expected:return False
-            return required_files <= seen and required_files <= index.keys()
+                # Recovery checks local files directly. Delivery also binds evidence to the receipt index.
+                if (member.file_size and path.name not in METRICS_ARTIFACTS and is_artifact_path(Path(name))
+                        and (artifacts is None or name in index)):
+                    has_evidence=True
+            if required_files:
+                return required_files <= seen and required_files <= index.keys()
+            return has_evidence
     except (zipfile.BadZipFile,OSError,RuntimeError,NotImplementedError):
         return False
 

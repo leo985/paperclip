@@ -118,6 +118,8 @@ python3 pilot.py enable ATSES-XXXXX --confirm-no-other-executor
 
 `register` 不启用任务；`enable` 后监督服务会调度。钉钉模式需在配置设置 `notifications=dingtalk`，并在登记时显式提供 `--allow-notifications`；发送仍需有效 Webhook 和接收人映射。首次试点的“无其他执行者”需要负责人检查；第一期不能拦截完全不遵守该锁的历史人工 Claude 会话。
 
+已启动的非设计工单恢复执行、编码交付回执核验时，同工单 completedArtifacts.zip 中可使用测试报告、评审报告等非空交付物，无需单独生成 completion-report.md。包内文件仍须与本机逐项一致，空包或仅含运行状态和计时数据的包不能通过校验。
+
 需求或附件变化后保持阻塞，不自动更新旧指纹。修复环境／接口问题后，通过人工核验重试，不自动重新执行失败的开发：
 
 ```bash

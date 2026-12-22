@@ -326,6 +326,19 @@ class DeliveryExecutionTest(unittest.TestCase):
   self.assertIsNone(delivery.coding_completion_comment({'stage':'coding','intent':'code-review'},state))
   current['确认编号']='REQ-123'
   self.assertIsNone(delivery.coding_completion_comment({'stage':'coding'},state))
+ def test_completion_archive_requires_nonempty_delivery_evidence_without_fixed_filename(self):
+  import io,zipfile
+  for files,expected in [({},False),({'state.json':b'{}'},False),({'review-report.md':b''},False),
+                         ({'review-report.md':b'passed','state.lock':b''},True)]:
+   with self.subTest(files=files):
+    buffer=io.BytesIO()
+    with zipfile.ZipFile(buffer,'w') as archive:
+     for name,value in files.items():
+      (self.ticket/name).write_bytes(value)
+      archive.writestr(self.ticket.name+'/'+name,value)
+    for artifacts in (None,delivery.artifact_index(self.ticket)):
+     self.assertEqual(delivery.matches_completion_archive(buffer.getvalue(),self.ticket,artifacts),expected)
+    self.assertFalse(delivery.matches_completion_archive(buffer.getvalue(),self.ticket,[]))
  def test_completion_archive_matches_report_and_rejects_stale_or_foreign_members(self):
   import io,zipfile
   (self.ticket/'completion-report.md').write_bytes(b'report')

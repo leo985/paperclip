@@ -287,7 +287,7 @@ def matches_registered_input(bridge, issue, details, started):
         if jira_fingerprint({'fields': original}) != expected:
             continue
         content = bridge.read_jira_archive(item)
-        required = {'completion-report.md'}
+        required = set()
         if details['workflow'] == 'design':
             required = {'需求解析.md', '开发设计文档.md', '设计评审报告.md'}
         files = []
@@ -296,7 +296,7 @@ def matches_registered_input(bridge, issue, details, started):
             if not path.is_file() or path.is_symlink() or not 0 < path.stat().st_size <= 10 * 1024 * 1024:
                 return False
             files.append({'path': name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
-        return matches_completion_archive(content, folder, files, required_files=required)
+        return matches_completion_archive(content, folder, files if required else None, required_files=required)
     return False
 
 

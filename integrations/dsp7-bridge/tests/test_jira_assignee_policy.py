@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pilot import Bridge, BridgeError, jira_fingerprint
+from pilot import matches_registered_input, Bridge, BridgeError, jira_fingerprint
 from jira_intake import manual_rule
 from jira_dispatch import authorized
 
@@ -29,6 +29,25 @@ class JiraAssigneePolicyTest(unittest.TestCase):
                     manual_rule(b, {**self.request, field: value}, self.issue)
             bad = copy.deepcopy(self.issue); bad['fields']['status']['name'] = '未允许状态'
             with self.assertRaises(BridgeError):manual_rule(b, self.request, bad)
+
+    def test_started_coding_accepts_matching_test_report_without_completion_report(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / 'feature-ATSES-534685'
+            folder.mkdir()
+            details = dict(workflow='jira-feature-dev', state_path=str(folder / 'state.json'),
+                           jira_fingerprint=jira_fingerprint(self.issue))
+            self.issue['fields']['attachment'].append({'filename': folder.name + '-completedArtifacts.zip'})
+            bridge = Mock()
+            report = folder / 'test-execution-report.md'
+            report.write_bytes(b'41 passed')
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, 'w') as archive:
+                archive.write(report, folder.name + '/' + report.name)
+            bridge.read_jira_archive.return_value = output.getvalue()
+            self.assertTrue(matches_registered_input(bridge, self.issue, details, True))
+            self.assertFalse(matches_registered_input(bridge, self.issue, details, False))
+            report.write_bytes(b'40 passed')
+            self.assertFalse(matches_registered_input(bridge, self.issue, details, True))
 
     def test_started_design_accepts_only_matching_local_output_and_unchanged_inputs(self):
         with tempfile.TemporaryDirectory() as root, patch('seats.check'), patch('jira_dispatch.rule_for', return_value=self.rule):
