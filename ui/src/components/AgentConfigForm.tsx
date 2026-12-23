@@ -886,7 +886,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const inheritedEnvironmentLabel = instanceDefaultEnvironment
     ? environmentDisplayLabel(instanceDefaultEnvironment)
     : managedSandboxOnly
-      ? "Paperclip Computer"
+      ? "智研 Computer"
       : "Local";
 
   const runnerProvider = adapterType === "paperclip_runner"

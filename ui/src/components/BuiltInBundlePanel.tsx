@@ -212,7 +212,7 @@ function driftDetail(resource: BuiltInManagedResourceState): string | undefined 
     case "operator_modified":
       return "You've edited this. Your changes are kept until you reset.";
     case "stock_update_available":
-      return "Paperclip shipped a newer default.";
+      return "智研 shipped a newer default.";
     case "missing":
       return "Not materialized yet — recreate it from the shipped default.";
     default:

@@ -1102,7 +1102,7 @@ export function SuccessfulRunHandoffCommentCallout({
           softBreaks
           onImageClick={onImageClick}
         >
-          {text}
+          {text.replace(/\bPaperclip\b/g, "智研")}
         </MarkdownBody>
       </div>
     </div>
@@ -3507,14 +3507,14 @@ function SystemNoticeCommentContent({
       ? (agentMap?.get(runAgentId)?.name ?? null)
       : null;
     if (authorType === "system") {
-      const label = runAgentName ?? "Paperclip";
+      const label = runAgentName ?? "智研";
       if (runAgentId && runId)
         return { label, href: `/agents/${runAgentId}/runs/${runId}` };
       return { label };
     }
     if (runAgentId && runId) {
       return {
-        label: authorName ?? runAgentName ?? "Paperclip",
+        label: authorName ?? runAgentName ?? "智研",
         href: `/agents/${runAgentId}/runs/${runId}`,
       };
     }
@@ -3531,7 +3531,9 @@ function SystemNoticeCommentContent({
         softBreaks
         onImageClick={onImageClick}
       >
-        {bodyText}
+        {isSuccessfulRunHandoffComment(bodyText)
+          ? bodyText.replace(/\bPaperclip\b/g, "智研")
+          : bodyText}
       </MarkdownBody>
     ),
     timestamp: toValidIsoString(message.createdAt),

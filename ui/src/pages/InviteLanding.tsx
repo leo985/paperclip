@@ -288,7 +288,7 @@ export function InviteLandingPage() {
     Boolean(invite?.companyId) &&
     companyList.some((company) => company.id === invite?.companyId);
   const companyName = invite?.companyName?.trim() || null;
-  const companyDisplayName = companyName || "this Paperclip company";
+  const companyDisplayName = companyName || "this 智研 company";
   const companyLogoUrl = invite?.companyLogoUrl?.trim() || null;
   const invitedByUserName = invite?.invitedByUserName?.trim() || null;
   const inviteMessage = invite?.inviteMessage?.trim() || null;
@@ -817,7 +817,7 @@ export function InviteLandingPage() {
                       ? uiTextFormat("Granting your access to __PCVAR0__.", [companyDisplayName])
                       : isCurrentMember
                       ? uiTextFormat("This account already belongs to __PCVAR0__.", [companyDisplayName])
-                      : uiTextFormat("This will __PCVAR0__.", [invite.inviteType === "bootstrap_ceo" ? "finish setting up Paperclip" : `grant or complete your access to ${companyDisplayName}`])}
+                      : uiTextFormat("This will __PCVAR0__.", [invite.inviteType === "bootstrap_ceo" ? "finish setting up 智研" : `grant or complete your access to ${companyDisplayName}`])}
                   </p>
                 </div>
                 {error ? <p className="text-xs text-red-400">{error}</p> : null}

@@ -741,7 +741,7 @@ function ProviderConnectStep({
       setPrivateKeyFileError(
         error instanceof Error
           ? error.message
-          : "Paperclip couldn't read that file. Choose the .pem file again or paste the private key.",
+          : "智研 couldn't read that file. Choose the .pem file again or paste the private key.",
       );
     } finally {
       if (privateKeyReadGuard.isCurrent(readRevision)) {
@@ -799,7 +799,7 @@ features:
     messages_tab_enabled: true
     messages_tab_read_only_enabled: false
   agent_view:
-    agent_description: "Work with a Paperclip agent in a task-backed conversation."
+    agent_description: "Work with a 智研 agent in a task-backed conversation."
   bot_user:
     display_name: ${JSON.stringify(slackBotName)}
   slash_commands:
@@ -1056,7 +1056,7 @@ settings:
           </Button>
         </div>
         {endpointValue(
-          "Paperclip messaging endpoint",
+          "智研 messaging endpoint",
           endpoint.setup?.messagingEndpoint,
         )}
         {field("clientId", "Application / Client ID", "text")}
@@ -1181,10 +1181,10 @@ settings:
           </ol>
         )}
         {endpointValue(
-          "Paperclip homepage URL",
+          "智研 homepage URL",
           publicOrigin(endpoint.setup?.webhookUrl),
         )}
-        {endpointValue("Paperclip webhook URL", endpoint.setup?.webhookUrl)}
+        {endpointValue("智研 webhook URL", endpoint.setup?.webhookUrl)}
         <Button
           variant="outline"
           onClick={() =>
@@ -1396,7 +1396,7 @@ settings:
           <summary className="cursor-pointer text-muted-foreground">{uiText("Troubleshooting")}</summary>
           <div className="mt-3 space-y-3">
             <p className="text-muted-foreground">{uiText("If the Request URL is missing or different, paste this URL into Event Subscriptions. If verification fails, check that your public HTTPS server is reachable and your Signing Secret is correct.")}</p>
-            {endpointValue("Paperclip webhook URL", endpoint.setup?.webhookUrl)}
+            {endpointValue("智研 webhook URL", endpoint.setup?.webhookUrl)}
           </div>
         </details>
         <div className="flex items-center justify-between gap-3">
@@ -1721,7 +1721,7 @@ function TryStep({
   const instructions =
     provider === "imessage-photon" ? [
       photonAllocation === "shared" ? "In your Photon project, enroll your sender in Users and find its assigned number in Get started. Send a fresh message to that number from Apple Messages." : `Open Apple Messages and send a fresh message to ${botUsername ?? botLabel ?? "the dedicated number"}.`,
-      "Link the discovered sender to a Paperclip person in Access, then send a fresh request.",
+      "Link the discovered sender to a 智研 person in Access, then send a fresh request.",
       "Wait for the agent’s actual reply. Setup completes after that reply is delivered.",
       ...(photonAllocation === "shared" ? ["This Pro-compatible channel supports DMs only. Group messages cannot start work."] : ["For a group: add the number in Messages, send a message, enable the discovered group in Settings, then send a fresh request."]),
     ] : provider === "discord"

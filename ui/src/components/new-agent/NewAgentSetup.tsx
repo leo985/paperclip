@@ -647,7 +647,7 @@ function Setup({
                   ·{" "}
                   {runnerProvider === "codex"
                     ? uiText("Native app server runner")
-                    : "Paperclip Runner"}
+                    : "智研 Runner"}
                 </span>
               )}
             </div>

@@ -65,7 +65,7 @@
 
 ## 2. 开发一个普通系统插件
 
-以下命令从当前 Paperclip 仓库根目录执行，假设已安装 `paperclipai` CLI。使用本分支的 SDK 可获得与分支宿主匹配的类型和协议。
+以下命令从当前智研仓库根目录执行，假设已安装 `paperclipai` CLI。使用本分支的 SDK 可获得与分支宿主匹配的类型和协议。
 
 ```bash
 # 终端一：启动开发实例
@@ -101,7 +101,7 @@ Worker 和同源 UI 都按受信代码安装。Worker 调宿主的权限由 capa
 
 ### Agent 工作看板扩展
 
-原生 Paperclip 的 Dashboard 页面提供 `dashboardWidget` 插槽。插件在 manifest 中声明 `ui.dashboardWidget.register` 和对应的 `dashboardWidget` 插槽，在 UI 包中按 `exportName` 导出 React 组件。宿主向组件提供当前组织上下文，插件可以通过 SDK 和宿主授权接口读取 Agent、任务及运行信息，并展示指标、待处理事项或自定义图表。查询与操作须校验当前组织及用户权限。完整声明和组件示例见 [Hello World 示例](../../packages/plugins/examples/plugin-hello-world-example/README.md) 和 [综合示例](../../packages/plugins/examples/plugin-kitchen-sink-example/README.md)。
+智研的 Dashboard 页面提供 `dashboardWidget` 插槽。插件在 manifest 中声明 `ui.dashboardWidget.register` 和对应的 `dashboardWidget` 插槽，在 UI 包中按 `exportName` 导出 React 组件。宿主向组件提供当前组织上下文，插件可以通过 SDK 和宿主授权接口读取 Agent、任务及运行信息，并展示指标、待处理事项或自定义图表。查询与操作须校验当前组织及用户权限。完整声明和组件示例见 [Hello World 示例](../../packages/plugins/examples/plugin-hello-world-example/README.md) 和 [综合示例](../../packages/plugins/examples/plugin-kitchen-sink-example/README.md)。
 
 需要自己的地址、完整筛选或专用操作时，使用 `page` 插槽提供独立插件页面。当前仪表盘挂载点提供组织上下文，插件需要自行选择要展示的 Agent。Agent 详情页以及待我处理工作台当前没有专用的 Agent 看板插槽，在这些页面内嵌组件需要扩展宿主页面和插件契约。[开发独立任务看板](#开发独立任务看板)
 

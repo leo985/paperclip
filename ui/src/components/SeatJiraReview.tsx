@@ -72,7 +72,7 @@ export function SeatJiraReview({companyId, flowId, stage, refresh}: {
   });
   if (denied && viewer.data?.user && viewer.data.user.id !== stage.reviewerUserId) {
     return <p role="status" className="rounded-md border border-border p-3 text-sm">
-      当前登录账号为 {viewer.data.user.name}。请指定评审人使用本人的 Paperclip 账号打开此节点。
+      当前登录账号为 {viewer.data.user.name}。请指定评审人使用本人的智研账号打开此节点。
       可在右上角「个人菜单」退出登录，或在无痕窗口登录评审账号。
     </p>;
   }

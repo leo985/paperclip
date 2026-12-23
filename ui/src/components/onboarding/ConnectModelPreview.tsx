@@ -108,7 +108,7 @@ export function ConnectModelPreview({
           <OnboardingHeading
             center
             title={uiText("Connect a model")}
-            lede="Paperclip works with your existing subscription or API keys."
+            lede="智研 works with your existing subscription or API keys."
           />
         </div>
 

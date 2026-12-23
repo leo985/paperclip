@@ -74,7 +74,7 @@ interface EnvironmentDescriptor {
 
 const localEnvironmentDescriptor: EnvironmentDescriptor = {
   label: uiText("Local"),
-  detail: "Paperclip host",
+  detail: "智研 host",
   title: uiText("Local - Paperclip host"),
 };
 
@@ -136,11 +136,11 @@ function describeEnvironment(
   capabilities?: EnvironmentCapabilities | null,
 ): EnvironmentDescriptor {
   const detail = isPlatformManagedEnvironment(environment)
-    ? "Managed by Paperclip"
+    ? "Managed by 智研"
     : environment.driver === "sandbox"
       ? `${getSandboxProviderLabel(environment, capabilities)} sandbox provider`
       : environment.driver === "local"
-        ? "Paperclip host"
+        ? "智研 host"
         : formatEnvironmentDriver(environment.driver);
 
   return {

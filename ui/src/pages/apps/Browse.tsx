@@ -346,7 +346,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         title: uiText("Connection removed"),
         body:
           target.kind === "chat"
-            ? `${target.providerName} is disconnected. Existing Paperclip tasks remain available.`
+            ? `${target.providerName} is disconnected. Existing 智研 tasks remain available.`
             : target.remainingConnectionCount > 0
             ? `${target.providerName} still has ${target.remainingConnectionCount} active ${target.remainingConnectionCount === 1 ? "connection" : "connections"} available to agents.`
             : `${target.providerName} is no longer available to agents through this connection. Its saved credentials were deleted.`,

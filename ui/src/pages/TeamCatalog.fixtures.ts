@@ -12,7 +12,7 @@ import type {
 // ---------------------------------------------------------------------------
 
 export const sampleTeam: CatalogTeam = {
-  id: "paperclipai:bundled:company-defaults:core-exec-team",
+  id: "paperclip:bundled:company-defaults:core-exec-team",
   key: "paperclipai/bundled/company-defaults/core-exec-team",
   kind: "bundled",
   category: "company-defaults",
@@ -67,7 +67,7 @@ export const sampleTeam: CatalogTeam = {
 
 export const optionalTeam: CatalogTeam = {
   ...sampleTeam,
-  id: "paperclipai:optional:software-development:platform-pod",
+  id: "paperclip:optional:software-development:platform-pod",
   key: "paperclipai/optional/software-development/platform-pod",
   kind: "optional",
   category: "software-development",
@@ -84,7 +84,7 @@ export const optionalTeam: CatalogTeam = {
 
 export const warnTeam: CatalogTeam = {
   ...sampleTeam,
-  id: "paperclipai:optional:research:lab-with-local-source",
+  id: "paperclip:optional:research:lab-with-local-source",
   slug: "lab-with-local-source",
   name: "Research Lab (local source)",
   kind: "optional",
@@ -133,7 +133,7 @@ export const onboardingTeams: CatalogTeam[] = [
   },
   {
     ...sampleTeam,
-    id: "paperclipai:bundled:company-defaults:growth-pod",
+    id: "paperclip:bundled:company-defaults:growth-pod",
     key: "paperclipai/bundled/company-defaults/growth-pod",
     slug: "growth-pod",
     name: "Growth Pod",
@@ -149,7 +149,7 @@ export const onboardingTeams: CatalogTeam[] = [
   },
   {
     ...sampleTeam,
-    id: "paperclipai:bundled:company-defaults:support-pod",
+    id: "paperclip:bundled:company-defaults:support-pod",
     key: "paperclipai/bundled/company-defaults/support-pod",
     slug: "support-pod",
     name: "Support Pod",

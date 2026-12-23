@@ -17,4 +17,17 @@ describe("interface languages", () => {
     expect(uiTextFormat("No __PCVAR0__ available", [value])).toContain(value);
     expect(uiText("unregistered fixture label")).toBe("unregistered fixture label");
   });
+
+  it("uses the 智研 brand in both interface languages and preserves webhook header names", async () => {
+    const brandLabel = "Sign in to Paperclip";
+    const webhookHelp = "Sign the timestamp, a period, and the exact JSON body with HMAC-SHA256. Send X-Paperclip-Timestamp and X-Paperclip-Signature: sha256=<signature>.";
+
+    for (const language of ["zh-CN", "en"]) {
+      await i18n.changeLanguage(language);
+      expect(uiText(brandLabel)).toContain("智研");
+      expect(uiText(brandLabel)).not.toContain("Paperclip");
+      expect(uiText(webhookHelp)).toContain("X-Paperclip-Timestamp");
+      expect(uiText(webhookHelp)).toContain("X-Paperclip-Signature");
+    }
+  });
 });

@@ -53,8 +53,8 @@ export function DevRestartBanner({ devServer }: { devServer?: DevServerHealthSta
   async function requestRestartNow() {
     const warning =
       currentDevServer.activeRunCount > 0
-        ? `Restart Paperclip now? This may interrupt ${activeRunLabel}.`
-        : "Restart Paperclip now?";
+        ? `Restart 智研 now? This may interrupt ${activeRunLabel}.`
+        : "Restart 智研 now?";
     if (!window.confirm(warning)) return;
 
     setRestartPending(true);

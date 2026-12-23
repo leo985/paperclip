@@ -82,7 +82,7 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     recommended: true,
   },
   paperclip_runner: {
-    label: "Paperclip Runner",
+    label: "智研 Runner",
     description: uiText("Experimental Rust runner with a Codex provider"),
     icon: Cpu,
     experimental: true,

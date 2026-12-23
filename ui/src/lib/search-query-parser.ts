@@ -44,7 +44,7 @@ export const SEARCH_OPERATOR_SUGGESTIONS: SearchOperatorSuggestion[] = [
   { token: "status:todo", label: uiText("Open todo tasks"), description: uiText("Filter by task status") },
   { token: "status:blocked", label: uiText("Blocked tasks"), description: uiText("Find blocked work") },
   { token: "assignee:me", label: uiText("Assigned to me"), description: uiText("Use your current board user") },
-  { token: "project:\"Paperclip App\"", label: uiText("Project name"), description: uiText("Quote multi-word project names") },
+  { token: "project:\"智研 App\"", label: uiText("Project name"), description: uiText("Quote multi-word project names") },
   { token: "label:bug", label: uiText("Label"), description: uiText("Filter by issue label") },
   { token: "priority:high", label: uiText("High priority"), description: uiText("Filter by priority") },
   { token: "updated:>7d", label: uiText("Recently updated"), description: uiText("Updated in the last 7 days") },

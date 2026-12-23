@@ -9,7 +9,7 @@ describe("chat connector UI contract", () => {
   it("describes the close command as a conversation control rather than a task status change", () => {
     const setup = source("./ChatEndpointSetup.tsx");
     expect(setup).toContain("Close the active chat conversation");
-    expect(setup).not.toContain("Close the active Paperclip task");
+    expect(setup).not.toContain("Close the active 智研 task");
   });
 
   it("retries the selected failed run from every Board entry point", () => {
@@ -82,7 +82,7 @@ describe("chat connector UI contract", () => {
     expect(detail).toContain("Allow direct messages");
     expect(detail).toContain("Allow group chats");
     expect(detail).toContain("Their tasks run only with an isolated workspace");
-    expect(detail).toContain("otherwise Paperclip safely refuses the request");
+    expect(detail).toContain("otherwise 智研 safely refuses the request");
     expect(setup).toContain("Link the account you’re testing");
     expect(setup).toContain("Paperclip does not replay the refused request");
     expect(setup).toContain("Review identity access");
@@ -132,10 +132,10 @@ describe("chat connector UI contract", () => {
       "does not reinstall the App or change repository access",
       "does not add or remove the bot from the server",
       "does not upload or reinstall the Teams app",
-      "automatically refreshes its Paperclip webhook and command menu",
+      "automatically refreshes its 智研 webhook and command menu",
     ]) {
       expect(detail).toContain(reconnectCopy);
-      expect(setup).toContain(reconnectCopy);
+      expect(setup).toContain(reconnectCopy.replace("智研", "Paperclip"));
     }
     for (const removalCopy of [
       "It does not uninstall the Slack app",
@@ -143,7 +143,7 @@ describe("chat connector UI contract", () => {
       "It does not uninstall the bot",
       "It does not uninstall the Teams app",
       "queues durable removal of its Telegram webhook and command menu",
-      "After Telegram confirms that cleanup, Paperclip retires the saved token",
+      "After Telegram confirms that cleanup, 智研 retires the saved token",
       "BotFather bot and its chat memberships remain",
     ]) {
       expect(detail).toContain(removalCopy);

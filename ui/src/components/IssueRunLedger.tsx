@@ -429,7 +429,7 @@ function watchdogDecisionErrorMessage(error: unknown) {
   }
   return error instanceof Error && error.message.trim().length > 0
     ? error.message
-    : "Paperclip could not record the watchdog decision.";
+    : "智研 could not record the watchdog decision.";
 }
 
 export function IssueRunLedger({

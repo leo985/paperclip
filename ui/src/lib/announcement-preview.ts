@@ -5,10 +5,10 @@ import type { Announcement } from "@paperclipai/shared";
 /** Design guide / Storybook only. Never a runtime feed fallback. */
 export const announcementPreview: Announcement = {
   id: "preview-work-together",
-  eyebrow: "New in Paperclip",
+  eyebrow: "New in 智研",
   title: uiText("Give your next idea a team"),
   description: uiText("Bring agents, projects, and work together. Set the direction, then follow your team’s progress in Paperclip."),
-  image: { path: `assets/${"0".repeat(64)}.png`, alt: "Paperclip — ideas become work" },
+  image: { path: `assets/${"0".repeat(64)}.png`, alt: "智研 — ideas become work" },
   secondaryLink: { kind: "external", label: uiText("Learn more"), url: "https://paperclip.ing" },
   primaryAction: { kind: "route", label: uiText("Explore your projects"), path: "/projects" },
 };

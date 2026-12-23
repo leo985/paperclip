@@ -473,7 +473,7 @@ function InlineFormalReview({companyId, flowId, stage, refresh}: {
     <label className="block">评审意见
       <textarea className={field} value={note} onChange={e=>setNote(e.target.value)} maxLength={2000} required />
     </label>
-    {draft && <p role="status">评审意见已保存在 Paperclip，等待同步。</p>}
+    {draft && <p role="status">评审意见已保存在智研，等待同步。</p>}
     {submit.isError && <p role="alert">{submit.error.message}</p>}
     <div className="flex flex-wrap gap-2">
       <Button type="submit" disabled={submit.isPending}>提交评审并同步 Jira</Button>

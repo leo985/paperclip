@@ -103,7 +103,7 @@ const HANDOFF_REASON_COPY: Record<string, string> = {
   no_board_identity:
     "Your session has no cloned user to sign in as, so opening the board falls back to snapshot-local credentials.",
   runtime_not_running: "No healthy runtime service is publishing a URL for this workspace yet.",
-  runtime_url_unusable: "The runtime row is publishing a URL Paperclip cannot open.",
+  runtime_url_unusable: "The runtime row is publishing a URL 智研 cannot open.",
   workspace_not_ready: "The cloned database is not ready to accept a login yet.",
 };
 
@@ -250,7 +250,7 @@ export function resolveWorkspaceAccessState(input: {
         title: validating ? uiText("Validating clone") : uiText("Workspace is degraded"),
         description: [
           cause ?? "The workspace is serving, but its clone did not pass the readiness contract.",
-          validating ? "Paperclip is still confirming the clone." : "One bounded repair replaces the isolated database.",
+          validating ? "智研 is still confirming the clone." : "One bounded repair replaces the isolated database.",
         ].join(" "),
         action: validating
           ? { kind: "wait", label: uiText("Validating") }

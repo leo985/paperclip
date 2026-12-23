@@ -77,7 +77,7 @@ export function initBrowserErrorMonitoring(dsn: string): Promise<void> {
       // single diagnostic. The gate fails open — the app keeps running
       // without error monitoring rather than crashing on an opt-in feature.
       // eslint-disable-next-line no-console
-      console.error("[paperclip] Sentry browser bootstrap failed", err);
+      console.error("[智研] Sentry browser bootstrap failed", err);
     }
   });
 }
@@ -114,7 +114,7 @@ export function teardownBrowserErrorMonitoring(): Promise<void> {
       Sentry.getCurrentScope().setClient(undefined);
     } catch (err) {
       // eslint-disable-next-line no-console
-      console.error("[paperclip] Sentry client detach failed", err);
+      console.error("[智研] Sentry client detach failed", err);
     }
     // A second, separate guarded try, for the same reason as the one
     // above: this step must never reject the returned promise.
@@ -125,7 +125,7 @@ export function teardownBrowserErrorMonitoring(): Promise<void> {
       await client?.close(2_000);
     } catch (err) {
       // eslint-disable-next-line no-console
-      console.error("[paperclip] Sentry teardownBrowserErrorMonitoring failed", err);
+      console.error("[智研] Sentry teardownBrowserErrorMonitoring failed", err);
     }
   });
 }
@@ -141,7 +141,7 @@ export function captureBrowserException(error: unknown): void {
       sentry?.captureException(error);
     } catch (err) {
       // eslint-disable-next-line no-console
-      console.error("[paperclip] Sentry captureBrowserException failed", err);
+      console.error("[智研] Sentry captureBrowserException failed", err);
     }
   });
 }

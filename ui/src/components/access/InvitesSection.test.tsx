@@ -201,7 +201,7 @@ describe("InvitesSection", () => {
     });
     expect(clipboardWriteTextMock).toHaveBeenCalledWith("https://paperclip.local/invite/new-token");
     expect(container.textContent).toContain("最新邀请链接");
-    expect(container.textContent).toContain("This URL includes the current Paperclip domain returned by the server.");
+    expect(container.textContent).toContain("This URL includes the current 智研 domain returned by the server.");
     expect(container.querySelector('input[aria-label="最新邀请链接"]')).toHaveProperty(
       "value",
       "https://paperclip.local/invite/new-token",
