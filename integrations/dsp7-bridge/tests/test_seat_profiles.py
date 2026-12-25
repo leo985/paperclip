@@ -23,6 +23,54 @@ class ProfilesTests(unittest.TestCase):
         self.a='11111111-1111-4111-8111-111111111111';self.b='22222222-2222-4222-8222-222222222222'
     def write(self,path,company,agent,name):
         path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps({'company_id':company,'agent_id':agent,'company_name':name,'paperclip_url':'http://test'}))
+    def test_independent_seats_share_runtime_but_route_commands_and_services_separately(self):
+        from device_upgrade import targets
+        import install_service
+        server = 'http://test'
+        first = profiles.independent_config(server, self.a, self.a, 'claude')
+        self.assertEqual(first, profiles.default_config())
+        self.write(first, self.a, 'dev', 'DSP7')
+        first.write_text(json.dumps({**json.loads(first.read_text()), 'enrollment_id':self.a, 'seat':{'name':'研发'}}))
+        before = first.read_bytes()
+        second = profiles.independent_config(server, self.a, self.b, 'claude')
+        self.write(second, self.a, 'review', 'DSP7')
+        second.write_text(json.dumps({**json.loads(second.read_text()), 'enrollment_id':self.b, 'seat':{'name':'评审'}}))
+        self.assertEqual(profiles.independent_config(server, self.a, self.a, 'claude'), first)
+        self.assertEqual(profiles.independent_config(server, self.a, self.b, 'claude'), second)
+        self.assertEqual(len(targets(server)), 2)
+        with self.assertRaisesRegex(RuntimeError, '多个席位'):
+            profiles.select_config(server, self.a)
+        self.assertEqual(profiles.select_config(server, self.a, seat_name='评审'), second)
+        with self.assertRaises(RuntimeError):
+            profiles.route_cli(['--company', self.a, 'offline'])
+        self.assertEqual(profiles.route_cli(['--seat', '评审', 'upgrade']), ['upgrade','--this-seat'])
+        self.assertEqual(profiles.config_path(), second)
+        with self.assertRaisesRegex(RuntimeError, '不一致'):
+            profiles.route_cli(['--seat', 'dev', 'capability', 'list', '--seat-id', 'review'])
+        with patch.object(sys, 'platform', 'linux'), patch('subprocess.run'), \
+             patch('service_status.verify_installation'), patch('install_watchdog.install'):
+            for name, path in [('dev',first), ('review',second)]:
+                self.assertEqual(profiles.route_cli(['--seat',name,'online']), ['online'])
+                install_service.main()
+                unit = self.home/'.config/systemd/user'/('paperclip-dsp7-bridge'+profiles.service_suffix()+'.service')
+                self.assertIn('DSP7_BRIDGE_CONFIG='+str(path), unit.read_text())
+                install_service.main()
+            unit.write_text(unit.read_text().replace(str(second), str(first)))
+            with self.assertRaisesRegex(SystemExit, '配置不匹配'):
+                install_service.main()
+        self.assertEqual(len(list((self.home/'.config/systemd/user').glob('*.service'))), 2)
+        self.assertEqual(first.read_bytes(), before)
+
+    def test_headless_is_opt_in_and_limited_to_supervised_linux_workflows(self):
+        from interactive import use_background_pty
+        with patch.object(sys, 'platform', 'linux'):
+            self.assertTrue(use_background_pty({'headless':True}, True, '123'))
+            self.assertFalse(use_background_pty({}, True, '123'))
+            self.assertFalse(use_background_pty({'headless':True}, False, '123'))
+            self.assertFalse(use_background_pty({'headless':True}, True, None))
+        with patch.object(sys, 'platform', 'darwin'):
+            self.assertFalse(use_background_pty({'headless':True}, True, '123'))
+
     def test_second_organization_gets_separate_config_and_service(self):
         first=profiles.default_config();self.write(first,self.a,'seat-a','DSP7')
         original=first.read_bytes();second=profiles.select_config('http://test',self.b)
@@ -61,6 +109,62 @@ class ProfilesTests(unittest.TestCase):
         self.assertEqual(profiles.route_cli(['capability','register','--seat-id','seat-a']),['capability','register','--seat-id','seat-a'])
         self.assertEqual(profiles.config_path(),profiles.default_config())
         with self.assertRaisesRegex(RuntimeError,'唯一'):profiles.route_cli(['--company','missing','online'])
+    @unittest.skipIf(os.name != 'posix', 'requires executable shell launchers')
+    def test_deepseek_only_router_uses_selected_version_even_after_upgrade(self):
+        import shutil
+        import subprocess
+        bridge = self.home/'bridge v1'
+        bridge.mkdir()
+        for name in ('harness_entry.py','seat_profiles.py'):
+            shutil.copy(Path(quick_install.__file__).with_name(name), bridge/name)
+        paths = []
+        for agent, name in [('agent-a','研发'),('agent-b','评审')]:
+            path = profiles.organization_config('http://test',self.a).parent/'seats'/agent/'config.json'
+            self.write(path,self.a,agent,'DSP7')
+            path.write_text(json.dumps({**json.loads(path.read_text()), 'runtime_kind':'deepseek',
+                'seat':{'name':name}, 'quick_setup':{'bridge':str(bridge)}}))
+            profiles.activate(path)
+            with patch.object(sys,'platform','linux'):
+                quick_install.install_cli(self.home,bridge)
+            paths.append(path)
+        entry = self.home/'.local/bin/harness'
+        env = dict(os.environ, HOME=str(self.home))
+        env.pop('DSP7_BRIDGE_CONFIG',None)
+        def invoke(*argv):
+            return subprocess.run([str(entry),*argv],env=env,capture_output=True,text=True)
+        self.assertIn('--seat',invoke('doctor').stderr)
+        upgraded = self.home/'bridge v2'
+        upgraded.mkdir()
+        target = upgraded/'harness_entry.py'
+        target.write_text("import json,os,sys;print(json.dumps([os.environ['DSP7_BRIDGE_CONFIG'],sys.argv[1:]]))")
+        cfg = json.loads(paths[1].read_text())
+        cfg['quick_setup']['bridge'] = str(upgraded)
+        paths[1].write_text(json.dumps(cfg))
+        for command in ('online','doctor','upgrade','offline'):
+            result = invoke('--seat','评审',command)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads(result.stdout),[str(paths[1]),[command]+(['--this-seat'] if command=='upgrade' else [])])
+        self.assertNotEqual(invoke('--seat','agent-b','offline','--config',str(paths[0])).returncode,0)
+        target.unlink()
+        self.assertIn('接入桥不存在',invoke('--seat','agent-b','online').stderr)
+        # Adding the first default seat later may replace only the managed router.
+        profiles.activate(profiles.default_config())
+        self.write(profiles.default_config(),self.a,'agent-c','DSP7')
+        with patch.object(sys,'platform','linux'):
+            quick_install.install_cli(self.home,upgraded)
+        self.assertIn(str(upgraded),entry.read_text())
+
+    def test_windows_non_default_also_registers_unbound_router(self):
+        import base64
+        profiles.activate(profiles.organization_config('http://test',self.a))
+        os.environ['LOCALAPPDATA']=str(self.home/'AppData')
+        with patch.object(sys,'platform','win32'),patch('platform_support.powershell') as shell:
+            quick_install.install_cli(self.home,self.home/'bridge')
+        entries=[call.kwargs['env'] for call in shell.call_args_list if 'env' in call.kwargs]
+        self.assertEqual(len(entries),2)
+        self.assertEqual(Path(entries[1]['PAPERCLIP_SEAT_ENTRY']).name,'harness.cmd')
+        self.assertNotIn(b'DSP7_BRIDGE_CONFIG',base64.b64decode(entries[1]['PAPERCLIP_SEAT_LAUNCHER']))
+
     def test_profile_launcher_does_not_replace_default(self):
         first=profiles.default_config();self.write(first,self.a,'seat-a','DSP7')
         second=profiles.organization_config('http://test',self.b);self.write(second,self.b,'seat-b','基础平台');profiles.activate(second)

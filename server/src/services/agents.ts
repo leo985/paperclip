@@ -4,6 +4,7 @@ import { and, desc, eq, gte, inArray, lt, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
+  instanceSettings,
   toolConnectionInstalls,
   agentConfigRevisions,
   agentApiKeys,
@@ -1098,6 +1099,7 @@ export function agentService(db: Db) {
         await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, id));
         await tx.delete(agentApiKeys).where(eq(agentApiKeys.agentId, id));
         await tx.delete(agentRuntimeState).where(eq(agentRuntimeState.agentId, id));
+        await tx.delete(instanceSettings).where(eq(instanceSettings.singletonKey, `seat-model:${existing.companyId}:${existing.id}`));
         const deleted = await tx
           .delete(agents)
           .where(eq(agents.id, id))

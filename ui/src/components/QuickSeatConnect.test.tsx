@@ -41,6 +41,21 @@ it("keeps Claude as the default and discards its command when creating a DeepSee
     await click("生成接入命令");
     expect(dsp7SeatsApi.quickInvite).toHaveBeenLastCalledWith("company", expect.objectContaining({runtimeKind:"deepseek"}));
     expect(container.querySelector("pre")?.textContent).toContain("/dsp7-install.ps1");
+    await select(runtime, "claude");
+    await select(platform, "linux");
+    await select(container.querySelectorAll("select")[2], "independent");
+    await click("添加席位");
+    const extra = container.querySelectorAll<HTMLInputElement>('input:not([type="checkbox"])')[1];
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(extra, "评审");
+      extra.dispatchEvent(new Event("input", {bubbles:true}));
+    });
+    await click("生成接入命令");
+    expect(dsp7SeatsApi.quickInvite).toHaveBeenLastCalledWith("company",
+      expect.objectContaining({name:"评审",ownerUserId:"owner",independent:true}));
+    expect(container.querySelector("pre")?.textContent?.match(/--headless/g)).toHaveLength(2);
+    await click("移除此席位");
+    expect(container.querySelector("pre")).toBeNull();
   } finally {
     await act(async () => root.unmount());
   }

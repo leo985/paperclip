@@ -48,6 +48,11 @@ async function render(definition?: DeliveryTemplateDefinition, catalog: Delivery
       { id: "review", name: "评审席位", domains: [{ roles: ["code-review"] }] },
       { id: "qa", name: "测试席位", domains: [{ roles: ["functional-test"] }] },
     ];
+    if (path.includes("/delivery-workflows/seats")) return [
+      {id:"coding", name:"开发一席", dispatchProjectId:"project", domains:[{kind:"development", roles:["coding"]}]},
+      {id:"other", name:"其他项目席位", dispatchProjectId:"elsewhere", domains:[{kind:"development", roles:["coding"]}]},
+      {id:"review", name:"评审一席", dispatchProjectId:"project", domains:[{kind:"development", roles:["code-review"]}]},
+    ];
     return [];
   });
   cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -97,6 +102,24 @@ describe("delivery template settings", () => {
         nodeKey: expect.stringMatching(/^node-/), title: "合规复核", assigneeUserId: "reviewer",
         mode: "human", afterStage: "design", beforeStage: "coding",
       })] }),
+    }));
+  });
+
+  it("publishes separate project work and review groups", async () => {
+    await render(undefined, [], "/delivery-chain?projectId=project");
+    const select = (name: string) => [...container.querySelectorAll("details label")]
+      .find(label => label.textContent?.includes(name))?.querySelector("input");
+    await vi.waitFor(async () => { await flush(); expect(select("开发一席")).toBeTruthy(); });
+    expect(select("其他项目席位")).toBeUndefined();
+    await act(async () => select("开发一席")!.click());
+    await act(async () => select("评审一席")!.click());
+    vi.mocked(api.post).mockResolvedValue({});
+    await act(async () => button("发布新版本").click());
+    expect(api.post).toHaveBeenCalledWith("/companies/company/delivery-templates", expect.objectContaining({
+      projectId:"project",
+      definition:expect.objectContaining({stages:expect.objectContaining({
+        coding:expect.objectContaining({workSeatIds:["coding"],reviewSeatIds:["review"]}),
+      })}),
     }));
   });
 

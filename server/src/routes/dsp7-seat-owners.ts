@@ -1,3 +1,4 @@
+import { resetOwnerModel } from "../services/seat-model.js";
 import { Router, type Request } from "express";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { activityLog, agentApiKeys, agents, authUsers, companyMemberships, heartbeatRuns, instanceUserRoles, type Db } from "@paperclipai/db";
@@ -86,9 +87,10 @@ export function dsp7SeatOwnerRoutes(db: Db) {
         if (rule) { const { jiraSecretId: _secret, ...safe } = rule; config.dsp7JiraDispatch = { ...safe, enabled: false, intakePaused: true, ownerUserId: owner.id, revision: Number(rule.revision ?? 0) + 1 }; }
         config.dsp7SeatPolicy = { mode: "manual", jiraKeys: [], reminderMinutes: 10, escalationMinutes: 30, dingtalk: null };
       }
+      const modelReset = changed && await resetOwnerModel(tx as unknown as Db, agent, config);
       await tx.update(agents).set({ adapterConfig: config, updatedAt: new Date() }).where(eq(agents.id, agent.id));
       await tx.update(agentApiKeys).set({ responsibleUserId: owner.id }).where(and(eq(agentApiKeys.agentId, agent.id), eq(agentApiKeys.companyId, companyId), isNull(agentApiKeys.revokedAt), inArray(agentApiKeys.name, ["DSP7 machine seat", "DSP7 outbound personal seat"])));
-      await tx.insert(activityLog).values({ companyId, agentId: agent.id, actorType: "user", actorId: req.actor.userId ?? "local-board", action: "dsp7.seat.owner.assigned", entityType: "agent", entityId: agent.id, details: { previousOwnerUserId, ownerUserId: owner.id, dispatchReset: changed } });
+      await tx.insert(activityLog).values({ companyId, agentId: agent.id, actorType: "user", actorId: req.actor.userId ?? "local-board", action: "dsp7.seat.owner.assigned", entityType: "agent", entityId: agent.id, details: { previousOwnerUserId, ownerUserId: owner.id, modelReset, dispatchReset: changed } });
       return { agentId: agent.id, owner, dispatchReset: changed };
     }); res.json(result);
   });

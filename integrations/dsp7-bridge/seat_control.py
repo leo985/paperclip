@@ -352,7 +352,16 @@ def collect(b,checks,folder):
         representative=next((run for run in active_runs if run['state']=='waiting_decision'),active_runs[0])
         active=representative['taskId'];run_id=representative['runId']
         if state not in ('config_error','error'):state=representative['state']
-    return {'activeRuns':active_runs,'acceptingWork':not offline_requested(b),'bridgeVersion':bridge_version(),'capabilities':['diagnostic-sources-v1','failed-run-diagnosis-v1','seat-ai-doctor-v1','seat-concurrency-v1','seat-admin-upgrade-v1','seat-launch-options-v1','managed-session-v1','harness-repository-management-v1','full-visible-text','phase-gate-v1','jira-workload-v1','seat-rule-intake-v1','platform-dispatch-v1','execution-recovery-v1','native-wait-v1','seat-auto-retry-v1','command-longpoll-v1','analysis-execution-v1','delivery-flow-v1','requirements-coverage-v1','delivery-work-review-v1','delivery-executor-v1','delivery-rework-v1','delivery-auto-repair-v1','delivery-reuse-repair-v1']+(['mac-diagnostic-sources-v1'] if sys.platform=='darwin' else [])+(['harness-root-launch-v1'] if b.cfg.get('claude_launch_mode','harness-root-v1')=='harness-root-v1' else ['harness-source-launch-compat-v1']),'checkedAt':now(),'revision':(b.cfg.get('seat_runtime') or {}).get('revision'),'state':state,'activeTaskId':active,'runId':run_id,'checks':checks,'alerts':alerts[:20],'tasks':tasks,'autoPermit':auto},registered
+    model_caps = []
+    if b.cfg.get('runtime_kind') == 'deepseek':
+        from deepseek_seat import local_settings
+        try:
+            if local_settings(Path(b.cfg['database']).parent, allow_platform=True).get('source') == 'platform':
+                model_caps.append('platform-model-required-v1')
+        except (BridgeError, OSError, ValueError):
+            # Keep reporting diagnostics when local registration is broken.
+            model_caps.append('platform-model-required-v1')
+    return {'activeRuns':active_runs,'acceptingWork':not offline_requested(b),'bridgeVersion':bridge_version(),'capabilities':model_caps+['diagnostic-sources-v1','failed-run-diagnosis-v1','seat-ai-doctor-v1','seat-concurrency-v1','seat-admin-upgrade-v1','seat-launch-options-v1','seat-model-v1','managed-session-v1','harness-repository-management-v1','full-visible-text','phase-gate-v1','jira-workload-v1','seat-rule-intake-v1','platform-dispatch-v1','execution-recovery-v1','native-wait-v1','seat-auto-retry-v1','command-longpoll-v1','analysis-execution-v1','delivery-flow-v1','requirements-coverage-v1','delivery-work-review-v1','delivery-executor-v1','delivery-rework-v1','delivery-auto-repair-v1','delivery-reuse-repair-v1']+(['mac-diagnostic-sources-v1'] if sys.platform=='darwin' else [])+(['harness-root-launch-v1'] if b.cfg.get('claude_launch_mode','harness-root-v1')=='harness-root-v1' else ['harness-source-launch-compat-v1']),'checkedAt':now(),'revision':(b.cfg.get('seat_runtime') or {}).get('revision'),'state':state,'activeTaskId':active,'runId':run_id,'checks':checks,'alerts':alerts[:20],'tasks':tasks,'autoPermit':auto},registered
 
 def refresh_registration(b,checks,state,stamp=None):
     """Recover runtime drift, with bounded retries and a fresh post-save check."""
@@ -510,8 +519,17 @@ def tick(b):
         tracker = tracker_check(b)
         if tracker and len(reported)<12:
             reported = [*reported,tracker]
-        return api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-heartbeat',
-                           {**identity(b), **presence, 'checks': reported})
+        reply = api.request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-seat-heartbeat',
+                            {**identity(b), **presence, 'checks': reported})
+        order = reply.pop('modelCheck', None)
+        if order and order.get('checkId') and order['checkId'] != old.get('lastModelCheckId'):
+            import threading
+            from seat_model import report_check
+            old['lastModelCheckId'] = order['checkId']
+            atomic_json(path,old)
+            threading.Thread(target=report_check, args=(api,b.cfg['agent_id'],identity(b),
+                             b.cfg.get('runtime_kind','claude'),order),daemon=True).start()
+        return reply
     response=publish_presence()
     b.cfg['_dispatch_rule']=response.get('dispatch')
     old.update(policy=response['policy'],dispatch=response.get('dispatch'),lastHeartbeat=now(),

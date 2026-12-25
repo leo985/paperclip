@@ -291,6 +291,7 @@ export function deliveryWorkflowRoutes(db: Db) {
           return {
             id: a.id,
             name: a.name,
+            dispatchProjectId: (a.adapterConfig.dsp7JiraDispatch as { projectId?: string } | undefined)?.projectId,
             ...(source ? {jiraKeys:[...assignments.entries()].filter(([,assignment])=>deliverySeatMatchesAssignee(a,source!.projectId,assignment)).map(([key])=>key)} : {}),
             domains,
             online:

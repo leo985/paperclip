@@ -1,3 +1,4 @@
+import { SeatExecutionModel } from "./SeatExecutionModel";
 import { useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -171,6 +172,7 @@ export function SeatDevicePanel({ companyId, seat, busy, active, onDiagnose, onC
       </> : <p>{seat.presence?.capabilities?.includes("seat-ai-doctor-v1") ? "尚无故障诊断记录" : "等待支持 AI 诊断的客户端上报心跳"}</p>}
     </section>}
     <SeatClientUpgrade companyId={companyId} seat={seat} active={active} />
+    {active && seat.canConfigure && seat.executionTransport === "outbound" && <SeatExecutionModel key={seat.agentId} companyId={companyId} seat={seat} />}
     {seat.runtime?.runtimeKind!=="deepseek"&&<SeatClaudeLaunchSettings companyId={companyId} seat={seat} />}
     <HarnessCapabilities companyId={companyId} agentId={seat.agentId} canConfigure={seat.canConfigure} active={active} defaultRoot={seat.runtime?.harnessRoot} runtime={seat.runtime} />
     <details className="rounded-md border border-border p-3 text-sm"><summary className="cursor-pointer font-medium">{seat.runtime?.runtimeKind==="deepseek"?"DeepSeek Harness":"Claude"} 与设备运行配置 · {seat.runtime?.sdkVersion ?? seat.runtime?.claudeVersion ?? "待登记"}</summary><div className="mt-3 space-y-3"><dl className="grid gap-3 break-all md:grid-cols-2">

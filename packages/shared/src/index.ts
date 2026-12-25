@@ -2806,3 +2806,5 @@ export * from "./seat-qingzhou.js";
 
 export { DELIVERY_CHAIN_ADMISSION_LABELS } from "./delivery-connections.js";
 export * from "./seat-run-diagnosis.js";
+
+export * from "./seat-model.js";

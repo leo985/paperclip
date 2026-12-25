@@ -86,6 +86,9 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
   async function fixture(name: string, options: {
     repair?: boolean;
     agentReviews?: boolean;
+    roleDispatch?: boolean;
+    sharedReviewer?: boolean;
+    brokenCoder?: boolean;
     designConfirmation?: boolean;
     humanWork?: boolean;
     codingRejection?: "automatic_rework" | "pause";
@@ -136,7 +139,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
           enabled: true,
           projectId,
           jiraBaseUrl: origin,
-          jiraAssignee: account
+          jiraAssignee: options.roleDispatch ? "server-" + account : account
         },
         dsp7Seat: {
           machineId,
@@ -149,7 +152,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
           items: [{
             id: kind,
             kind,
-            roles: [...roles],
+            roles: [...roles, ...(options.sharedReviewer && account === "dev-b" ? ["code-review"] : [])],
             root: "/simulation/" + account,
             repository: "git.example/simulation",
             profile: "dsp",
@@ -163,7 +166,7 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
         },
         dsp7SeatPresence: {
           lastSeenAt: options.offline && account === "dev-a" ? new Date(0).toISOString() : new Date().toISOString(),
-          state: options.busy && account === "dev-a" ? "busy" : "idle",
+          state: options.brokenCoder && account === "dev-b" ? "config_error" : options.busy && account === "dev-a" ? "busy" : "idle",
           acceptingWork: true,
           capabilities: ["delivery-flow-v1", "delivery-work-review-v1", "delivery-executor-v1", "delivery-rework-v1", "delivery-auto-repair-v1", "delivery-reuse-repair-v1"]
         }
@@ -201,6 +204,16 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
         reviewExecution: "agent",
         review: "none"
       });
+    }
+    if (options.roleDispatch) {
+      const id = (account: string) => seats.get(account)!.id;
+      definition.stages.design.workSeatIds = [id("dev-a")];
+      definition.stages.design.reviewSeatIds = [id("reviewer")];
+      definition.stages.coding.workSeatIds = [id("dev-b"), id("dev-a")];
+      definition.stages.coding.reviewSeatIds = [id(options.sharedReviewer ? "dev-b" : "reviewer")];
+      definition.stages["test-cases"].workSeatIds = [id("qa")];
+      definition.stages["test-cases"].reviewSeatIds = [id("qa-review")];
+      definition.stages["functional-test"].workSeatIds = [id("qa")];
     }
     if (options.designConfirmation) definition.stages.design.seatReviewConfirmation = { mode: "seat_owner" };
     if (options.repair) definition.automaticRepair = {
@@ -443,7 +456,12 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
       expect(preview.status, preview.text).toBe(200);
       expect(preview.body.ready, JSON.stringify(preview.body.blockers)).toBe(true);
       expect(preview.body.nodes).toHaveLength(rows.length);
-      for (const node of preview.body.nodes.filter((n: any) => n.mode === "seat")) expect(node.seatId).toBe(seats.get(accounts.get(node.jiraKey)!)!.id);
+      for (const node of preview.body.nodes.filter((n: any) => n.mode === "seat")) {
+        const coding = options.roleDispatch && node.stage === "coding" && !node.reviewWorkKeys;
+        const account = options.sharedReviewer && node.stage === "coding" ? (coding ? "dev-a" : "dev-b")
+          : coding ? (!options.brokenCoder && node.jiraKey === "SIM-3" ? "dev-b" : "dev-a") : accounts.get(node.jiraKey)!;
+        expect(node.seatId).toBe(seats.get(account)!.id);
+      }
       const created = await request(app()).post(base + "/automatic-start").send({
         requestId: randomUUID(), plan: input, expectedDigest: preview.body.digest,
         authorized: true, automaticRepairAuthorized: !!options.repair,
@@ -948,6 +966,23 @@ const hash = (v: string) => createHash("sha256").update(v).digest("hex");
     f.event("parallel-join-and-independent-review");
     await f.finish();
     await f.accept();
+  }, 30000);
+  it("routes a full chain to independent seats on one machine despite distinct source assignees", async () => {
+    const f = await fixture("role-dispatch", {agentReviews:true, roleDispatch:true});
+    await f.finish();
+    await f.accept();
+  }, 30000);
+  it("skips a fresh heartbeat with configuration errors for both preview and startup", async () => {
+    const f = await fixture("broken-coder", {agentReviews:true, roleDispatch:true, brokenCoder:true});
+    const coding = (await f.flow()).stages.filter(stage => stage.stage === "coding" && !stage.reviewWorkKeys);
+    expect(coding.map(stage => stage.seatId)).toEqual([f.seats.get("dev-a")!.id, f.seats.get("dev-a")!.id]);
+  }, 30000);
+  it("reserves the only independent reviewer across both coding tickets", async () => {
+    const f = await fixture("reserve-review", {agentReviews:true, roleDispatch:true, sharedReviewer:true});
+    const coding = (await f.flow()).stages.filter(stage => stage.stage === "coding");
+    expect(coding.filter(stage => !stage.reviewWorkKeys).map(stage => stage.seatId))
+      .toEqual([f.seats.get("dev-a")!.id, f.seats.get("dev-a")!.id]);
+    expect(coding.find(stage => stage.reviewWorkKeys)?.seatId).toBe(f.seats.get("dev-b")!.id);
   }, 30000);
   it("completes all Agent review nodes and human final acceptance", async () => {
     const f = await fixture("agent-reviews", {

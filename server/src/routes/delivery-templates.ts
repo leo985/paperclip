@@ -94,12 +94,19 @@ export function deliveryTemplateRoutes(db: Db) {
           await assertTemplateReviewer(store, c, value.reviewerUserId!);
         if (value.seatReviewConfirmation?.mode === "specified_user")
           await assertTemplateReviewer(store, c, value.seatReviewConfirmation.userId);
-        for (const seatId of [value.seatId,value.reviewSeatId,value.requirementsReviewSeatId].filter(Boolean)) {
+        const group = [...(value.workSeatIds ?? []), ...(value.reviewSeatIds ?? [])];
+        if (value.requirementsReviewByRole && value.requirementsReviewSeatId) group.push(value.requirementsReviewSeatId);
+        for (const seatId of new Set([value.seatId, value.reviewSeatId, value.requirementsReviewSeatId, ...group].filter(Boolean))) {
           const [seat] = await tx
-            .select({ id: agents.id })
+            .select({ id: agents.id, config: agents.adapterConfig })
             .from(agents)
             .where(and(eq(agents.companyId, c), eq(agents.id, seatId!)));
           if (!seat) throw forbidden("模板默认席位不属于当前组织");
+          if (group.includes(seat.id)) {
+            const rule = seat.config.dsp7JiraDispatch as { projectId?: string } | undefined;
+            if (!input.projectId || rule?.projectId !== input.projectId || seat.config.dsp7Transport !== "outbound")
+              throw conflict("请先将岗位候选席位的接单项目设为当前项目");
+          }
         }
       }
       if (!input.definition.inheritOrganization && input.definition.automaticRepair) {

@@ -5,6 +5,7 @@ import {
   companyLogos,
   assets,
   agents,
+  instanceSettings,
   agentApiKeys,
   agentRuntimeState,
   agentTaskSessions,
@@ -565,6 +566,7 @@ export function companyService(db: Db) {
         await tx.delete(goals).where(eq(goals.companyId, id));
         await tx.delete(projects).where(eq(projects.companyId, id));
         await tx.delete(agents).where(eq(agents.companyId, id));
+        await tx.delete(instanceSettings).where(sql`${instanceSettings.singletonKey} like ${"seat-model:" + id + ":%"}`);
         const rows = await tx
           .delete(companies)
           .where(eq(companies.id, id))

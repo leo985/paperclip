@@ -1,3 +1,5 @@
+import { seatModelRoutes } from "./dsp7-seat-model.js";
+import { modelCapability, modelCheckOrder, modelReadinessError } from "../services/seat-model.js";
 import { runDiagnosticEvidenceSchema } from "@paperclipai/shared";
 import { getRunDiagnosis, startRunDiagnosis, receiveRunDiagnosis, runDiagnosisOrder, runDiagnosisCapability } from "../services/seat-run-diagnosis.js";
 import { modelInput, publicDoctorModel, saveDoctorModel } from "../services/seat-doctor-model.js";
@@ -87,6 +89,7 @@ export function dsp7SeatControlRoutes(db: Db) {
     if (!canConfigureSeat(req, agent.companyId, seat)) throw forbidden("未获席位授权");
     return agent;
   }
+  router.use(seatModelRoutes(db,own,board));
   router.use(seatUpgradeRoutes(db,own,board));
   router.use(dsp7JiraDispatchRoutes(db,own,board,async(tx,agent,task,actorId,authorizationId)=>{
     const runtime=agent.adapterConfig.dsp7SeatRuntime as Record<string,unknown>|undefined;
@@ -188,6 +191,7 @@ export function dsp7SeatControlRoutes(db: Db) {
     if (data.kind === "start") {
       if (!Number.isFinite(Date.parse(String(runtime.checkedAt))) || Date.now()-Date.parse(String(runtime.checkedAt))>=86400000) throw conflict("登记检查已过期，请刷新登记");
       if (!data.taskId || data.confirmNoOtherExecutor !== true) throw badRequest("请确认没有其他执行者");
+      if (presence?.modelError) throw conflict(String(presence.modelError));
       if (presence?.acceptingWork === false) throw conflict("本机已暂停接单，请负责人在电脑执行 harness online");
       if (!seatCanAcceptWork(presence)) throw conflict("席位配置异常，不能启动新执行者");
       const startTask=await taskFor(agent,data.taskId,tx);
@@ -253,7 +257,8 @@ export function dsp7SeatControlRoutes(db: Db) {
       const old=current.adapterConfig.dsp7SeatPresence as Record<string,unknown>|undefined;
       const now = Date.now();
       const warningUntil = registrationWarningUntil(old, body, now);
-      const presence = {...fields, lastSeenAt:new Date(now).toISOString(), registrationWarningUntil:warningUntil};
+      const modelError = await modelReadinessError(tx as unknown as Db,current,body.capabilities);
+      const presence = {...fields, modelError, lastSeenAt:new Date(now).toISOString(), registrationWarningUntil:warningUntil};
       const upgrade = seatUpgradeState({ adapterConfig: { ...current.adapterConfig, dsp7SeatPresence: presence } });
       const upgradeCompleted = upgrade?.status === "succeeded" && (current.adapterConfig.dsp7SeatUpgrade as { status?: string } | undefined)?.status !== "succeeded";
       const gap = typeof old?.lastSeenAt === "string" && Date.now()-Date.parse(old.lastSeenAt)>90000;
@@ -273,7 +278,10 @@ export function dsp7SeatControlRoutes(db: Db) {
     const policy=seatPolicySchema.safeParse(agent.adapterConfig.dsp7SeatPolicy);
     if(policy.success)try{await notifySeatBot(db,agent,policy.data,body.alerts);}catch{logger.warn({agentId:agent.id},"Seat bot notification failed; heartbeat continues");}
     // Old bridges must not interpret a robot selection as a personal DWS sender.
-    res.json({runDiagnosisOrder: body.capabilities?.includes(runDiagnosisCapability) ? await runDiagnosisOrder(db, agent, body.machine_id) : undefined, doctorOrder:diagnosis.order,workProgressV1:true,serverTime:new Date().toISOString(),dispatch:publicRule(agent),policy:policy.success?{...policy.data,...(policy.data.dingtalk?.botId?{dingtalk:null}:{})}:defaultSeatPolicy,maxConcurrentRuns:seatConcurrencyLimit(agent),commands:await deliverableCommands({...agent,adapterConfig:{...agent.adapterConfig,dsp7SeatPresence:{...body,lastSeenAt:new Date().toISOString()}}})});
+    res.setHeader("Cache-Control","no-store");
+    const modelCheck = body.capabilities?.includes(modelCapability)
+      ? await modelCheckOrder(db, agent).catch(() => {logger.warn({agentId:agent.id},"Seat model test unavailable");}) : undefined;
+    res.json({modelCheck,runDiagnosisOrder: body.capabilities?.includes(runDiagnosisCapability) ? await runDiagnosisOrder(db, agent, body.machine_id) : undefined, doctorOrder:diagnosis.order,workProgressV1:true,serverTime:new Date().toISOString(),dispatch:publicRule(agent),policy:policy.success?{...policy.data,...(policy.data.dingtalk?.botId?{dingtalk:null}:{})}:defaultSeatPolicy,maxConcurrentRuns:seatConcurrencyLimit(agent),commands:await deliverableCommands({...agent,adapterConfig:{...agent.adapterConfig,dsp7SeatPresence:{...body,lastSeenAt:new Date().toISOString()}}})});
   });
   function diagnosisRunId(req: Request) {
     const result = uuid.safeParse(req.params.runId);

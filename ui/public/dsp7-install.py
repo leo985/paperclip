@@ -21,7 +21,7 @@ import urllib.parse
 import uuid
 import zipfile
 
-FILES={'tracker_recovery.py','deepseek_seat.py','deepseek_terminal.py','windows_seat_update.py','windows_seat_launcher.py','diagnostic_sources.py','run_diagnosis.py','analysis_qingzhou.py','heartbeat_health.py','harness_auto_registration.py','device_upgrade.py','seat_remote_upgrade.py','seat_watchdog.py','install_watchdog.py','seat_launch_options.py','seat_profiles.py','harness_repositories.py','delivery_execution.py','harness_routing.py','process_tree.py','harness_launch.py','service_status.py','mac_notifications.py','command_receiver.py','terminal_display.py','seat_lifecycle.py','seat_upgrade.py','jira_workload.py','phase_gate.py','quality_collection.py','managed_sessions.py','session_hook.py','jira_dispatch.py','pilot.py','seats.py','seat_control.py','onboard.py','interactive.py','interactive_wait.py','jira_intake.py','claude-interactive-wrapper','install_launchagent.py','config.example.json','README.md','outbound.py','quick_install.py','install_service.py','platform_support.py','windows_terminal.py','watch_windows.py','harness_entry.py','harness_capabilities.py','analysis_runtime.py','analysis_execution.py','execution_permit.py','install_windows.ps1'}
+FILES={'seat_model.py','tracker_recovery.py','deepseek_seat.py','deepseek_terminal.py','windows_seat_update.py','windows_seat_launcher.py','diagnostic_sources.py','run_diagnosis.py','analysis_qingzhou.py','heartbeat_health.py','harness_auto_registration.py','device_upgrade.py','seat_remote_upgrade.py','seat_watchdog.py','install_watchdog.py','seat_launch_options.py','seat_profiles.py','harness_repositories.py','delivery_execution.py','harness_routing.py','process_tree.py','harness_launch.py','service_status.py','mac_notifications.py','command_receiver.py','terminal_display.py','seat_lifecycle.py','seat_upgrade.py','jira_workload.py','phase_gate.py','quality_collection.py','managed_sessions.py','session_hook.py','jira_dispatch.py','pilot.py','seats.py','seat_control.py','onboard.py','interactive.py','interactive_wait.py','jira_intake.py','claude-interactive-wrapper','install_launchagent.py','config.example.json','README.md','outbound.py','quick_install.py','install_service.py','platform_support.py','windows_terminal.py','watch_windows.py','harness_entry.py','harness_capabilities.py','analysis_runtime.py','analysis_execution.py','execution_permit.py','install_windows.ps1'}
 
 
 @contextmanager
@@ -299,6 +299,31 @@ public static class SeatEnvironmentNotification {
 
 
 def install_cli(root,bridge,previous_bridge=None):
+    from seat_profiles import default_config, service_suffix
+    # Keep the named command and also provide a selector when no default
+    # profile exists. Never take ownership of a pre-existing user command.
+    default = default_config()
+    marker = default.parent / 'cli-router.json'
+    named = bool(service_suffix())
+    windows = sys.platform == 'win32'
+    generic = (Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'ZhiyanSeat/bin/harness.cmd'
+               if windows else Path.home()/'.local/bin/harness')
+    previous_router = None
+    if not named and marker.is_file() and not marker.is_symlink():
+        previous_router = Path(json.loads(marker.read_text(encoding='utf-8'))['bridge'])
+    if not named:
+        _install_launcher(root, bridge, previous_bridge or previous_router, False)
+        marker.unlink(missing_ok=True)
+        return
+    _install_launcher(root, bridge, previous_bridge, True)
+    if default.exists() or generic.is_symlink() or generic.exists():
+        return
+    default.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _install_launcher(root, bridge, previous_router, False)
+    durable_json(marker, {'bridge':str(bridge)})
+
+
+def _install_launcher(root,bridge,previous_bridge,named):
     if sys.platform=='darwin':
         try:
             result=subprocess.run([sys.executable,str(bridge/'mac_notifications.py'),'--install'],capture_output=True,timeout=65)
@@ -307,13 +332,13 @@ def install_cli(root,bridge,previous_bridge=None):
             print('提示：通知工具安装超时，提醒保留；安装 terminal-notifier 后启用点击定位。')
     if sys.platform=='win32':
         from platform_support import private_directory,powershell
-        from seat_profiles import cli_name,config_path,service_suffix
+        from seat_profiles import cli_name,config_path
         # Store Python may virtualize LocalAppData writes. The command must be
         # created and verified in the native shell's filesystem view.
         bin_root=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'ZhiyanSeat'/'bin'
-        entry=bin_root/(cli_name()+'.cmd')
+        entry=bin_root/((cli_name() if named else 'harness')+'.cmd')
         def cmd_path(value):return str(value).replace('%','%%')
-        environment=('set "DSP7_BRIDGE_CONFIG='+cmd_path(config_path())+'"\r\n') if service_suffix() else ''
+        environment=('set "DSP7_BRIDGE_CONFIG='+cmd_path(config_path())+'"\r\n') if named else ''
         launcher='@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n'+environment+'"'+cmd_path(sys.executable)+'" "'+cmd_path(bridge/'harness_entry.py')+'" %*\r\n'
         old_launcher=launcher.replace(cmd_path(bridge/'harness_entry.py'),cmd_path(previous_bridge/'harness_entry.py')) if previous_bridge else launcher
         encode=lambda text:base64.b64encode(text.encode('utf-8')).decode('ascii')
@@ -342,10 +367,10 @@ def install_cli(root,bridge,previous_bridge=None):
 
     else:
         import shlex
-        from seat_profiles import cli_name,config_path,service_suffix
-        bin_root=Path.home()/'.local/bin';bin_root.mkdir(parents=True,exist_ok=True);entry=bin_root/cli_name()
+        from seat_profiles import cli_name,config_path
+        bin_root=Path.home()/'.local/bin';bin_root.mkdir(parents=True,exist_ok=True);entry=bin_root/(cli_name() if named else 'harness')
         def launcher_for(target):
-            environment=('env DSP7_BRIDGE_CONFIG='+shlex.quote(str(config_path()))+' ') if service_suffix() else ''
+            environment=('env DSP7_BRIDGE_CONFIG='+shlex.quote(str(config_path()))+' ') if named else ''
             return '#!/bin/sh\n# Zhiyan personal seat command; managed by quick_install.py\nexec '+environment+shlex.quote(sys.executable)+' '+shlex.quote(str(target/'harness_entry.py'))+' "$@"\n'
         launcher=launcher_for(bridge)
         if entry.is_symlink():
@@ -376,13 +401,19 @@ def finish_setup(b,bridge,no_service):
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         print('默认 Harness 能力尚未登记：请核对所选目录中的原生技能文件与客户端版本；上线空闲后会自动重试，手动登记时，在「设备与诊断 → 本机 Harness 能力」找到对应用途，点击「登记」或「更新登记」，再点击「生成选目录命令」，复制到该席位电脑执行。')
     if not no_service:
+        if sys.platform == 'linux' and b.cfg.get('headless'):
+            print('请确认席位用户已启用 systemd linger，以便退出登录和重启后继续运行。')
         with setup_step('安装并核验后台自动上线服务'):
             subprocess.run([sys.executable,str(bridge/'install_service.py')],check=True)
     else:print("未启用登录后自动上线（已选择手动运行）；不会停用已有后台服务。")
 
 
 def main(argv=None, *, enrollment_code=None, seat_name=None, receipt=None):
-    parser=argparse.ArgumentParser();parser.add_argument('--server',required=True);parser.add_argument('--code');parser.add_argument('--config',type=Path);parser.add_argument('--harness',type=Path);parser.add_argument('--jira-credential-file');parser.add_argument('--no-service',action='store_true');parser.add_argument('--upgrade',action='store_true');parser.add_argument('--all-seats',action='store_true');parser.add_argument('--this-seat',action='store_true');parser.add_argument('--agent-id');args=parser.parse_args(argv)
+    parser=argparse.ArgumentParser();parser.add_argument('--server',required=True);parser.add_argument('--code');parser.add_argument('--config',type=Path);parser.add_argument('--harness',type=Path);parser.add_argument('--jira-credential-file');parser.add_argument('--no-service',action='store_true');parser.add_argument('--upgrade',action='store_true');parser.add_argument('--all-seats',action='store_true');parser.add_argument('--this-seat',action='store_true');parser.add_argument('--agent-id')
+    parser.add_argument('--headless', action='store_true', help='在 Linux 上用后台伪终端执行分析及交付链任务')
+    args=parser.parse_args(argv)
+    if args.headless and sys.platform != 'linux':
+        raise RuntimeError('无桌面运行仅支持 Linux 服务器')
     if enrollment_code is not None:args.code=enrollment_code
     if sys.version_info<(3,9):raise RuntimeError('需要 Python 3.9 或更新版本')
     server=args.server.rstrip('/');parsed=urllib.parse.urlsplit(server)
@@ -430,8 +461,21 @@ def install_seat(args, server, bootstrap, seat_name, journal, receipt):
         invite_id,token=args.code.split(':',1);uuid.UUID(invite_id)
         if len(token)!=64 or any(x not in '0123456789abcdef' for x in token):raise RuntimeError('邀请格式无效')
         target=inspect_invite(server,invite_id,token)
-        config=select_config(server,target['companyId'],args.config,target.get('runtimeKind','claude'))
-        print('目标组织：'+target['companyName']+'；使用独立组织身份，其他组织席位保持原样。')
+        runtime_kind = target.get('runtimeKind', 'claude')
+        if target.get('independent'):
+            from seat_profiles import independent_config
+            if args.config:
+                raise RuntimeError('独立席位由安装器分配配置目录，请移除 --config')
+            config = independent_config(server, target['companyId'], invite_id, runtime_kind)
+            print('独立席位：' + target['seatName'])
+        else:
+            config = select_config(server, target['companyId'], args.config, runtime_kind, target.get('seatName'))
+        if not config.exists():
+            for other in journal.parent.parent.glob('*/*.json'):
+                record = json.loads(other.read_text(encoding='utf-8'))
+                if record.get('config') == str(config):
+                    raise RuntimeError('此目录有未完成的接入，请先用原命令恢复登记')
+        print('目标组织：' + target['companyName'])
     elif args.agent_id:
         matches=[p for p,cfg in readable_profiles() if cfg['agent_id']==args.agent_id and cfg['paperclip_url'].rstrip('/')==server]
         if len(matches)!=1:raise RuntimeError('本机没有唯一匹配的席位配置，请核对席位编号')
@@ -450,6 +494,8 @@ def install_seat(args, server, bootstrap, seat_name, journal, receipt):
     if config.exists():
         print('发现已有席位配置，正在检查并复用：'+str(config))
         previous=json.loads(config.read_text(encoding='utf-8'))
+        if args.headless and not previous.get('headless'):
+            raise RuntimeError('已有席位使用桌面终端，请选择新增独立席位或复用原终端模式')
         if target and target.get('runtimeKind','claude') != previous.get('runtime_kind','claude'):
             raise RuntimeError('这台电脑已有其他运行器的席位，请在新席位电脑执行邀请')
         if not previous.get('harness_root'):raise RuntimeError('已有席位配置缺少 harness_root，请核对配置文件')
@@ -505,8 +551,24 @@ def install_seat(args, server, bootstrap, seat_name, journal, receipt):
     root=choose('Harness 工程',([args.harness] if args.harness else [Path.cwd(),*candidates]),
                 lambda p:(p/'harness/bin/harness').is_file() and
                 ((p/'harness/seat.json').is_file() or (p/'harness/scripts/jira_confirmation.py').is_file()))
+    if target.get('independent'):
+        for other_path, other in readable_profiles():
+            if other_path.resolve() == config.resolve() or not other.get('harness_root'):
+                continue
+            if Path(other['harness_root']).expanduser().resolve() == root.resolve():
+                print('注意：此 Harness 目录已由席位 ' + str(other['agent_id']) +
+                      ' 使用。若任务会写入该目录，请使用独立工作树，避免并发覆盖。', file=sys.stderr)
     from pilot import harness_seat_kind
     seat_kind=harness_seat_kind(root)
+    # QA checkouts share the development CLI but publish their own native roles.
+    if seat_kind == 'development' and target.get('independent'):
+        from harness_capabilities import ROLE_SKILLS, inspect
+        def has_skills(kind):
+            return any((root/'.claude/skills'/skill/'SKILL.md').is_file() for skill in ROLE_SKILLS[kind].values())
+        if has_skills('qa') and not has_skills('development'):
+            inspect(root, 'qa')
+            seat_kind = 'qa'
+            print('已核验测试 Harness，将登记 QA 能力。')
     entry=root/'harness/scripts/harness_cli.py'
     if not entry.is_file() or 'cmd_paperclip_terminal' not in entry.read_text(encoding='utf-8'):raise RuntimeError('此 Harness 版本尚不支持 Paperclip 终端入口，请先更新 Harness')
     if seat_kind=='analysis':
@@ -519,8 +581,12 @@ def install_seat(args, server, bootstrap, seat_name, journal, receipt):
         executable=shutil.which('claude')
         claude=choose('Claude 可执行文件',([Path(executable)] if executable else []),lambda p:p.is_file() and os.access(p,os.X_OK))
         settings=root/'.claude/settings.local.json';settings=settings if settings.is_file() else None
-    name=seat_name or input('电脑席位名称（回车使用 '+Path.home().name+' 的电脑）：').strip() or Path.home().name+' 的电脑'
-    if seat_name is None and input('确认使用以上本机路径和现有模型配置，连接 '+server+'？输入 yes：').strip().lower()!='yes':print('已取消接入。');return
+    name=seat_name or (target.get('seatName') if target.get('independent') else None) or input('电脑席位名称（回车使用 '+Path.home().name+' 的电脑）：').strip() or Path.home().name+' 的电脑'
+    if seat_name is None and input('确认使用以上本机路径和现有模型配置，连接 '+server+'？输入 yes：').strip().lower()!='yes':
+        if target.get('independent'):
+            raise RuntimeError('已取消当前席位接入，后续席位尚未执行。')
+        print('已取消接入。')
+        return
     bridge=install_bundle(server,Path.home()/'.local/share/paperclip/bridge');sys.path.insert(0,str(bridge))
     if sys.platform=='win32':
         from platform_support import private_directory
@@ -544,8 +610,9 @@ def install_seat(args, server, bootstrap, seat_name, journal, receipt):
     # Persist the identity and exact request before the server can consume the invite.
     durable_json(journal, {
         'config': str(config), 'companyId': target['companyId'], 'companyName': target['companyName'],
-        'seatKind': seat_kind, 'jira': str(jira) if jira else None,
-        'request': {'invitationId': invite_id, 'machine_id': str(uuid.uuid4()),
+        'seatKind': seat_kind, 'headless': args.headless, 'jira': str(jira) if jira else None,
+        'request': {'invitationId': invite_id, **({'independent': True} if target.get('independent') else {}),
+                    'machine_id': str(uuid.uuid4()),
                     'machine_fingerprint': fingerprint(), 'profile': profile, 'recoverySecret': token_hex(32)},
     })
     if receipt is not None: receipt['enrollmentOutcome'] = 'created'
@@ -584,7 +651,7 @@ def complete_claim(journal, server, args, receipt):
     config = Path(pending['config'])
     if args.config and args.config.resolve() != config.resolve():
         raise RuntimeError('待恢复接入记录绑定了其他配置路径')
-    if not args.config:
+    if not request.get('independent') and not args.config and not config.exists():
         config = select_config(server, pending['companyId'], runtime_kind=profile.get('runtimeKind','claude'))
     activate(config)
     from pilot import Api, Bridge, atomic_json
@@ -618,8 +685,12 @@ def complete_claim(journal, server, args, receipt):
             'seat': {'agent_id': response['agentId'], 'machine_id': request['machine_id'],
                      'machine_fingerprint': request['machine_fingerprint'], 'name': response['name']},
         }
-        if pending['seatKind']=='analysis':
-            cfg.update(harness_seat_kind='analysis',web_jira_intake_enabled=False)
+        if pending['seatKind'] in ('analysis', 'qa'):
+            cfg.update(harness_seat_kind=pending['seatKind'], web_jira_intake_enabled=False)
+        if pending.get('headless'):
+            cfg['headless'] = True
+        if request.get('independent'):
+            cfg['enrollment_id'] = request['invitationId']
         cfg['company_name']=pending['companyName']
         cfg['quick_setup']={'bridge':str(bridge),'environment':response['environmentId']}
         if profile.get('runtimeKind')=='deepseek':

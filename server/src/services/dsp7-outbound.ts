@@ -45,9 +45,11 @@ export async function executeOutbound(ctx:AdapterExecutionContext):Promise<Adapt
   const taskId=String(ctx.context.issueId??ctx.context.taskId??"");
   if(!/^[a-f0-9-]{36}$/.test(taskId))throw new Error("本机执行需要已登记的任务");
   const packet={...(ctx.agent.adapterType==="deepseek_seat"?{runtimeKind:"deepseek"}:{}),runId:ctx.runId,agentId:ctx.agent.id,companyId:ctx.agent.companyId,taskId,reason,executionKind:delivery?"delivery":analysis?"analysis":"development",deliveryKind:delivery?ctx.context.deliveryKind:undefined,prompt:[renderPaperclipWakePrompt(ctx.context.paperclipWake),selectPaperclipTaskMarkdown(ctx.context),analysis?"按固定的分析 Harness 原生流程执行；不得伪造真实评审或正式发布。":"按已登记的 Harness 流程执行。先 inspect、claim；不得绕过 Jira 审批与领域完成核验。"].filter(Boolean).join("\n\n")};
+  const modelError = (ctx.config.dsp7SeatPresence as {modelError?:string}|undefined)?.modelError;
+  if (modelError) return {exitCode:1,signal:null,timedOut:false,errorCode:"seat_model_unavailable",errorMessage:modelError,resultJson:{dsp7_no_model_invocation:true}};
   await ctx.onCancellationReady?.();
   if(ctx.signal?.aborted)throw new Error("运行已取消");
-  await ctx.onMeta?.({adapterType:ctx.agent.adapterType??"claude_local",command:"本机主动连接",commandNotes:["本机领取真实运行，沿用本机模型配置；不使用 SSH。"]});
+  await ctx.onMeta?.({adapterType:ctx.agent.adapterType??"claude_local",command:"本机主动连接",commandNotes:["等待席位领取任务，领取时确定执行模型。"]});
   const outcome=await new Promise<AdapterExecutionResult>(resolve=>{
     const job:Job={ctx,packet,lease:null,lastSeen:Date.now(),sequence:0,dispatching:false,receipts:Promise.resolve(),resolve};jobs.set(ctx.runId,job);
     const timer=setInterval(()=>{

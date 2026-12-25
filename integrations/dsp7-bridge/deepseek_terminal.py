@@ -56,12 +56,22 @@ def question_answer(cancelled):
 
 
 class SessionOutput:
-    def __init__(self, folder, model):
+    def __init__(self, folder, model, api_key=None):
+        self.api_key = api_key
         self.folder = folder
         self.model = model
         self.seen = set()
         self.counts = dict(inputTokens=0, outputTokens=0, cacheReadInputTokens=0)
         self.complete = True
+
+    def mask(self, value):
+        if isinstance(value, str) and self.api_key:
+            return value.replace(self.api_key, "[REDACTED]")
+        if isinstance(value, list):
+            return [self.mask(item) for item in value]
+        if isinstance(value, dict):
+            return {k:self.mask(v) for k,v in value.items()}
+        return value
 
     def record(self, role, content, message_id, session_id=None):
         record = {
@@ -80,7 +90,8 @@ class SessionOutput:
             "a",
             encoding="utf-8",
         ) as stream:
-            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            encoded = json.dumps(self.mask(record), ensure_ascii=False)
+            stream.write(encoded + "\n")
 
     def observe(self, notification):
         if notification.method != "session.event":
@@ -228,8 +239,13 @@ def run(run_id):
     if folder.name != run_id or os.environ["PAPERCLIP_RUN_ID"] != run_id:
         raise BridgeError("DeepSeek 会话身份不匹配")
     seat_dir = Path(os.environ["DSP7_BRIDGE_CONFIG"]).parent
-    settings = local_settings(seat_dir)
-    output = SessionOutput(folder, settings["model"])
+    override = os.environ.pop("DSP7_RUN_MODEL", None)
+    if override:
+        from seat_model import validate
+        settings = validate(json.loads(override), "deepseek")
+    else:
+        settings = local_settings(seat_dir)
+    output = SessionOutput(folder, settings["model"], settings["apiKey"])
     terminal_lock = threading.Lock()
 
     def ask(question, cancelled):
@@ -262,6 +278,7 @@ def run(run_id):
         model=settings["model"],
         api_key=settings["apiKey"],
         base_url=settings.get("baseUrl"),
+        **({"reasoning_effort": settings["effort"]} if settings.get("effort") else {}),
         cwd=os.getcwd(),
         dsh_home=str(folder / "sdk-home"),
         approval_requests=True,

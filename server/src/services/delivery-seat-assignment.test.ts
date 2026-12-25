@@ -2,7 +2,7 @@ import {afterEach,describe,expect,it,vi} from 'vitest';
 import type {agents,Db} from '@paperclipai/db';
 vi.mock('./secrets.js',()=>({secretService:()=>({resolveSecretValue:async()=> 'private-test-token'})}));
 vi.mock('./harness-execution-routing.js',()=>({resolveHarnessRoute:(s:any)=>({capability:{roles:s.testRoles??['coding']}})}));
-import {chooseDeliverySeat,deliverySeatMatchesAssignee,deliverySeatCandidates,readDeliveryJiraAssignments} from './delivery-seat-assignment.js';
+import {leastLoadedSeat,chooseDeliverySeat,deliverySeatMatchesAssignee,deliverySeatCandidates,readDeliveryJiraAssignments} from './delivery-seat-assignment.js';
 type Seat=typeof agents.$inferSelect;
 const assignment={account:'user123',displayName:'张三',origin:'http://jira.fingard.com:6001'};
 const seat=(id='seat',extra:any={}):Seat=>({id,status:'idle',adapterConfig:{dsp7Transport:'outbound',dsp7Seat:{ownerUserId:'owner'},dsp7JiraDispatch:{projectId:'project',jiraBaseUrl:assignment.origin,jiraAssignee:'user123',enabled:true}},...extra}) as Seat;
@@ -15,6 +15,39 @@ describe('delivery Jira assignee seat binding',()=>{
   expect(deliverySeatMatchesAssignee(seat(),'project',{...assignment,origin:'https://other.example'})).toBe(false);
   const busy=seat();busy.adapterConfig.dsp7SeatPresence={state:'busy'};expect(deliverySeatMatchesAssignee(busy,'project',assignment)).toBe(true);
   expect(deliverySeatMatchesAssignee(seat('s',{status:'paused'}),'project',assignment)).toBe(false);
+ });
+ it('only overrides the Jira login for authorized project seats and retains capability checks',()=>{
+   const a=seat('a'), b=seat('b');
+   const source={...assignment,account:'other'};
+   const group=['a'];
+   expect(deliverySeatCandidates([a,b],'project',source,'development','coding',group)).toEqual([a]);
+   expect(deliverySeatCandidates([a,b],'project',source,'development','code-review',group)).toEqual([]);
+   expect(deliverySeatMatchesAssignee(a,'other',source,group)).toBe(false);
+   expect(deliverySeatMatchesAssignee(a,'project',{...source,origin:'https://wrong.example'},group)).toBe(false);
+   expect(deliverySeatMatchesAssignee(b,'project',assignment,group)).toBe(false);
+   expect(leastLoadedSeat([a,b],new Map([['a',1]]))).toBe(b);
+   a.adapterConfig.dsp7SeatPresence={state:'busy',lastSeenAt:new Date().toISOString(),activeRuns:[{}]};
+   expect(leastLoadedSeat([a,b],new Map())).toBe(a);
+ });
+ it('excludes online seats with a model error from automatic and manual assignment',()=>{
+   const item=seat('unconfigured');
+   item.adapterConfig.dsp7SeatPresence={state:'idle',lastSeenAt:new Date().toISOString(),modelError:'模型未配置'};
+   expect(leastLoadedSeat([item],new Map())).toBeUndefined();
+   expect(deliverySeatCandidates([item],'project',assignment,'development','coding')).toEqual([]);
+ });
+ it('skips broken seats, prefers free slots and keeps queueing for offline seats',()=>{
+   const candidate=(state:string,limit=1)=>{
+     const item=seat(state,{runtimeConfig:{heartbeat:{maxConcurrentRuns:limit}}});
+     item.adapterConfig.dsp7SeatPresence={state,lastSeenAt:new Date().toISOString(),acceptingWork:true,
+       capabilities:['seat-concurrency-v1'],activeRuns:state==='busy'?[{}]:[]};
+     return item;
+   };
+   const idle=candidate('idle'), full=candidate('busy'), free=candidate('busy',2);
+   const broken=[candidate('config_error'),candidate('error')];
+   expect(leastLoadedSeat([...broken,idle],new Map())).toBe(idle);
+   expect(leastLoadedSeat(broken,new Map())).toBeUndefined();
+   expect(leastLoadedSeat([full,free],new Map())).toBe(free);
+   expect(leastLoadedSeat([seat(),full],new Map())).toBe(full);
  });
  it('autobinds only a unique candidate, validates explicit choices and never chooses another person',()=>{
   const a=seat('a'),b=seat('b');expect(chooseDeliverySeat([a],undefined,'DEV-1')).toBe('a');

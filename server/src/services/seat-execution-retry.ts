@@ -23,9 +23,9 @@ export async function retryStoppedSeatExecution(db: Db, agentId: string, company
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${agentId + ":seat-commands"},0))`);
     const [agent] = await tx.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
     if (!agent || !isOutboundSeat(agent.adapterConfig) || ["paused", "terminated", "pending_approval"].includes(agent.status)) return null;
-    const p = agent.adapterConfig.dsp7SeatPresence as { state?: string; runId?: string; activeTaskId?: string; acceptingWork?: boolean; lastSeenAt?: string; capabilities?: string[]; tasks?: Array<{ taskId: string; stoppedRunId?: string; stopRequestedRunId?: string }> } | undefined;
+    const p = agent.adapterConfig.dsp7SeatPresence as { modelError?: string; state?: string; runId?: string; activeTaskId?: string; acceptingWork?: boolean; lastSeenAt?: string; capabilities?: string[]; tasks?: Array<{ taskId: string; stoppedRunId?: string; stopRequestedRunId?: string }> } | undefined;
     const seen = Date.parse(p?.lastSeenAt ?? "");
-    if (!p?.capabilities?.includes("seat-auto-retry-v1") || p.state !== "idle" || p.runId || p.activeTaskId || p.acceptingWork === false || !Number.isFinite(seen) || seen > Date.now()+5000 || Date.now()-seen >= 90000) return null;
+    if (p?.modelError || !p?.capabilities?.includes("seat-auto-retry-v1") || p.state !== "idle" || p.runId || p.activeTaskId || p.acceptingWork === false || !Number.isFinite(seen) || seen > Date.now()+5000 || Date.now()-seen >= 90000) return null;
     if ((agent.adapterConfig.dsp7JiraDispatch as { intakePaused?: boolean } | undefined)?.intakePaused) return null;
     const [active] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agent.id), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]))).limit(1);
     if (active) return null;

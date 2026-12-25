@@ -592,3 +592,9 @@ in the target organization, enabled DingTalk source, active person and matching 
 ## 交付链验收前插件
 
 `delivery_extension_grants` 保存按组织、项目范围与插件贡献区分的授权修订及制品摘要。`delivery_extension_runs` 保存实例中每个绑定、被测对象、输入摘要与重检代次，兼作带租约的持久队列。运行 ID 也是对外幂等操作标识。状态迁移审计写入 `activity_log`。
+
+同机独立接入沿用 `activity_log` 邀请记录的 `details.independent` 与已消费登记，设备指纹可由多个不同席位共享。每次接入保留独立的 Agent 与 machineId。项目岗位候选保存在交付模板各阶段的 `workSeatIds`、`reviewSeatIds` 和 `requirementsReviewByRole`，随模板快照固定。原 `seatAssignment: "jira_assignee"` 流程优先使用快照明确授权的岗位组，缺省时仍匹配 Jira 经办人。
+
+### 席位执行模型
+
+`instance_settings` 的 `seat-model:<companyId>:<agentId>` 记录对应席位的版本、运行器、基础地址、模型、推理强度、连接测试状态及 `local_encrypted` 加密材料。按组织和席位鉴权，写入时锁定 Agent 并核对配置版本。恢复本机默认或更换负责人时清除独立密钥和测试状态并递增版本，删除席位或组织时删除记录。审计只记录操作、模式、版本与结果，运行领取记录包含配置来源、请求模型、推理强度和配置版本。无需数据库迁移。

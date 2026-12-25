@@ -20,6 +20,7 @@ export interface WorkflowSeat {
   clientReady: boolean;
   orderedReviewReady?: boolean;
   jiraKeys?: string[];
+  dispatchProjectId?: string;
 }
 export const deliveryWorkflowApi = {
   extensions: (c: string, id: string) => api.get<DeliveryExtensionRunView[]>(base(c) + `/${id}/extensions`),

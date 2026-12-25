@@ -1,5 +1,5 @@
 import { api } from "./client";
-import type { ManagedWorkProgress, SeatUpgradeRequest, SeatLaunchOptions, SeatDingtalkTarget, SeatNotificationGroup, SeatQingzhouAccount, SeatQingzhouSave } from "@paperclipai/shared";
+import type { SeatModelSave, SeatModelSettings, ManagedWorkProgress, SeatUpgradeRequest, SeatLaunchOptions, SeatDingtalkTarget, SeatNotificationGroup, SeatQingzhouAccount, SeatQingzhouSave } from "@paperclipai/shared";
 export interface JiraDispatchRule {jiraBaseUrl:string;jiraPatConfigured?:boolean;credentials?:{token:string};enabled:boolean;autoIntake?:boolean;intakePaused?:boolean;jiraAssignee:string;jiraProjectKey:string;projectId:string;workspaceId?:string;readyStatuses:string[];issueTypes:string[];revision?:number;ownerUserId?:string}
 export interface JiraIntakeSnapshot {jiraKey:string;summary:string;status:string;issueType:string;assignee:string|null;assigneeName:string|null;jiraUpdatedAt:string|null;checkedAt:string;eligible:boolean;reasons:string[];ruleRevision:number}
 export interface SeatRuntime { runtimeKind?:"deepseek";sdkPython?:string;sdkVersion?:string;environmentId:string;claudeCommand?:string;claudeVersion?:string;claudeSettingsFile?:string|null;configurationSource:"local-default"|"local-settings-file";harnessRoot:string;settingsDigest:string|null;revision:number;checkedAt:string }
@@ -7,7 +7,7 @@ export interface SeatCheck { id:string;label:string;status:"pass"|"fail"|"warn";
 export interface SeatAlert { id:string;taskId:string|null;jiraKey:string;level:"info"|"warning"|"urgent";message:string;elapsedMinutes:number }
 export interface SeatTask { taskId:string;jiraKey:string;status:string;mode:"replay"|"formal";automatic?:boolean;stoppedRunId?:string;stopRequestedRunId?:string;ready:boolean }
 export interface SeatPolicy { mode:"manual"|"notify"|"auto";jiraKeys:string[];reminderMinutes:number;escalationMinutes:number;dingtalk?:SeatDingtalkTarget|null }
-export interface SeatPresence {registrationWarningUntil?:number;activeRuns?:Array<{taskId:string;runId:string;state:"busy"|"waiting_decision";lastProgress?:ManagedWorkProgress}>; acceptingWork?:boolean; bridgeVersion?:string|null; capabilities?:string[];checkedAt:string;lastSeenAt:string;revision:number|null;state:"idle"|"busy"|"waiting_decision"|"awaiting_local"|"config_error"|"error";activeTaskId:string|null;runId:string|null;checks:SeatCheck[];alerts:SeatAlert[];tasks:SeatTask[];autoPermit:{until:string;jiraKeys:string[]}|null }
+export interface SeatPresence {modelError?:string;registrationWarningUntil?:number;activeRuns?:Array<{taskId:string;runId:string;state:"busy"|"waiting_decision";lastProgress?:ManagedWorkProgress}>; acceptingWork?:boolean; bridgeVersion?:string|null; capabilities?:string[];checkedAt:string;lastSeenAt:string;revision:number|null;state:"idle"|"busy"|"waiting_decision"|"awaiting_local"|"config_error"|"error";activeTaskId:string|null;runId:string|null;checks:SeatCheck[];alerts:SeatAlert[];tasks:SeatTask[];autoPermit:{until:string;jiraKeys:string[]}|null }
 export interface SeatOwner {id:string;name:string;email:string}
 export interface SeatExecutionConnection { runId: string; taskId: string; renewedAt: string }
 export interface SeatDoctorModel {endpoint:string;model:string;hasKey:boolean;revision:number}
@@ -42,6 +42,9 @@ export const dsp7SeatsApi={
  saveDoctorModel:(value:{endpoint:string;model:string;apiKey?:string;clearKey:boolean;revision:number})=>api.put<SeatDoctorModel>(doctorModelPath,value),
  testDoctorModel:()=>api.post<{ok:boolean;message:string}>(doctorModelPath+"/check",{}),
  startDiagnosis:(companyId:string,id:string,question?:string,asOf?:string)=>api.post<SeatAiDiagnosis>(`${base(companyId,id)}/ai-diagnosis`,{requestId:seatRequestId(),question,asOf}),
+ modelSettings:(companyId:string,id:string)=>api.get<SeatModelSettings>(`${base(companyId,id)}/model`),
+ saveModel:(companyId:string,id:string,value:SeatModelSave)=>api.put<SeatModelSettings>(`${base(companyId,id)}/model`,value),
+ testModel:(companyId:string,id:string,expectedRevision:number)=>api.post<SeatModelSettings>(`${base(companyId,id)}/model/check`,{expectedRevision}),
  qingzhouAccount:(companyId:string,id:string)=>api.get<SeatQingzhouAccount>(`${base(companyId,id)}/qingzhou-account`),
  saveQingzhouAccount:(companyId:string,id:string,value:SeatQingzhouSave)=>api.put<SeatQingzhouAccount>(`${base(companyId,id)}/qingzhou-account`,value),
  checkQingzhouAccount:(companyId:string,id:string,expectedRevision:number)=>api.post<SeatQingzhouAccount & {error?:string}>(`${base(companyId,id)}/qingzhou-account/check`,{expectedRevision}),
@@ -69,7 +72,7 @@ export const dsp7SeatsApi={
  previewDispatch:(companyId:string,id:string,value:Partial<JiraDispatchRule>)=>api.post<JiraPreview>(`${base(companyId,id)}/jira-dispatch/preview`,value),
  dispatch:(companyId:string,id:string)=>api.get<JiraDispatchRule|null>(`${base(companyId,id)}/jira-dispatch`),
  saveDispatch:(companyId:string,id:string,value:JiraDispatchRule)=>api.post<JiraDispatchRule>(`${base(companyId,id)}/jira-dispatch`,value),
- quickInvite:(companyId:string,body:{requestId:string;name:string;ownerUserId:string;runtimeKind?:"deepseek"|"claude"})=>api.post<{invitationId:string;token:string;expiresAt:string}>(`/companies/${companyId}/dsp7-quick-enrollments`,body),
+ quickInvite:(companyId:string,body:{requestId:string;name:string;ownerUserId:string;independent?:true;runtimeKind?:"deepseek"|"claude"})=>api.post<{invitationId:string;token:string;expiresAt:string}>(`/companies/${companyId}/dsp7-quick-enrollments`,body),
  list:(companyId:string)=>api.get<RegisteredSeat[]>(`/companies/${companyId}/dsp7-seats`),
  verify:(companyId:string,seat:RegisteredSeat)=>api.post<{agentId:string;revision:number}>(`${base(companyId,seat.agentId)}/verify`,{revision:seat.runtime?.revision}),
  commands:(companyId:string,id:string)=>api.get<SeatCommand[]>(`${base(companyId,id)}/commands`),

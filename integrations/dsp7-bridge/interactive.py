@@ -103,7 +103,7 @@ def interactive_args(args,run_id,skip_permissions=False):
     return out+(['--dangerously-skip-permissions'] if skip_permissions else [])+['--session-id',run_id,'--name','Paperclip '+run_id[:8]]
 
 
-def with_wait_hook(args,folder,timeout,wait_enabled=True):
+def with_wait_hook(args,folder,timeout,wait_enabled=True, *, model=None):
     # Merge explicit session settings, then append a scoped Stop hook. Global
     # settings and native permission policy remain under Claude's own loading.
     settings={};out=[];i=0
@@ -138,6 +138,9 @@ def with_wait_hook(args,folder,timeout,wait_enabled=True):
         if event in ('PreToolUse','PostToolUse','PostToolUseFailure','PermissionRequest'):entry['matcher']='.*'
         hooks[event]=[entry]+list(hooks.get(event) or [])
     settings['hooks']=hooks
+    if model:
+        from seat_model import claude_settings
+        claude_settings(settings, model)
     path=folder/'session-settings.json';atomic_json(path,settings)
     return out+['--settings',str(path)]
 
@@ -230,12 +233,21 @@ def exec_claude(executable,args):
     os.execv(executable,cli)
 
 
+def use_background_pty(config, managed, supervisor):
+    # Only supervised workflow jobs can start without a human attaching first.
+    return sys.platform == 'linux' and managed and bool(supervisor) and config.get('headless') is True
+
+
 def wrapper(args):
     # All invocations through this enrolled executor use its registered local
     # configuration, including native adapter probes. No secrets leave this PC.
     executable=REAL_CLAUDE
     config=read_json(DEFAULT_CONFIG)
     deepseek=config.get('runtime_kind')=='deepseek'
+    model=None
+    if os.environ.pop('DSP7_MODEL_HEADER', None) == '1':
+        from seat_model import validate
+        model=validate(json.loads(sys.stdin.readline(32768)),config.get('runtime_kind','claude'))
     if deepseek and (not config.get('seat_runtime') or not os.environ.get('DSP7_OUTBOUND_WORKER_PID')):
         raise BridgeError('DeepSeek 席位需要已登记的监督运行')
     if config.get('seat_runtime'):
@@ -370,15 +382,21 @@ def wrapper(args):
                     return
         threading.Thread(target=watch_supervisor,daemon=True).start()
     try:
-        print('[DSP7] 真实运行已建立，等待本地终端连接。',file=sys.stderr,flush=True)
+        headless = use_background_pty(b.cfg, managed, supervisor)
+        if headless:
+            print('[DSP7] 在服务器后台伪终端执行，可随时附加查看。', file=sys.stderr, flush=True)
+        else:
+            print('[DSP7] 真实运行已建立，等待本地终端连接。',file=sys.stderr,flush=True)
         from session_hook import StartupWatch
         startup = StartupWatch(folder,time.monotonic())
-        if managed:
+        if headless:
+            initial_rows, initial_cols, terminal_env = 40, 132, {'TERM': 'xterm-256color'}
+        elif managed:
             from analysis_execution import open_terminal
             open_terminal(b,run_id)
         server.settimeout(1)
         deadline=time.monotonic()+120
-        while client is None and time.monotonic()<deadline:
+        while not headless and client is None and time.monotonic()<deadline:
             with contextlib.suppress(OSError):
                 startup.tick(time.monotonic())
             try:
@@ -388,7 +406,7 @@ def wrapper(args):
                 except (OSError,ValueError,TypeError):candidate.close();continue
                 client=candidate
             except socket.timeout:pass
-        if client is None:raise TimeoutError('Terminal attach timeout')
+        if not headless and client is None:raise TimeoutError('Terminal attach timeout')
         server.settimeout(None)
         if not WINDOWS:master,slave=pty.openpty();resize(master,initial_rows,initial_cols)
         # The child opens the PTY as its controlling terminal. Its credentials
@@ -403,14 +421,18 @@ def wrapper(args):
         unattended = managed or bool(d.get('platform_dispatch'))
         if not deepseek:
             launch_args,skip_permissions,launch_options=resolve_launch_options(b,args,unattended=unattended)
+            if model:
+                from seat_model import claude_args
+                launch_args=claude_args(launch_args,model)
             cli_args=native_args(interactive_args(launch_args,run_id,skip_permissions=skip_permissions),context)
             from seat_launch_options import effective_receipt
             info['claude_launch_options']=effective_receipt(launch_options,cli_args)
             info['claude_skip_permissions']=skip_permissions
-            cli_args=with_wait_hook(cli_args,folder,max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))),same_session)
+            cli_args=with_wait_hook(cli_args,folder,max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))),same_session,model=model)
         try:
             from managed_sessions import launch
-            launch(b,run_id,task['id'],cwd,d['state_path'],folder,source_cwd=source_cwd)
+            launch(b,run_id,task['id'],cwd,d['state_path'],folder,source_cwd=source_cwd,
+                   model_key=model['apiKey'] if model else None)
             print('[DSP7] 会话按完整可见记录模式采集；密钥脱敏，采集状态可在工单页面查看。',file=sys.stderr,flush=True)
         except Exception:
             print('[DSP7] 会话采集未启动，请核对接入桥版本；领域任务继续。',file=sys.stderr,flush=True)
@@ -446,6 +468,13 @@ def wrapper(args):
             command=claude_argv(executable,[*cli_args,initial_prompt])
         env=dict(os.environ)
         for name in ('TERM','TERM_PROGRAM','COLORTERM'):env.pop(name,None)
+        from seat_model import TerminalMask
+        terminal_mask = TerminalMask(model)
+        if model:
+            from seat_model import apply_environment
+            apply_environment(env,model)
+            info['model_revision']=model['revision']
+            info['requested_model']=model['model']
         env.update(terminal_env);env.setdefault('TERM','xterm-256color')
         env['DSP7_INTERACTIVE']='1';env['DSP7_SAME_SESSION_RESUME']='1' if same_session else '0';env['DSP7_MANAGED_FOLDER']=str(folder);env['DSP7_ANALYSIS_WAIT_SECONDS']=str(max(30,min(3600,int(b.cfg.get('confirmation_wait_seconds',3600)))))
         next_startup_check = 0
@@ -455,7 +484,7 @@ def wrapper(args):
         else:
             child=subprocess.Popen(command,cwd=cwd,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup_tty,close_fds=True)
             os.close(slave)
-        info.update(status='running',pid=child.pid,terminal_connected=True,same_session_resume=same_session,
+        info.update(status='running',pid=child.pid,headless=headless,terminal_connected=client is not None,same_session_resume=same_session,
                     terminal_rows=initial_rows,terminal_cols=initial_cols,terminal_env=terminal_env);atomic_json(folder/'session.json',info)
         # CLI initialization can briefly precede the final executable identity.
         from pilot import processes_for_run
@@ -470,6 +499,7 @@ def wrapper(args):
                 part=master.read(65536-len(raw))
                 if not part:break
                 raw+=part
+            raw = terminal_mask.feed(raw)
             (folder/'terminal.log').write_bytes(raw)
             text=Redactor(b.cfg).text(raw.decode('utf-8',errors='replace'))[0]
             print('[DSP7] Claude 提前退出：'+text[-4000:],file=sys.stderr,flush=True)
@@ -520,6 +550,7 @@ def wrapper(args):
                     except OSError:break
                     if data==b'':break
                     if data is not None:
+                        data=terminal_mask.feed(data)
                         log.write(data);log.flush();data=display.feed(data)
                         if not deepseek:
                             with contextlib.suppress(OSError):
@@ -562,7 +593,7 @@ def wrapper(args):
                     message=labels.get(wait_status,'审批等待状态：'+wait_status)
                     print(json.dumps({'type':'assistant','session_id':run_id,'message':{'role':'assistant','content':[{'type':'text','text':message}]}},ensure_ascii=False),flush=True)
                 keep_waiting=waiting.get('status') in ('waiting_confirmation','waiting_terminal') and (time.time()<waiting.get('deadline_epoch',0) or (delivery and waiting.get('runId')==run_id))
-                if disconnected and time.time()-disconnected>60 and not keep_waiting:
+                if not headless and disconnected and time.time()-disconnected>60 and not keep_waiting:
                     info['stop_reason']='terminal_disconnected'
                     if WINDOWS:info['bridge_requested_termination_at']=now()
                     terminate(child);break
@@ -584,6 +615,7 @@ def wrapper(args):
                     part=master.read(65536-len(raw))
                     if not part:break
                     raw+=part
+            raw = terminal_mask.feed(raw)
             (folder/'terminal.log').write_bytes(raw)
             print('[DSP7] Claude 启动输出：'+Redactor(b.cfg).text(raw.decode('utf-8',errors='replace'))[0][-4000:],file=sys.stderr,flush=True)
         if WINDOWS and child and child.poll() is None:

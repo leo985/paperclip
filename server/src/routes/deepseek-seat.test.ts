@@ -1,3 +1,8 @@
+import { seatRunControl } from "../services/seat-run-control.js";
+import { saveModel, readModel } from "../services/seat-model.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import express from "express";
@@ -14,13 +19,15 @@ import { dsp7SeatRoutes } from "./dsp7-seats.js";
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("outbound seat runtime selection", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
-  let db: Db;
+  let db: Db, directory: string;
   beforeAll(async () => {
+    directory = await mkdtemp(join(tmpdir(),"model-dispatch-"));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE",join(directory,"master.key"));
     database = await startEmbeddedPostgresTestDatabase("seat-runtimes-");
     db = createDb(database.connectionString);
     await db.insert(environments).values({ name: "Local", driver: "local" }).onConflictDoNothing();
   }, 30_000);
-  afterAll(async () => { await database?.cleanup(); });
+  afterAll(async () => { await database?.cleanup(); if(directory) await rm(directory,{recursive:true,force:true}); vi.unstubAllEnvs(); });
 
   it.each(["deepseek", "claude"])("enrolls, registers, issues a permit and accepts the %s result", async (kind) => {
     const companyId = randomUUID(), userId = randomUUID(), machineId = randomUUID();
@@ -59,6 +66,25 @@ const support = await getEmbeddedPostgresTestSupport();
       .send({requestId:randomUUID(),name:"Duplicate",ownerUserId:userId,runtimeKind:kind}).expect(201);
     await request(app).post('/dsp7-quick-enroll').send({invitationId:secondInvite.body.invitationId,token:secondInvite.body.token,
       ...machine,profile:deepseek?dshProfile:claudeProfile}).expect(409);
+    const independentInvite = await request(app).post('/companies/'+companyId+'/dsp7-quick-enrollments')
+      .send({requestId:randomUUID(), name:"Reviewer", ownerUserId:userId, runtimeKind:kind, independent:true}).expect(201);
+    const invitation = {invitationId:independentInvite.body.invitationId, token:independentInvite.body.token};
+    const inspect = (existingSeatId?: string) =>
+      request(app).post('/dsp7-quick-enroll/inspect').send({...invitation, existingSeatId});
+    expect((await inspect().expect(200)).body).toMatchObject({independent:true, seatName:"Reviewer"});
+    await inspect(enrollment.body.agentId).expect(409);
+    const independent = {...invitation, ...machine, machine_id:randomUUID(), recoverySecret:"c".repeat(64),
+      profile:deepseek ? dshProfile : claudeProfile};
+    const claim = (body:object) => request(app).post('/dsp7-quick-enroll').send(body);
+    await claim(independent).expect(409);
+    await claim({...independent,independent:true, invitationId:secondInvite.body.invitationId,token:secondInvite.body.token}).expect(409);
+    const createSeat = () => claim({...independent,independent:true}).expect(201);
+    const [review, retry] = await Promise.all([createSeat(), createSeat()]);
+    expect(review.body).toEqual(retry.body);
+    expect(review.body.agentId).not.toEqual(enrollment.body.agentId);
+    expect(review.body.token).not.toEqual(enrollment.body.token);
+    await inspect(review.body.agentId).expect(200);
+    await inspect(enrollment.body.agentId).expect(409);
     const [existing] = await db.select().from(agents).where(eq(agents.id,peer.id));
     expect(existing).toEqual(peer);
     agentId=String(enrollment.body.agentId);
@@ -74,15 +100,28 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(issues).values({id:taskId,companyId,assigneeAgentId:agentId,title:"Seat task",status:"in_progress"});
     await db.insert(heartbeatRuns).values({id:runId,companyId,agentId,status:"running",contextSnapshot:{issueId:taskId}});
     const signal=new AbortController();
-    const result=requireServerAdapter(agent.adapterType).execute({runId,agent,authToken:"test-run-token",
+    const execute=()=>requireServerAdapter(agent.adapterType).execute({runId,agent,authToken:"test-run-token",
       signal:signal.signal,config:{...agent.adapterConfig,paperclipRuntimeSkills:[]},
       context:{issueId:taskId,wakeReason:"本地研发人员主动启动交互会话；接入测试"},
       runtime:{sessionId:null,sessionParams:null,sessionDisplayId:null,taskKey:taskId},onLog:async()=>{}});
+    let result = execute();
     try {
       await vi.waitFor(()=>expect(pendingOutbound(agent.id)).toBeDefined());
       const poll={...identity,revision:registered.body.revision,permitProtocol:1,supervisionProtocol:2};
       if(deepseek) await request(app).post(root+'/dsp7-outbound-poll').send(poll).expect(409);
-      const reply=await request(app).post(root+'/dsp7-outbound-poll').send({...poll,...(deepseek?{runtimeKind:kind}:{})}).expect(200);
+      const client={...poll,...(deepseek?{runtimeKind:kind}:{})};
+      await request(app).post(root+'/dsp7-outbound-poll').send({...client,requiresSeatModel:true}).expect(409);
+      expect(await result).toMatchObject({errorCode:"seat_model_unavailable",timedOut:false});
+      result = execute();
+      await vi.waitFor(()=>expect(pendingOutbound(agent.id)).toBeDefined());
+      const capable={...agent,adapterConfig:{...agent.adapterConfig,dsp7SeatPresence:{capabilities:['seat-model-v1']}}};
+      await saveModel(db,capable,await readModel(db,agent),{expectedRevision:0,mode:'custom',baseUrl:'https://fixture.invalid',apiKey:'fixture-key-'+kind,model:'model-'+kind});
+      await request(app).post(root+'/dsp7-outbound-poll').send(client).expect(409);
+      expect(await result).toMatchObject({errorCode:"seat_model_unavailable",timedOut:false});
+      result = execute();
+      await vi.waitFor(()=>expect(pendingOutbound(agent.id)).toBeDefined());
+      const reply=await request(app).post(root+'/dsp7-outbound-poll').send({...client,modelProtocol:1}).expect(200);
+      expect(reply.body.job.seatModel).toMatchObject({runtime:kind,apiKey:'fixture-key-'+kind,model:'model-'+kind,revision:1});
       const job=reply.body.job;
       expect(job.runtimeKind??"claude").toBe(kind);
       expect(job.permit.treeProofRequired).toBe(true);
@@ -92,6 +131,9 @@ const support = await getEmbeddedPostgresTestSupport();
       await request(app).post(endpoint+'/usage-checkpoint').send({...receipt,sequence:1,model:kind,observedAt:new Date().toISOString(),usage}).expect(200);
       await request(app).post(endpoint).send({...receipt,sequence:1,result:{exitCode:0,signal:null,timedOut:false,model:kind,usage}}).expect(200);
       expect(await result).toMatchObject({exitCode:0,usage});
+      expect(await seatRunControl(db,companyId,runId)).toMatchObject({
+        modelSource:"custom",modelRevision:1,requestedModel:"model-"+kind,reportedModel:kind,
+      });
     } finally {
       signal.abort();
       await result;

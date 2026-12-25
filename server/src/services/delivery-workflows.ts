@@ -4,7 +4,7 @@ import { getSavedDeliveryPlan, lockDeliveryPlanPreview } from "./delivery-plan-p
 import { readAutomaticDeliverySource } from "./delivery-automatic-source.js";
 import { MissingJiraPriorEvidence, readJiraPriorCompletion } from "./delivery-prior-jira.js";
 import { reconcileAutomaticRepair, assertAutomaticRepairSeats, automaticRepairOrigin, automaticRepairRoute, existingRepairNodes } from "./delivery-automatic-repair.js";
-import { JiraAssigneeReadError, type DeliveryJiraAssignment, readDeliveryJiraAssignments, deliverySeatCandidates, chooseDeliverySeat, deliverySeatMatchesAssignee } from "./delivery-seat-assignment.js";
+import { JiraAssigneeReadError, type DeliveryJiraAssignment, readDeliveryJiraAssignments, deliverySeatGroup, deliverySeatCandidates, chooseDeliverySeat, deliverySeatMatchesAssignee } from "./delivery-seat-assignment.js";
 import { completedDeliverySource } from "./delivery-automatic-selection.js";
 import { deliveryChainAdmission } from "./delivery-chain-admission.js";
 import { seatCanAcceptWork, seatConcurrencyLimit } from "@paperclipai/shared";
@@ -506,11 +506,17 @@ export async function startDeliveryWorkflow(
       }
     }
     for(const node of planned) {
-      if(!node.key || node.executionMode==="human" || priorFor(node))continue;
+      if (node.executionMode === "human" || priorFor(node)) continue;
+      const group = deliverySeatGroup(template.definition, node);
+      if (!node.key) {
+        if (group && !group.includes(node.seatId)) throw conflict("分析席位未获项目岗位授权");
+        continue;
+      }
       const assignment=assignments.get(node.key)!;
-      const candidates=deliverySeatCandidates(companySeats,snapshot.projectId,assignment,stageKind(node.stage, node.requirementsReview),stageRole(node.stage, node.intent, node.requirementsReview));
+      const candidates=deliverySeatCandidates(companySeats,snapshot.projectId,assignment,stageKind(node.stage, node.requirementsReview),stageRole(node.stage, node.intent, node.requirementsReview),group);
       const explicit=config.workSeats?.find(b=>b.jiraKey===node.key)?.seatId || config.workTasks?.find(b=>b.jiraKey===node.key)?.seatId || config.codingTasks?.find(b=>b.jiraKey===node.key)?.seatId || config.reviewTasks?.find(b=>b.jiraKey===node.key)?.seatId;
       if(node.requirementsReview && explicit && explicit !== node.seatId)throw conflict("需求符合性评审须交给模板指定席位");
+      if (group && explicit && !group.includes(explicit)) throw conflict("所选席位未获项目岗位授权");
       const preference=(node.requirementsReview ? node.seatId : undefined) || explicit || (candidates.some(s=>s.id===node.seatId)?node.seatId:undefined);
       node.seatId=chooseDeliverySeat(candidates,preference,node.key);
     }
@@ -945,7 +951,7 @@ export async function startDeliveryRepair(
       if (node.executionMode === "human") continue;
       const seat=seats.find(s=>s.id===node.seatId);
       if(!(seat?.adapterConfig.dsp7SeatPresence as {capabilities?:string[]}|undefined)?.capabilities?.includes("delivery-reuse-repair-v1"))throw conflict("请更新所有原回归测试席位客户端以支持原任务返工");
-      chooseDeliverySeat(deliverySeatCandidates(seats, flow.projectId, assignments.get(node.jiraKey!)!, stageKind(node.stage, node.requirementsReview), stageRole(node.stage, node.intent, node.requirementsReview)), node.seatId, node.jiraKey!);
+      chooseDeliverySeat(deliverySeatCandidates(seats, flow.projectId, assignments.get(node.jiraKey!)!, stageKind(node.stage, node.requirementsReview), stageRole(node.stage, node.intent, node.requirementsReview), deliverySeatGroup(flow.config.template?.definition, node)), node.seatId, node.jiraKey!);
       await assertSeatBudgetAdmission(store, { companyId, agentId: node.seatId, projectId: flow.projectId, taskId: node.taskId });
     }
     const failure = { receipt: failed.receipt, receiptDigest: failed.receiptDigest! };
@@ -1168,7 +1174,7 @@ export async function assertDeliveryRun(
       if (assignmentCheck !== "existing" || !(error instanceof JiraAssigneeReadError)) throw error;
       assignment = error;
     }
-    if (!deliverySeatMatchesAssignee(agent, flow.projectId, assignment)) throw conflict("Jira 经办人或席位账号已变化，请核对交付授权");
+    if (!deliverySeatMatchesAssignee(agent, flow.projectId, assignment, deliverySeatGroup(flow.config.template?.definition, stage))) throw conflict("Jira 经办人或席位账号已变化，请核对交付授权");
   }
   const route = resolveHarnessRoute(agent, {
     runId,
@@ -1800,16 +1806,18 @@ async function reconcileDeliveryWorkflowStage(
         throw conflict("席位负责人已变化");
       if(flow.config.seatAssignment === "jira_assignee" && stage.jiraKey) {
         const current=await readDeliveryJiraAssignments(store,flow.companyId,flow.projectId,[stage.jiraKey]);
-        if(!deliverySeatMatchesAssignee(seat,flow.projectId,current.get(stage.jiraKey)!))throw conflict(stage.jiraKey+" 的 Jira 经办人或席位账号配置已变化，请核对后处理；不会自动转派");
+        if(!deliverySeatMatchesAssignee(seat,flow.projectId,current.get(stage.jiraKey)!, deliverySeatGroup(flow.config.template?.definition, stage)))throw conflict(stage.jiraKey+" 的 Jira 经办人或席位账号配置已变化，请核对后处理；不会自动转派");
       }
       const presence = seat.adapterConfig.dsp7SeatPresence as
         | {
             lastSeenAt?: string;
             state?: string;
+            modelError?: string;
             acceptingWork?: boolean;
             capabilities?: string[];
           }
         | undefined;
+      if (presence?.modelError) { await save(seat.name + "：" + presence.modelError); return; }
       if ((stage.reviewWorkKeys || flow.stages.some(node=>node.reviewWorkKeys?.includes(stage.jiraKey??""))) && !presence?.capabilities?.includes("delivery-work-review-v1"))
         throw conflict("请更新席位客户端，当前客户端不支持工作单与独立评审单顺序调度");
       if (Object.values(flow.config.template?.definition.stages ?? {}).some(policy=>policy.workExecution || policy.reviewExecution) && !presence?.capabilities?.includes("delivery-executor-v1"))

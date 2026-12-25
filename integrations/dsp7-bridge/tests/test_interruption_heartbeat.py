@@ -78,6 +78,23 @@ class InterruptionHeartbeatTest(unittest.TestCase):
             self.assertEqual(attempts.count(pilots['TEST-1']['task_id']), 2)
             self.assertEqual(pilots['TEST-1']['status'], 'interrupted')
             self.assertEqual(pilots['TEST-1']['enabled'], 0)
+
+            def refresh(_b, presence, _old):
+                presence['checks'] = []
+            order = {'checkId':str(uuid.uuid4()), 'apiKey':'fake-test-secret'}
+            replies = [{'policy':seat_control.DEFAULT_POLICY},
+                       {'modelCheck':order}, {'policy':seat_control.DEFAULT_POLICY,'modelCheck':order},
+                       {'modelCheck':order}]
+            def check_reply(method,path,payload):
+                if path.endswith('/dsp7-seat-heartbeat'):
+                    return replies.pop(0)
+                return request(method,path,payload)
+            api.request.side_effect=check_reply
+            with patch('harness_auto_registration.refresh_when_idle',refresh), patch('threading.Thread') as worker:
+                seat_control.tick(b)
+                seat_control.tick(b)
+                worker.return_value.start.assert_called_once()
+                self.assertNotIn('fake-test-secret',(folder/'state.json').read_text())
             self.assertFalse(any(a['id'] == 'TEST-1:interruption_receipt' for a in heartbeats[1]['alerts']))
 
 

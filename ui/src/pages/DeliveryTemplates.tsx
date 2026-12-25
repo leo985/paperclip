@@ -15,7 +15,7 @@ import { useSearchParams } from "@/lib/router";
 import { useCompany } from "@/context/CompanyContext";
 import { useManagementAccess } from "@/hooks/useManagementAccess";
 import { deliveryTemplatesApi } from "@/api/delivery-templates";
-import { deliveryWorkflowApi } from "@/api/delivery-workflows";
+import { deliveryWorkflowApi, type WorkflowSeat } from "@/api/delivery-workflows";
 import { projectsApi } from "@/api/projects";
 import { accessApi } from "@/api/access";
 import { DeliveryExtensionSettings } from "@/components/DeliveryExtensions";
@@ -24,6 +24,36 @@ import { newDeliveryRequestId } from "@/lib/delivery-request-id";
 import { Input } from "@/components/ui/input";
 const field = "rounded-md border border-border bg-background p-2 text-sm";
 const order = DELIVERY_STAGES;
+const workRoles = {
+  analysis: "requirements-analysis", design: "system-design", coding: "coding",
+  "test-cases": "test-cases", "functional-test": "functional-test",
+};
+
+function ProjectSeatGroup({ label, seats, selected, onChange }: {
+  label: string;
+  seats: WorkflowSeat[];
+  selected?: string[];
+  onChange: (ids: string[] | undefined) => void;
+}) {
+  const ids = selected ?? [];
+  const missing = ids.filter(id => !seats.some(seat => seat.id === id));
+  return <details className="space-y-2 md:col-span-2" open={ids.length > 0 || undefined}>
+    <summary className="cursor-pointer text-sm">{label}岗位派单 · {ids.length ? "已选 " + ids.length + " 个席位" : "使用默认规则"}</summary>
+    <p className="text-xs text-muted-foreground">勾选后只从已选席位派单，优先在线、任务少的席位。Jira 经办人保留业务归属，取消全部勾选恢复默认匹配。</p>
+    {!seats.length && <p className="text-sm">暂无对应能力的席位，请核对接单项目和 Harness 登记。</p>}
+    {seats.map(seat => <label key={seat.id} className="flex items-center gap-2 text-sm">
+      <input type="checkbox" checked={ids.includes(seat.id)} onChange={event => {
+        const next = event.target.checked ? [...ids, seat.id] : ids.filter(id => id !== seat.id);
+        onChange(next.length ? next : undefined);
+      }}/>
+      {seat.name} · {seat.online ? "在线" : "离线"}
+    </label>)}
+    {missing.map(id => <Button key={id} type="button" variant="outline"
+      onClick={() => onChange(ids.length > 1 ? ids.filter(value => value !== id) : undefined)}>
+      移除不可用席位 {id}
+    </Button>)}
+  </details>;
+}
 export function DeliveryTemplates() {
   const { selectedCompanyId: c } = useCompany();
   const { canManage } = useManagementAccess();
@@ -295,6 +325,9 @@ export function DeliveryTemplates() {
                 : ["design", "coding"].includes(key)
                   ? "development"
                   : "qa";
+            const candidates = (role:string) => (seats.data ?? []).filter(seat =>
+              seat.dispatchProjectId === projectId && seat.domains.some(domain =>
+                domain.kind === kind && domain.roles.includes(role)));
             return (
               <fieldset
                 key={key}
@@ -331,7 +364,7 @@ export function DeliveryTemplates() {
                     </label>
                     {key !== "analysis" && <>
                       <label className="flex flex-col gap-2">工作单执行方式
-                        <select aria-label={`${DELIVERY_STAGE_LABELS[key]}执行方式`} className={field} value={stage.workExecution ?? "agent"} onChange={e=>stageChange(key,{workExecution:e.target.value as "human"|"agent"})}>
+                        <select aria-label={`${DELIVERY_STAGE_LABELS[key]}执行方式`} className={field} value={stage.workExecution ?? "agent"} onChange={e=>stageChange(key,{workExecution:e.target.value as "human"|"agent",workSeatIds:undefined})}>
                           <option value="agent">Agent 执行</option><option value="human">人工执行</option>
                         </select>
                       </label>
@@ -345,6 +378,7 @@ export function DeliveryTemplates() {
                       默认席位
                       <select
                         className={field}
+                        disabled={!!stage.workSeatIds}
                         value={stage.seatId ?? ""}
                         onChange={(e) =>
                           stageChange(key, {
@@ -364,16 +398,19 @@ export function DeliveryTemplates() {
                           ))}
                       </select>
                     </label>
+                    {projectId && stage.workExecution !== "human" && <ProjectSeatGroup
+                      label={DELIVERY_STAGE_LABELS[key]} seats={candidates(workRoles[key])}
+                      selected={stage.workSeatIds} onChange={workSeatIds => stageChange(key, {workSeatIds})}/>}
                     {key !== "analysis" && key !== "functional-test" && <>
                       <label className="flex flex-col gap-2">阶段内工单顺序
-                        <select aria-label={`${DELIVERY_STAGE_LABELS[key]}工单顺序`} className={field} value={stage.taskSequence??"work_only"} onChange={e=>stageChange(key,{taskSequence:e.target.value as "work_only"|"work_then_review",...(e.target.value==="work_then_review"&&key!=="coding"&&stage.review==="none"?{review:"seat_owner" as const}:{})})}>
+                        <select aria-label={`${DELIVERY_STAGE_LABELS[key]}工单顺序`} className={field} value={stage.taskSequence??"work_only"} onChange={e=>stageChange(key,{taskSequence:e.target.value as "work_only"|"work_then_review",reviewSeatIds:undefined,...(e.target.value==="work_then_review"&&key!=="coding"&&stage.review==="none"?{review:"seat_owner" as const}:{})})}>
                           <option value="work_only">仅工作单（不调度独立评审单）</option>
                           <option value="work_then_review">工作单 → {DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}</option>
                         </select>
                       </label>
                       {stage.taskSequence === "work_then_review" && <>
                         <label className="flex flex-col gap-2">{DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}执行方式
-                          <select aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}执行方式`} className={field} disabled={!!stage.reuseDesignReview} value={stage.reuseDesignReview ? "agent" : deliveryReviewExecution(key,stage)} onChange={e=>stageChange(key,{reviewExecution:e.target.value as "human"|"agent",...(e.target.value==="agent"?{review:"none",reviewerUserId:undefined}:{})})}>
+                          <select aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}执行方式`} className={field} disabled={!!stage.reuseDesignReview} value={stage.reuseDesignReview ? "agent" : deliveryReviewExecution(key,stage)} onChange={e=>stageChange(key,{reviewExecution:e.target.value as "human"|"agent",reviewSeatIds:undefined,...(e.target.value==="agent"?{review:"none",reviewerUserId:undefined}:{})})}>
                             <option value="human">人工执行</option><option value="agent">Agent 执行</option>
                           </select>
                         </label>
@@ -382,17 +419,27 @@ export function DeliveryTemplates() {
                             <option value="">使用原审核人配置或席位负责人</option>{people.data?.users.map(p=><option key={p.principalId} value={p.principalId}>{p.user?.name??p.principalId}</option>)}
                           </select>
                         </label> : <label className="flex flex-col gap-2">{DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}默认席位
-                          <select aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}默认席位`} className={field} value={stage.reviewSeatId??""} onChange={e=>stageChange(key,{reviewSeatId:e.target.value||undefined})}>
+                          <select aria-label={`${DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}默认席位`} className={field} disabled={!!stage.reviewSeatIds} value={stage.reviewSeatId??""} onChange={e=>stageChange(key,{reviewSeatId:e.target.value||undefined})}>
                             <option value="">创建交付时选择独立席位</option>{seats.data?.filter(s=>s.domains.some(d=>d.kind===kind&&d.roles.includes(key==="coding"?"code-review":key==="design"?"design-review":"test-case-review"))).map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
                           </select>
                         </label>)}
+                        {projectId && !stage.reuseDesignReview && deliveryReviewExecution(key,stage) === "agent" &&
+                          <ProjectSeatGroup label={DELIVERY_REVIEW_LABELS[key as DeliveryReviewStage]}
+                            seats={candidates(key === "coding" ? "code-review" : key === "design" ? "design-review" : "test-case-review")}
+                            selected={stage.reviewSeatIds} onChange={reviewSeatIds => stageChange(key, {reviewSeatIds})}/>}
                         {key === "design" && <label className="flex flex-col gap-2">需求符合性评审席位
-                          <select className={field} value={stage.requirementsReviewSeatId ?? ""} onChange={e => stageChange(key, {requirementsReviewSeatId: e.target.value || undefined, reuseDesignReview: e.target.value ? stage.reuseDesignReview : undefined})}>
+                          <select className={field} value={stage.requirementsReviewSeatId ?? ""} onChange={e => stageChange(key, {requirementsReviewSeatId: e.target.value || undefined, requirementsReviewByRole: undefined, reuseDesignReview: e.target.value ? stage.reuseDesignReview : undefined})}>
                             <option value="">不单独派发</option>
                             {seats.data?.filter(s => s.id === stage.requirementsReviewSeatId || s.domains.some(d => d.kind === "analysis" && d.roles.includes("requirements-review"))).map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                           </select>
                           <span className="text-sm text-muted-foreground">{stage.reuseDesignReview ? "轻舟现有设计评审单交给所选席位执行，编码放行遵循下方的结果确认配置。" : "独立双评审使用技术评审单和标题以【需求符合性评审】开头的评审单。"}</span>
                         </label>}
+                        {projectId && key === "design" && stage.requirementsReviewSeatId &&
+                          <label className="flex items-center gap-2">
+                            <input type="checkbox" checked={!!stage.requirementsReviewByRole}
+                              onChange={event => stageChange(key, {requirementsReviewByRole:event.target.checked || undefined})}/>
+                            需求符合性评审按指定岗位派单，保留 Jira 经办人
+                          </label>}
                         {key === "design" && stage.requirementsReviewSeatId && <label className="flex items-center gap-2"><input type="checkbox" checked={!!stage.reuseDesignReview} onChange={e => stageChange(key, {reuseDesignReview: e.target.checked || undefined})}/>复用轻舟设计评审单，由所选席位执行</label>}
                         {seatReview && <>
                           <label className="flex flex-col gap-2">席位评审结果确认

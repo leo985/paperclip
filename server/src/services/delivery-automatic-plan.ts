@@ -35,6 +35,9 @@ import {
 } from "./delivery-workflows.js";
 import {
   deliverySeatCandidates,
+  deliverySeatGroup,
+  leastLoadedSeat,
+  seatHasDispatchError,
   deliverySeatMatchesAssignee,
 } from "./delivery-seat-assignment.js";
 import { MissingJiraPriorEvidence, UnconfirmedJiraReviewResult, readJiraPriorCompletion } from "./delivery-prior-jira.js";
@@ -353,6 +356,35 @@ async function buildBranchPlan(
       });
   }
   const nodes: DeliveryAutomaticPlan["nodes"] = [];
+  const plannedLoad = new Map<string, number>();
+  const requestedSeat = (node: PlannedDeliveryWork) =>
+    (node.requirementsReview ? node.seatId : undefined) ||
+    input.workSeats?.find(binding => binding.jiraKey === node.key)?.seatId ||
+    config.reviewTasks?.find(binding => binding.jiraKey === node.key)?.seatId ||
+    (!node.key ? input.analysisSeatId : undefined);
+  // Each review must retain at least one eligible non-author, including when
+  // later work tickets already have explicit bindings.
+  const reviews = planned.flatMap(review => {
+    if (!review.reviewWorkKeys?.length || review.executionMode === "human" ||
+        previous.some(stage => stage.jiraKey === review.key)) return [];
+    const row = source.items.find(item => item.key === review.key);
+    if (!row || completedDeliverySource(row.status)) return [];
+    if (!template.definition.stages[review.stage].workSeatIds) return [];
+    const requested = requestedSeat(review);
+    const candidates = deliverySeatCandidates(seats, project.id,
+      {account: row.account, displayName: row.assignee, origin: source.origin},
+      stageKind(review.stage, review.requirementsReview),
+      stageRole(review.stage, review.intent, review.requirementsReview),
+      deliverySeatGroup(template.definition, review))
+      .filter(seat => (!requested || seat.id === requested) && (!review.requirementsReview ||
+        (seat.adapterConfig.dsp7SeatPresence as {capabilities?: string[]} | undefined)?.capabilities?.includes("requirements-coverage-v1")));
+    const keys = new Set(review.reviewWorkKeys);
+    const authors = new Set(planned.filter(work => work.key && keys.has(work.key) &&
+      work.executionMode !== "human" && !completedDeliverySource(source.items.find(item => item.key === work.key)?.status ?? ""))
+      .map(requestedSeat).filter(Boolean));
+    return [{review, keys, authors, candidates: candidates.filter(seat => !seatHasDispatchError(seat))}];
+  });
+  let lastRole: string | undefined;
   for (const node of planned) {
     const row = source.items.find((i) => i.key === node.key);
     const original = previous.find(stage => stage.nodeType !== "extension" && stage.jiraKey === node.key);
@@ -413,6 +445,10 @@ async function buildBranchPlan(
     }
     let candidates: typeof seats = [];
     if (!prior) {
+      const role = stageRole(node.stage, node.intent, node.requirementsReview);
+      if (role !== lastRole) plannedLoad.clear();
+      lastRole = role;
+      const group = node.executionMode === "human" ? undefined : deliverySeatGroup(template.definition, node);
       if (row) {
         const assignment = {
           account: row.account,
@@ -429,7 +465,8 @@ async function buildBranchPlan(
                 project.id,
                 assignment,
                 stageKind(node.stage, node.requirementsReview),
-                stageRole(node.stage, node.intent, node.requirementsReview),
+                role,
+                group,
               );
       } else
         candidates = seats.filter((s) => {
@@ -454,36 +491,54 @@ async function buildBranchPlan(
             return false;
           }
         });
+      const reservedReview = reviews.find(item => item.review === node);
+      if (group || reservedReview) {
+        const authors = new Set(nodes.filter(work => work.mode === "seat" &&
+          node.reviewWorkKeys?.includes(work.jiraKey ?? "")).map(work => work.seatId));
+        candidates = candidates.filter(seat => (!group || group.includes(seat.id)) && !authors.has(seat.id) &&
+          !seatHasDispatchError(seat));
+        if (group) candidates.sort((a,b) => group.indexOf(a.id) - group.indexOf(b.id));
+      }
       if (node.requirementsReview) candidates = candidates.filter(s =>
         (s.adapterConfig.dsp7SeatPresence as {capabilities?: string[]} | undefined)?.capabilities?.includes("requirements-coverage-v1"));
-      const requested = (node.requirementsReview ? node.seatId : undefined) ||
-        input.workSeats?.find((s) => s.jiraKey === node.key)?.seatId ||
-        config.reviewTasks?.find((s) => s.jiraKey === node.key)?.seatId ||
-        (!node.key ? input.analysisSeatId : undefined);
-      const preference =
-        requested ||
+      const requested = requestedSeat(node);
+      const coveredBy = reviews.filter(review => node.key && review.keys.has(node.key));
+      const available = group && !requested && coveredBy.length
+        ? candidates.filter(author => coveredBy.every(review =>
+            review.candidates.some(reviewer => reviewer.id !== author.id && !review.authors.has(reviewer.id))))
+        : candidates;
+      const reviewBlocked = !available.length && candidates.length > 0;
+      const preference = group
+        ? requested || leastLoadedSeat(available, plannedLoad)?.id
+        : requested ||
         (candidates.some((s) => s.id === node.seatId)
           ? node.seatId
           : undefined);
       const choice = preference
         ? candidates.find((s) => s.id === preference)
-        : candidates.length === 1
+        : !group && candidates.length === 1
           ? candidates[0]
           : undefined;
       node.seatId = choice?.id ?? "";
+      if (choice && node.executionMode !== "human") {
+        for (const review of coveredBy) review.authors.add(choice.id);
+        plannedLoad.set(choice.id, (plannedLoad.get(choice.id) ?? 0) + 1);
+      }
       if (
         (node.executionMode !== "human" || !node.executorUserId) &&
         !node.seatId
       )
         blockers.push({
-          code: candidates.length ? "seat_choice" : "seat_missing",
+          code: reviewBlocked ? "independent_review" : !group && candidates.length ? "seat_choice" : "seat_missing",
           ...(node.key ? { jiraKey: node.key } : {}),
           message:
             (node.key ?? "需求分析") +
             (requested && !candidates.some((s) => s.id === requested)
               ? " 所选席位已不匹配，请重新选择"
+              : reviewBlocked ? " 无法为评审保留独立席位，请调整工作或评审候选组"
               : candidates.length
                 ? " 存在多个匹配席位，请选择"
+                : group ? " 岗位组中缺少可接单、具备所需能力且符合独立评审要求的席位"
                 : " 缺少经办人匹配且具备所需能力的席位，请配置"),
         });
       if (node.stage === "analysis") config.analysisSeatId = node.seatId;

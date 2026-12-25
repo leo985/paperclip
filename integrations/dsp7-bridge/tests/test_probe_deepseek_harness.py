@@ -227,6 +227,9 @@ class DeepSeekProbeTest(unittest.TestCase):
                         ).encode()
                     )
                     return
+                if requests and self.headers.get("x-api-key") != "seat-run-key":
+                    self.send_error(403)
+                    return
                 requests.append(
                     (
                         self.path,
@@ -355,6 +358,9 @@ class DeepSeekProbeTest(unittest.TestCase):
                         "DSP7_SAME_SESSION_RESUME": "0",
                         "DSP7_EXECUTION_KIND": "development",
                     }
+                    from seat_model import apply_environment
+                    apply_environment(env,dict(runtime="deepseek",revision=2,model="deepseek-v4-flash",
+                                               apiKey="seat-run-key",baseUrl=endpoint,effort="high"))
                     terminal = subprocess.run(
                         command,
                         cwd=root,

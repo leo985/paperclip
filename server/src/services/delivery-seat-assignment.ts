@@ -1,3 +1,5 @@
+import { seatCanAcceptWork, seatConcurrencyLimit } from "@paperclipai/shared";
+import type { DeliveryStageRecord, DeliveryTemplateDefinition } from "@paperclipai/shared";
 import { and, eq } from "drizzle-orm";
 import { agents, deliveryConnections, type Db } from "@paperclipai/db";
 import { conflict, HttpError } from "../errors.js";
@@ -77,19 +79,64 @@ export async function deliveryJiraCredentials(db: Db, companyId: string, project
   const token=await secretService(db).resolveSecretValue(companyId,secretId,"latest");
   return {origin,token};
 }
-export function deliverySeatMatchesAssignee(seat: Seat, projectId:string, assignment:DeliveryJiraAssignment | JiraAssigneeReadError) {
+// Only the published project template can authorize routing independently of the Jira login.
+export function deliverySeatGroup(
+  template: DeliveryTemplateDefinition | undefined,
+  node: Pick<DeliveryStageRecord, "stage" | "requirementsReview" | "reviewWorkKeys" | "intent">,
+) {
+  const policy = template?.stages[node.stage];
+  if (!policy) return undefined;
+  if (node.requirementsReview) return policy.requirementsReviewByRole && policy.requirementsReviewSeatId
+    ? [policy.requirementsReviewSeatId] : undefined;
+  return node.reviewWorkKeys?.length || node.intent?.endsWith("-review") ? policy.reviewSeatIds : policy.workSeatIds;
+}
+
+export function seatHasDispatchError(seat: Seat) {
+  const presence = seat.adapterConfig.dsp7SeatPresence as {state?: string;modelError?:string} | undefined;
+  return !!presence?.modelError || presence?.state === "config_error" || presence?.state === "error";
+}
+
+export function leastLoadedSeat(candidates: Seat[], planned: Map<string, number>) {
+  let selected: Seat | undefined;
+  let bestLoad = Infinity;
+  let bestRank = Infinity;
+  const now = Date.now();
+  for (const seat of candidates) {
+    const presence = seat.adapterConfig.dsp7SeatPresence as {
+      state?: string; acceptingWork?: boolean; lastSeenAt?: string; activeRuns?: unknown[]; activeTaskId?: string;
+    } | undefined;
+    if (seatHasDispatchError(seat)) continue;
+    const online = !!presence?.lastSeenAt && now - Date.parse(presence.lastSeenAt) <= 90000 &&
+      seatCanAcceptWork(presence);
+    const active = presence?.activeRuns?.length || (presence?.activeTaskId || presence?.state === "busy" ? 1 : 0);
+    const load = active + (planned.get(seat.id) ?? 0);
+    // Prefer available slots. A saturated or offline group may still queue work.
+    const rank = !online ? 2 : load >= seatConcurrencyLimit(seat) ? 1 : 0;
+    if (rank < bestRank || (rank === bestRank && load < bestLoad)) {
+      selected = seat;
+      bestRank = rank;
+      bestLoad = load;
+    }
+  }
+  return selected;
+}
+
+export function deliverySeatMatchesAssignee(seat: Seat, projectId:string, assignment:DeliveryJiraAssignment | JiraAssigneeReadError, group?: string[]) {
   const rule=seat.adapterConfig.dsp7JiraDispatch as {projectId?:string;jiraBaseUrl?:string;jiraAssignee?:string;enabled?:boolean;intakePaused?:boolean}|undefined;
   let origin:string;try{origin=new URL(rule?.jiraBaseUrl??'').origin;}catch{return false;}
-  return !!rule?.jiraAssignee && seat.adapterConfig.dsp7Transport==='outbound' && !!seatOwnerId(seat.adapterConfig.dsp7Seat as Record<string,unknown>) && !['paused','terminated','pending_approval'].includes(seat.status) && rule?.enabled===true && !rule.intakePaused && rule.projectId===projectId && origin===assignment.origin && (assignment instanceof JiraAssigneeReadError || rule.jiraAssignee===assignment.account);
+  const authorized = group ? group.includes(seat.id) :
+    assignment instanceof JiraAssigneeReadError || rule?.jiraAssignee === assignment.account;
+  return authorized && !!rule?.jiraAssignee && seat.adapterConfig.dsp7Transport==='outbound' && !!seatOwnerId(seat.adapterConfig.dsp7Seat as Record<string,unknown>) && !['paused','terminated','pending_approval'].includes(seat.status) && rule?.enabled===true && !rule.intakePaused && rule.projectId===projectId && origin===assignment.origin;
 }
 export function chooseDeliverySeat(candidates: Seat[], selected:string|undefined, key:string) {
   if(selected){if(!candidates.some(s=>s.id===selected))throw conflict(key+" 所选席位不属于当前 Jira 经办人或不具备执行能力");return selected;}
   if(candidates.length===1)return candidates[0].id;
   throw conflict(candidates.length ? key+" 的经办人有多个可用席位，请选择其中一个" : key+" 的 Jira 经办人未配置具备所需能力的席位，请先配置");
 }
-export function deliverySeatCandidates(seats:Seat[],projectId:string,assignment:DeliveryJiraAssignment,kind:'analysis'|'development'|'qa',role:string) {
-  return seats.filter(seat=>{
-    if(!deliverySeatMatchesAssignee(seat,projectId,assignment))return false;
+export function deliverySeatCandidates(seats:Seat[],projectId:string,assignment:DeliveryJiraAssignment,kind:'analysis'|'development'|'qa',role:string,group?:string[]) {
+  const eligible = group ? group.flatMap(id => seats.find(seat => seat.id === id) ?? []) : seats;
+  return eligible.filter(seat=>{
+    if((seat.adapterConfig.dsp7SeatPresence as {modelError?:string}|undefined)?.modelError || !deliverySeatMatchesAssignee(seat,projectId,assignment,group))return false;
     try{return !!resolveHarnessRoute(seat,{runId:seat.id,taskId:seat.id,kind,required:true})?.capability.roles.some(value=>value===role);}catch{return false;}
   });
 }

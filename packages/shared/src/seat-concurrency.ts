@@ -12,6 +12,6 @@ export function seatConcurrencyLimit(agent: { adapterConfig: Record<string, unkn
   const value = heartbeat?.maxConcurrentRuns;
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= SEAT_MAX_CONCURRENT_RUNS ? value : 1;
 }
-export function seatCanAcceptWork(presence: { state?: unknown; acceptingWork?: unknown } | null | undefined): boolean {
-  return !!presence && presence.acceptingWork !== false && ["idle", "busy", "waiting_decision", "awaiting_local"].includes(String(presence.state));
+export function seatCanAcceptWork(presence: { state?: unknown; acceptingWork?: unknown; modelError?: unknown } | null | undefined): boolean {
+  return !!presence && !presence.modelError && presence.acceptingWork !== false && ["idle", "busy", "waiting_decision", "awaiting_local"].includes(String(presence.state));
 }

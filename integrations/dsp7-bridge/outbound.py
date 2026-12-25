@@ -1,4 +1,4 @@
-"""Outbound native-run transport. Model keys remain in the user's Claude settings."""
+"""Outbound native-run transport. Seat overrides travel only over private pipes."""
 from __future__ import annotations
 import contextlib
 import json
@@ -199,7 +199,11 @@ def poll(b):
     if WINDOWS:
         from delivery_execution import recover_pending_windows_stops
         recover_pending_windows_stops(b)
-    response=seat_api(b).request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-outbound-poll',{**identity(b),'revision':b.cfg['seat_runtime']['revision'],**({'runtimeKind':'deepseek'} if b.cfg.get('runtime_kind')=='deepseek' else {}),'permitProtocol':1,'supervisionProtocol':2})
+    requires_model = False
+    if b.cfg.get('runtime_kind') == 'deepseek':
+        from deepseek_seat import local_settings
+        requires_model = local_settings(Path(b.cfg['database']).parent,allow_platform=True).get('source') == 'platform'
+    response=seat_api(b).request('POST','/agents/'+b.cfg['agent_id']+'/dsp7-outbound-poll',{**identity(b),'revision':b.cfg['seat_runtime']['revision'],**({'runtimeKind':'deepseek'} if b.cfg.get('runtime_kind')=='deepseek' else {}),'permitProtocol':1,'supervisionProtocol':2,'modelProtocol':1,'requiresSeatModel':requires_model})
     packet=response.get('job')
     if not packet:return
     for key in ('runId','taskId','agentId','companyId','lease'):uuid.UUID(packet[key])
@@ -265,6 +269,10 @@ def _run(b,packet,config_path):
     runtime_kind=b.cfg.get('runtime_kind','claude')
     if packet.get('runtimeKind','claude')!=runtime_kind or (runtime_kind=='deepseek' and not packet.get('permit')):
         raise BridgeError('执行包运行器或许可与席位不匹配')
+    model = packet.pop('seatModel', None)
+    if model is not None:
+        from seat_model import validate
+        validate(model, runtime_kind)
     from harness_routing import resolve_route,assert_legacy_development_root
     analysis=packet.get('executionKind')=='analysis'
     delivery=packet.get('executionKind')=='delivery'
@@ -289,6 +297,9 @@ def _run(b,packet,config_path):
     env=dict(os.environ);env.update(PAPERCLIP_API_URL=b.cfg['paperclip_url'].rstrip('/'),PAPERCLIP_API_KEY=packet['authToken'],PAPERCLIP_RUN_ID=run_id,PAPERCLIP_TASK_ID=task_id,PAPERCLIP_AGENT_ID=b.cfg['agent_id'],PAPERCLIP_COMPANY_ID=b.cfg['company_id'],PAPERCLIP_WAKE_REASON=packet['reason'],DSP7_BRIDGE_CONFIG=str(config_path),DSP7_OUTBOUND_WORKER_PID=str(os.getpid()),DSP7_PROCESS_TREE_ANCHOR=str(folder/'process-tree-anchor.json'))
     if delivery:env.update(DSP7_EXECUTION_KIND='delivery',DSP7_DELIVERY_CONTEXT=str(folder/'delivery-context.json'),HARNESS_SESSION_ID=run_id,HARNESS_TASK_ID=delivery_context['stage']['jiraKey'])
     if analysis:env.update(DSP7_EXECUTION_KIND='analysis',DSP7_ANALYSIS_CONTEXT=str(folder/'analysis-context.json'))
+    env.pop('DSP7_MODEL_HEADER', None)
+    if model is not None:
+        env['DSP7_MODEL_HEADER'] = '1'
     # The wrapper starts in the routed local Harness directory. Older servers
     # may still include platform skill and MCP payloads, which are ignored.
     cli=[sys.executable,str(Path(__file__).resolve().parent/'claude-interactive-wrapper'),
@@ -338,6 +349,8 @@ def _run(b,packet,config_path):
         child=subprocess.Popen(cli,cwd=cwd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
         tree.attach(child)
         if guard:guard.attach(child)
+        if model is not None:
+            child.stdin.write(json.dumps(model).encode()+b'\n')
         child.stdin.write(packet['prompt'].encode());child.stdin.close()
         import codecs
         decoders={s:codecs.getincrementaldecoder('utf-8')(errors='replace') for s in ('stdout','stderr')}

@@ -69,12 +69,16 @@ class Redactor:
     def __init__(self,cfg):
         self.rules=cfg.get('managed_collection') or {}
         self.values=set(v for k,v in os.environ.items() if SECRET_KEY.search(k) and len(v)>=8)
+        if os.environ.get('DSP7_REDACT_API_KEY'):
+            self.values.add(os.environ['DSP7_REDACT_API_KEY'])
         self.values.update(v for k,v in self.rules.get('secret_values',{}).items() if isinstance(v,str) and len(v)>=5)
         # Load only registered settings env for exact-value masking; never queue settings.
         settings=(cfg.get('seat_runtime') or {}).get('claudeSettingsFile')
         if cfg.get('runtime_kind')=='deepseek':
             from deepseek_seat import local_settings
-            self.values.add(local_settings(Path(cfg['database']).parent)['apiKey'])
+            local_key = local_settings(Path(cfg['database']).parent, allow_platform=True).get('apiKey')
+            if local_key:
+                self.values.add(local_key)
         if settings:
             try:
                 for k,v in json.loads(Path(settings).read_text()).get('env',{}).items():
@@ -103,6 +107,9 @@ class Collector:
         row=self.db.execute('SELECT * FROM sessions WHERE run_id=?',(self.run_id,)).fetchone()
         if not row:raise ValueError('会话尚未登记到本机采集队列')
         self.info=json.loads(row['info']);self.folder=Path(self.info['folder'])
+        self.can_scan = (not self.info.get('requires_model_redaction') or
+                         (os.environ.get('DSP7_REDACT_RUN_ID') == self.run_id and
+                          bool(os.environ.get('DSP7_REDACT_API_KEY'))))
         self.quota=max(1024*1024,int((cfg.get('managed_collection') or {}).get('queue_bytes',1024**3)))
         self.queued_bytes=self.queue_size()
     def queue_size(self):return self.db.execute('SELECT coalesce(sum(length(cast(event AS BLOB))),0) FROM outbox WHERE acked_at IS NULL').fetchone()[0]
@@ -374,6 +381,13 @@ class Collector:
         if row['finalized']:return
         queued=self.queue_size();self.queued_bytes=queued
         with self.db:
+            if not self.can_scan:
+                # Recovery has only the already-redacted outbox. Never use another
+                # run's credential or reread raw content after key rotation.
+                if final:
+                    self.skip_current_sources()
+                    self.coverage('运行密钥已释放，未脱敏的会话记录已排除')
+                return
             if queued>=self.quota:
                 self.setmeta('capacity_paused',True);return
             self.setmeta('capacity_paused',False)
@@ -541,22 +555,22 @@ class Collector:
             self.db.execute('DELETE FROM outbox WHERE acked_at<?',(time.time()-7*86400,))
         self.status()
 
-def register_local(cfg,run_id,task_id,cwd,state_path,folder,config,source_cwd=None):
+def register_local(cfg,run_id,task_id,cwd,state_path,folder,config,source_cwd=None,requires_model_redaction=False):
     db=connect(cfg)
-    info={'cwd':str(cwd),'state_path':str(state_path),'folder':str(folder),'config_path':str(config),'createdAt':now(),'parent_pid':os.getpid(),'source_cwd':str(source_cwd or cwd)}
+    info={'requires_model_redaction':requires_model_redaction,'cwd':str(cwd),'state_path':str(state_path),'folder':str(folder),'config_path':str(config),'createdAt':now(),'parent_pid':os.getpid(),'source_cwd':str(source_cwd or cwd)}
     with db:db.execute('INSERT OR IGNORE INTO sessions(run_id,task_id,info) VALUES(?,?,?)',(run_id,task_id,dump(info)))
     db.close()
 
-def launch(bridge,run_id,task_id,cwd,state_path,folder,source_cwd=None):
+def launch(bridge,run_id,task_id,cwd,state_path,folder,source_cwd=None,model_key=None):
     import subprocess
-    register_local(bridge.cfg,run_id,task_id,cwd,state_path,folder,bridge.config_path,source_cwd=source_cwd)
+    register_local(bridge.cfg,run_id,task_id,cwd,state_path,folder,bridge.config_path,source_cwd=source_cwd,requires_model_redaction=bool(model_key))
     # Bind before Claude starts; registration failure is visible but doesn't kill the domain task.
     collector=Collector(bridge.cfg,run_id)
     with collector.db:collector.event('collector','lifecycle',{'state':'started','policy':'full-visible-redacted-v1'})
     try:collector.upload(1)
     except Exception:collector.status('采集绑定或同步失败，记录暂存本机；接入桥将重试')
     collector.db.close()
-    child=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'watch','--config',str(bridge.config_path),'--run',run_id,'--parent',str(os.getpid())],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+    child=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'watch','--config',str(bridge.config_path),'--run',run_id,'--parent',str(os.getpid())],env=dict(os.environ,DSP7_REDACT_API_KEY=model_key,DSP7_REDACT_RUN_ID=run_id) if model_key else None,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
     return child
 
 def write_hook(folder,state,hook,**metadata):

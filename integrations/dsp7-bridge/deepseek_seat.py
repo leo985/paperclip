@@ -13,11 +13,15 @@ from platform_support import credential_private, private_directory
 SDK_VERSION = "0.2.3a3"
 
 
-def local_settings(directory):
+def local_settings(directory, *, allow_platform=False):
     path = Path(directory) / "deepseek-settings.json"
     if not credential_private(path):
         raise BridgeError("DeepSeek 本机配置缺失或权限无效")
     value = json.loads(path.read_text(encoding="utf-8"))
+    if value == {"source":"platform"}:
+        if allow_platform:
+            return value
+        raise BridgeError("此席位未设置本机密钥，请先在设备与诊断中保存执行模型")
     if not isinstance(value, dict) or not all(
         isinstance(value.get(k), str) and value[k].strip() for k in ("apiKey", "model")
     ):
@@ -45,10 +49,13 @@ def install(directory):
     settings = directory / "deepseek-settings.json"
     if not settings.exists():
         key = os.environ.get("DEEPSEEK_API_KEY") or getpass.getpass(
-            "DeepSeek API Key（仅保存到本机席位私有目录）："
+            "DeepSeek API Key（仅保存到本机，直接回车可改用网页配置）："
         )
         if not key.strip():
-            raise BridgeError("缺少 DeepSeek API Key")
+            if input("由网页配置执行模型？输入 yes 确认，保存前无法执行任务：").strip().lower() != "yes":
+                raise BridgeError("缺少 DeepSeek API Key")
+            atomic_json(settings, {"source":"platform"})
+            return python
         atomic_json(
             settings,
             {
@@ -74,7 +81,7 @@ def profile(root, directory, python, environment):
     )
     if proc.returncode or proc.stdout.strip() != SDK_VERSION:
         raise BridgeError("DeepSeek SDK 或运行包不可用，需要版本 " + SDK_VERSION)
-    local_settings(directory)
+    local_settings(directory, allow_platform=True)
     return {
         "runtimeKind": "deepseek",
         "environmentId": environment,

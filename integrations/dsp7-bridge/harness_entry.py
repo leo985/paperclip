@@ -1,4 +1,5 @@
 """Managed personal CLI; domain commands continue to use the enrolled Harness."""
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -7,8 +8,34 @@ from pathlib import Path
 if sys.argv[1:] == ['--verify-seat-launcher']:
     print('PAPERCLIP_SEAT_LAUNCHER_OK')
     raise SystemExit(0)
-from seat_profiles import route_cli
-try:sys.argv=[sys.argv[0],*route_cli(sys.argv[1:])]
+from seat_profiles import activate, config_path, default_config, readable_profiles, route_cli
+try:
+    selected = sys.argv[1:2] in (['--seat'], ['--company']) or any(
+        flag in sys.argv[1:] for flag in ('--agent-id', '--seat-id'))
+    sys.argv = [sys.argv[0], *route_cli(sys.argv[1:])]
+    if not selected and not os.environ.get('DSP7_BRIDGE_CONFIG') and not default_config().exists():
+        profiles = list(readable_profiles())
+        if len(profiles) > 1:
+            raise RuntimeError('请使用 harness --seat <席位名称或 UUID> <命令> 选择席位')
+        if profiles:
+            activate(profiles[0][0])
+            selected = True
+    if selected:
+        import json
+        if any(arg == '--config' or arg.startswith('--config=') for arg in sys.argv[1:]):
+            raise RuntimeError('选择席位后不能再指定 --config')
+        cfg = json.loads(config_path().read_text(encoding='utf-8'))
+        bridge = (cfg.get('quick_setup') or {}).get('bridge')
+        if bridge:
+            entry = (Path(bridge) / 'harness_entry.py').resolve()
+            if not entry.is_file():
+                raise RuntimeError('目标席位的接入桥不存在，请修复或升级该席位')
+            if entry != Path(__file__).resolve():
+                # Import pilot and lifecycle only in the selected version.
+                command = [sys.executable, str(entry), *sys.argv[1:]]
+                if os.name == 'nt':
+                    raise SystemExit(subprocess.call(command))
+                os.execv(sys.executable, command)
 except (RuntimeError,OSError,ValueError) as e:
     print(str(e),file=sys.stderr);sys.exit(2)
 from pilot import DEFAULT_CONFIG,read_json,BridgeError

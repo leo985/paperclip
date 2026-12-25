@@ -973,9 +973,11 @@ export async function dispatchAnalysisExecution(db:Db,t:typeof analysisExecution
             lastSeenAt?: string;
             capabilities?: string[];
             state?: string;
+            modelError?: string;
             acceptingWork?: boolean;
           }
         | undefined;
+      if (presence?.modelError) throw conflict(presence.modelError);
       if (
         !seat ||
         ["paused", "terminated", "pending_approval"].includes(seat.status) ||

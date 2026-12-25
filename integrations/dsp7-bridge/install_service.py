@@ -82,13 +82,17 @@ def main():
         if not (runtime/'config.json').is_file():raise SystemExit('本机席位配置不存在')
         directory=Path.home()/'.config/systemd/user';directory.mkdir(parents=True,exist_ok=True)
         unit=directory/('paperclip-dsp7-bridge'+service_suffix()+'.service')
-        if unit.exists():
-            if str(root/'pilot.py') in unit.read_text(encoding='utf-8'):
-                subprocess.run(['systemctl','--user','enable','--now',unit.name],check=True)
-            else:raise SystemExit('服务已存在且指向其他版本，请管理员核对后切换')
-        # systemd quoting is not shell quoting. Escape only ExecStart tokens.
+        # systemd quoting is not shell quoting.
         def quote(value):return '"'+str(value).replace('\\','\\\\').replace('"','\\"').replace('%','%%')+'"'
-        if not unit.exists():
+        if unit.exists():
+            contents = unit.read_text(encoding='utf-8')
+            bindings = [line for line in contents.splitlines() if line.startswith('Environment=') and 'DSP7_BRIDGE_CONFIG=' in line]
+            if (bindings or service_suffix()) and bindings != ['Environment='+quote('DSP7_BRIDGE_CONFIG='+str(config_path()))]:
+                raise SystemExit('后台服务与当前席位配置不匹配，请核对服务文件：'+str(unit))
+            if quote(root/'pilot.py') not in contents and str(root/'pilot.py') not in contents:
+                raise SystemExit('服务已存在且指向其他版本，请管理员核对后切换')
+            subprocess.run(['systemctl','--user','enable','--now',unit.name],check=True)
+        else:
             unit.write_text('[Unit]\nDescription=Paperclip personal seat bridge\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment='+quote('DSP7_BRIDGE_CONFIG='+str(config_path()))+'\nExecStart='+quote(sys.executable)+' '+quote(root/'pilot.py')+' watch\nRestart=on-failure\nRestartSec=20\n\n[Install]\nWantedBy=default.target\n');unit.chmod(0o600)
             subprocess.run(['systemctl','--user','daemon-reload'],check=True);subprocess.run(['systemctl','--user','enable','--now',unit.name],check=True)
         print('本用户后台接入服务已安装。')

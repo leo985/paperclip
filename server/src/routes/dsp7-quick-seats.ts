@@ -1,3 +1,4 @@
+import { modelForBridge, readModel } from "../services/seat-model.js";
 import { seatOccupancy } from "../services/seat-concurrency.js";
 import { assertDeliveryRun, stageKind } from "../services/delivery-workflows.js";
 import { assertAnalysisRun } from "../services/analysis-executions.js";
@@ -43,6 +44,13 @@ export function dsp7QuickSeatRoutes(db:Db) {
   if(!company)throw forbidden("邀请所属组织已不可用");
   const existingSeatId = parsed.data.existingSeatId;
   if (existingSeatId) {
+   if (data.independent === true) {
+    const [claim] = await db.select({ agentId: activityLog.agentId }).from(activityLog).where(and(
+      eq(activityLog.companyId, invite.companyId), eq(activityLog.entityId, parsed.data.invitationId),
+      eq(activityLog.action, "dsp7.quick.completed"),
+    ));
+    if (claim?.agentId !== existingSeatId) throw conflict("独立接入码仅能恢复本次创建的席位，请使用新版安装器");
+   }
    const [agent] = await db.select().from(agents).where(and(eq(agents.companyId,invite.companyId),eq(agents.id,existingSeatId)));
    const seat = agent?.adapterConfig.dsp7Seat as Record<string,unknown> | undefined;
    if (!agent || !seat || seatOwnerId(seat) !== data.userId ||
@@ -50,7 +58,7 @@ export function dsp7QuickSeatRoutes(db:Db) {
     throw conflict("已有席位与邀请指定的负责人或运行器不同，请管理员核对原席位");
    }
   }
-  res.setHeader("Cache-Control","no-store");res.json({companyId:invite.companyId,companyName:company.name,...(existingSeatId ? {reusableSeatId:existingSeatId} : {}),...(data.runtimeKind === "deepseek" ? {runtimeKind:"deepseek"} : {})});
+  res.setHeader("Cache-Control","no-store");res.json({companyId:invite.companyId,companyName:company.name,...(data.name ? {seatName:data.name} : {}),...(data.independent === true ? {independent:true} : {}),...(existingSeatId ? {reusableSeatId:existingSeatId} : {}),...(data.runtimeKind === "deepseek" ? {runtimeKind:"deepseek"} : {})});
  });
  router.get("/companies/:companyId/seat-run-control/:runId",async(req,res)=>{
   assertBoard(req);const companyId=String(req.params.companyId);assertCompanyAccess(req,companyId);
@@ -75,18 +83,18 @@ export function dsp7QuickSeatRoutes(db:Db) {
   if(!decision.allowed)throw forbidden("组织尚未授权此账号创建执行席位，请管理员授予 agents:create 权限");
   const[company]=await db.select().from(companies).where(eq(companies.id,companyId));
   if(!company||company.requireBoardApprovalForNewAgents)throw conflict("组织要求新智能体审批，请管理员先按组织规则完成审批接入");
-  const parsed=z.object({requestId:uuid,name:z.string().trim().min(1).max(100),ownerUserId:z.string().trim().min(1).max(200),runtimeKind:runtimeKind.default("claude")}).strict().safeParse(req.body);if(!parsed.success)throw badRequest("请填写席位名称并选择负责人");
+  const parsed=z.object({requestId:uuid,name:z.string().trim().min(1).max(100),ownerUserId:z.string().trim().min(1).max(200),runtimeKind:runtimeKind.default("claude"),independent:z.literal(true).optional()}).strict().safeParse(req.body);if(!parsed.success)throw badRequest("请填写席位名称并选择负责人");
   await requireSeatOwner(db,companyId,parsed.data.ownerUserId);
   const token=randomBytes(32).toString("hex"),invitationId=parsed.data.requestId,expiresAt=new Date(Date.now()+15*60000).toISOString();
   await db.transaction(async tx=>{
    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${companyId+":quick-enroll:"+req.actor.userId},0))`);
    const[existing]=await tx.select().from(activityLog).where(and(eq(activityLog.entityId,invitationId),eq(activityLog.action,"dsp7.quick.invited")));if(existing)throw conflict("邀请请求已提交；请重新生成命令，旧邀请不能重复签发");
-   await tx.insert(activityLog).values({companyId,actorType:"user",actorId:req.actor.userId!,action:"dsp7.quick.invited",entityType:"dsp7_quick_enrollment",entityId:invitationId,details:{runtimeKind:parsed.data.runtimeKind,name:parsed.data.name,userId:parsed.data.ownerUserId,invitedByUserId:req.actor.userId,tokenHash:createHash("sha256").update(token).digest("hex"),expiresAt,instanceAdmin:req.actor.isInstanceAdmin===true}});
+   await tx.insert(activityLog).values({companyId,actorType:"user",actorId:req.actor.userId!,action:"dsp7.quick.invited",entityType:"dsp7_quick_enrollment",entityId:invitationId,details:{...(parsed.data.independent ? {independent:true} : {}),runtimeKind:parsed.data.runtimeKind,name:parsed.data.name,userId:parsed.data.ownerUserId,invitedByUserId:req.actor.userId,tokenHash:createHash("sha256").update(token).digest("hex"),expiresAt,instanceAdmin:req.actor.isInstanceAdmin===true}});
   });
   res.setHeader("Cache-Control","no-store");res.status(201).json({invitationId,token,expiresAt});
  });
  router.post("/dsp7-quick-enroll",async(req,res)=>{
-  const parsed=z.object({invitationId:uuid,token:z.string().regex(/^[a-f0-9]{64}$/),machine_id:uuid,machine_fingerprint:machine.shape.machine_fingerprint,profile:quickProfileSchema,recoverySecret:z.string().regex(/^[a-f0-9]{64}$/).optional()}).strict().safeParse(req.body);if(!parsed.success)throw badRequest("本机接入信息无效");const body=parsed.data;
+  const parsed=z.object({invitationId:uuid,token:z.string().regex(/^[a-f0-9]{64}$/),independent:z.literal(true).optional(),machine_id:uuid,machine_fingerprint:machine.shape.machine_fingerprint,profile:quickProfileSchema,recoverySecret:z.string().regex(/^[a-f0-9]{64}$/).optional()}).strict().safeParse(req.body);if(!parsed.success)throw badRequest("本机接入信息无效");const body=parsed.data;
   const result=await db.transaction(async tx=>{
    const[invite]=await tx.select().from(activityLog).where(and(eq(activityLog.entityType,"dsp7_quick_enrollment"),eq(activityLog.entityId,body.invitationId),eq(activityLog.action,"dsp7.quick.invited"))).limit(1);const data=invite?.details;
    if(!invite||!data||data.tokenHash!==createHash("sha256").update(body.token).digest("hex"))throw forbidden("邀请无效或过期，请从网页重新生成");
@@ -117,9 +125,14 @@ export function dsp7QuickSeatRoutes(db:Db) {
    const deepseek = "runtimeKind" in body.profile && body.profile.runtimeKind === "deepseek";
    if ((deepseek ? "deepseek" : "claude") !== (data.runtimeKind ?? "claude")) throw conflict("本机运行器与管理员邀请不一致，请使用当前安装器");
    const peers = await tx.select().from(agents).where(eq(agents.companyId, invite.companyId));
+   if ((data.independent === true) !== !!body.independent) throw conflict("接入方式与邀请不一致，请使用新版安装器");
+   if (body.independent && !body.recoverySecret) throw conflict("独立席位需要支持恢复登记的安装器");
    const duplicate = peers.some(peer => {
      const seat = peer.adapterConfig.dsp7Seat as Record<string, unknown> | undefined;
-     return seat?.machineFingerprint === body.machine_fingerprint && (peer.adapterType === "deepseek_seat") === deepseek;
+     if (seat?.machineFingerprint !== body.machine_fingerprint) return false;
+     if (seat.machineId === body.machine_id) throw conflict("设备上的席位身份已存在，请重新接入");
+     if (body.independent && seat.name === data.name) throw conflict("此电脑已有同名席位，请使用其他名称");
+     return !body.independent && (peer.adapterType === "deepseek_seat") === deepseek;
    });
    if (duplicate) throw conflict("此电脑已有相同运行器的席位，请使用原席位");
    const[agent]=await tx.insert(agents).values({companyId:invite.companyId,name:String(data.name),role:"engineer",adapterType:deepseek?"deepseek_seat":"claude_local",defaultEnvironmentId:environment.id,adapterConfig:{...(deepseek?{dsp7RuntimeKind:"deepseek"}:{engine:"cli",command:"claude"}),dsp7Transport:"outbound",dsp7WebJiraIntake:true,dsp7Seat:{machineId:body.machine_id,machineFingerprint:body.machine_fingerprint,name:String(data.name),ownerUserId:String(data.userId),intakeUserIds:[String(data.userId)]}},runtimeConfig:{heartbeat:{intervalEnabled:false,wakeOnDemand:true,maxConcurrentRuns:1}}}).returning();
@@ -143,6 +156,18 @@ export function dsp7QuickSeatRoutes(db:Db) {
   const capacity = await seatOccupancy(db, agent, [], String(job.packet.taskId));
   if (capacity.occupied >= capacity.limit) { res.json({job:null}); return; }
   if(agent.adapterType==="deepseek_seat" && (req.body.runtimeKind!=="deepseek" || req.body.permitProtocol!==1 || req.body.supervisionProtocol!==2)) throw conflict("DeepSeek 席位需要支持执行许可的 DeepSeek 客户端");
+  const settings = await readModel(db,agent);
+  let seatModel;
+  try {
+    seatModel = await modelForBridge(db,agent,req.body.modelProtocol,settings);
+    if (!seatModel && req.body.requiresSeatModel === true) throw conflict("模型未配置");
+  } catch {
+    const message = settings.mode === "local" ? "模型未配置，请在设备与诊断中保存执行模型"
+      : req.body.modelProtocol !== 1 ? "请更新接入桥以使用独立模型" : "模型凭据或运行器不可用，请重新配置执行模型";
+    if (!job.lease && !job.dispatching) job.resolve({exitCode:1,signal:null,timedOut:false,
+      errorCode:"seat_model_unavailable",errorMessage:message,resultJson:{dsp7_no_model_invocation:true}});
+    throw conflict(message);
+  }
   const packet=await claimOutbound(job);
   if(req.body.permitProtocol===1){
    try {
@@ -153,7 +178,7 @@ export function dsp7QuickSeatRoutes(db:Db) {
     throw error;
    }
   }
-  const claim = {companyId:agent.companyId,actorType:"agent",actorId:agent.id,agentId:agent.id,action:"dsp7.outbound.claimed",entityType:"heartbeat_run",entityId:run.id,details:{machineId:req.body.machine_id,revision:runtime.revision}};
+  const claim = {companyId:agent.companyId,actorType:"agent",actorId:agent.id,agentId:agent.id,action:"dsp7.outbound.claimed",entityType:"heartbeat_run",entityId:run.id,details:{machineId:req.body.machine_id,revision:runtime.revision,modelSource:settings.mode,modelRevision:settings.revision,...(seatModel ? {requestedModel:seatModel.model,effort:seatModel.effort} : {})}};
   if (req.body.permitProtocol === 1) {
    await db.insert(activityLog).values(claim);
   } else {
@@ -171,7 +196,7 @@ export function dsp7QuickSeatRoutes(db:Db) {
    });
    if (!handedOff) { res.json({job:null}); return; }
   }
-  res.json({job:packet});
+  res.json({job:seatModel ? {...packet,seatModel} : packet});
  });
  router.post("/agents/:id/dsp7-outbound-runs/:runId",async(req,res)=>{
   const agent=await own(req,true);const parsed=z.object({lease:uuid,permitProtocol:z.literal(1).optional(),sequence:z.number().int().nonnegative(),stream:z.enum(["stdout","stderr"]).optional(),chunk:z.string().max(65536).optional(),result:resultSchema.optional()}).safeParse(req.body);if(!parsed.success)throw badRequest("执行回执无效");

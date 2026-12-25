@@ -19,6 +19,8 @@ const stages = [
   "test-cases",
   "functional-test",
 ] as const;
+const seatGroup = z.array(z.string().uuid()).min(1).max(100)
+  .refine(ids => new Set(ids).size === ids.length, "候选席位不能重复");
 export const deliveryTemplateStageSchema = z
   .object({
     enabled: z.boolean(),
@@ -27,6 +29,8 @@ export const deliveryTemplateStageSchema = z
     review: z.enum(["none", "seat_owner", "specified_user"]),
     reviewerUserId: z.string().min(1).max(200).optional(),
     seatId: z.string().uuid().optional(),
+    workSeatIds: seatGroup.optional(),
+    reviewSeatIds: seatGroup.optional(),
     workExecution: z.enum(["human", "agent"]).optional(),
     reviewExecution: z.enum(["human", "agent"]).optional(),
     workExecutorUserId: z.string().min(1).max(200).optional(),
@@ -40,10 +44,13 @@ export const deliveryTemplateStageSchema = z
     ]).optional(),
     reuseDesignReview: z.literal(true).optional(),
     requirementsReviewSeatId: z.string().uuid().optional(),
+    requirementsReviewByRole: z.literal(true).optional(),
     rejectionHandling: z.enum(["automatic_rework", "pause"]).optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
+    if (value.requirementsReviewByRole && !value.requirementsReviewSeatId)
+      ctx.addIssue({ code: "custom", message: "按岗位执行需求符合性评审时请选择对应席位" });
     if (value.review === "specified_user" && !value.reviewerUserId)
       ctx.addIssue({ code: "custom", message: "指定审核人时请选择组织成员" });
     if (value.review !== "specified_user" && value.reviewerUserId)
@@ -176,6 +183,10 @@ export const publishDeliveryTemplateSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
+    if (!value.projectId && stages.some(key => {
+      const stage = value.definition.stages[key];
+      return stage.workSeatIds || stage.reviewSeatIds || stage.requirementsReviewByRole;
+    })) ctx.addIssue({code:"custom", message:"按岗位派单只能在具体项目中设置"});
     if (value.definition.analysisPublicationRepairGrant && !value.projectId)
       ctx.addIssue({ code: "custom", message: "请在具体项目的模板中授权发布后自动返工" });
     const first = stages.find(stage => value.definition.stages[stage].enabled);

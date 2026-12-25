@@ -11,7 +11,8 @@ export async function startupRetryBlockedReason(db: Db, agent: typeof agents.$in
   if (authorization?.details?.state !== "authorized" || !command || command.createdAt < authorization.createdAt) return "没有当前派单的失败启动请求，请刷新任务";
   const [receipt] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, agent.companyId), eq(activityLog.agentId, agent.id), eq(activityLog.action, "dsp7.seat.command.result"), eq(activityLog.entityId, command.entityId))).orderBy(sql`(${activityLog.details}->>'sequence')::int desc`).limit(1);
   if (!["failed", "denied", "expired", "cancelled"].includes(String(receipt?.details?.status))) return "启动请求尚未确认失败，请等待本机回执或到任务页处理";
-  const p = agent.adapterConfig.dsp7SeatPresence as { state?: string; capabilities?: string[]; lastSeenAt?: string; activeTaskId?: string; runId?: string; activeRuns?: Array<{ taskId: string }>; tasks?: Array<{ taskId: string; stoppedRunId?: string; stopRequestedRunId?: string }> } | undefined;
+  const p = agent.adapterConfig.dsp7SeatPresence as { modelError?: string; state?: string; capabilities?: string[]; lastSeenAt?: string; activeTaskId?: string; runId?: string; activeRuns?: Array<{ taskId: string }>; tasks?: Array<{ taskId: string; stoppedRunId?: string; stopRequestedRunId?: string }> } | undefined;
+  if (p?.modelError) return p.modelError;
   const seen = Date.parse(p?.lastSeenAt ?? "");
   if (!Number.isFinite(seen) || seen > Date.now() + 5000 || Date.now() - seen >= 90000) return "请等待席位上线并核验旧进程已停止";
   if ((p?.activeTaskId === task.id && p.runId) || p?.activeRuns?.some(run => run.taskId === task.id)) return "本机仍有活动执行，请在任务页处理";
